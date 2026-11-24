@@ -17,6 +17,13 @@ ignore = [
     # 待 actix-http 发布切换到 h2 >= 0.4.16 的版本后立即删除本项并刷新 Cargo.lock。
     "RUSTSEC-2026-0258",
 
+    # cookie 0.16.2 PrivateJar nonce reuse across fork() (RUSTSEC-2026-0594)
+    # actix-web 4.20.0（当前最新 4.x）仍依赖 cookie ^0.16，与修复版本 >=0.18.3 不兼容。
+    # 漏洞仅影响启用 `private` feature 且在 fork() 后调用 PrivateJar::add/add_original 的场景；
+    # 本项目未启用 cookie 的 `private` feature（仅使用普通 Cookie），且服务端不执行 fork()，不可达。
+    # 待 actix-web 发布升级到 cookie >= 0.18.3 的版本后立即删除本项并刷新 Cargo.lock。
+    "RUSTSEC-2026-0594",
+
     # astral-tokio-tar 0.6.4 unmaintained (RUSTSEC-2026-0440)
     # 由 testcontainers 0.28 引入，只在开发/容器 fixture 中使用，不在产品运行时依赖树。
     # 待 testcontainers 发布迁移受维护 tar 实现的版本后升级并删除本项。
