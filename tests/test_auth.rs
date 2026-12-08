@@ -209,6 +209,8 @@ where
 {
     let req = test::TestRequest::post()
         .uri("/api/v1/auth/passkeys/register/start")
+        .insert_header(("Origin", TEST_BROWSER_ORIGIN))
+        .insert_header(common::csrf_header(csrf_token))
         .insert_header((
             "Cookie",
             access_and_csrf_cookie_header(access_token, csrf_token),
@@ -3041,19 +3043,31 @@ async fn auth_avatar_upload_validates_empty_multipart_and_serves_webp_variants()
         "/auth/profile/avatar/1024?v=1"
     );
 
-    let stored_512 = "avatar/user/1/v1/512.webp";
-    let stored_1024 = "avatar/user/1/v1/1024.webp";
+    let profile = aster_yggdrasil::db::repository::user_profile_repo::find_by_user_id(
+        state_for_assert.reader_db(),
+        1,
+    )
+    .await
+    .unwrap()
+    .expect("user profile should exist after avatar upload");
+    let stored_prefix = profile
+        .avatar_key
+        .as_deref()
+        .expect("uploaded avatar should persist object prefix");
+    assert!(stored_prefix.starts_with("avatar/user/1/v1-"));
+    let stored_512 = format!("{stored_prefix}/512.webp");
+    let stored_1024 = format!("{stored_prefix}/1024.webp");
     assert!(
         state_for_assert
             .object_storage()
-            .exists(stored_512)
+            .exists(&stored_512)
             .await
             .unwrap()
     );
     assert!(
         state_for_assert
             .object_storage()
-            .exists(stored_1024)
+            .exists(&stored_1024)
             .await
             .unwrap()
     );
@@ -3137,14 +3151,14 @@ async fn auth_avatar_upload_validates_empty_multipart_and_serves_webp_variants()
     assert!(
         !state_for_assert
             .object_storage()
-            .exists(stored_512)
+            .exists(&stored_512)
             .await
             .unwrap()
     );
     assert!(
         !state_for_assert
             .object_storage()
-            .exists(stored_1024)
+            .exists(&stored_1024)
             .await
             .unwrap()
     );

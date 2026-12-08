@@ -110,6 +110,16 @@ pub async fn start_email_verification(
             "external auth provider is disabled",
         ));
     }
+    let provider_options =
+        aster_yggdrasil_model::types::external_auth::parse_external_auth_provider_options(
+            provider.options.as_ref(),
+        );
+    if !provider_options.allow_login {
+        return Err(AsterError::auth_forbidden_code(
+            crate::api::error_code::AsterErrorCode::ExternalAuthProviderLoginDisabled,
+            "external auth provider is not available for login",
+        ));
+    }
     if !email_domain_allowed(&provider, &email)? {
         return Err(AsterError::auth_forbidden(
             "external auth email domain is not allowed for this provider",
@@ -135,6 +145,10 @@ pub async fn start_email_verification(
                     "new user registration is disabled",
                 ));
             }
+            crate::config::local_email_policy::LocalEmailPolicy::from_runtime_config(
+                state.runtime_config(),
+            )
+            .check(&email)?;
         }
     }
 
@@ -219,6 +233,16 @@ pub async fn confirm_email_verification(
     if !provider.enabled {
         return Err(AsterError::auth_forbidden(
             "external auth provider is disabled",
+        ));
+    }
+    let provider_options =
+        aster_yggdrasil_model::types::external_auth::parse_external_auth_provider_options(
+            provider.options.as_ref(),
+        );
+    if !provider_options.allow_login {
+        return Err(AsterError::auth_forbidden_code(
+            crate::api::error_code::AsterErrorCode::ExternalAuthProviderLoginDisabled,
+            "external auth provider is not available for login",
         ));
     }
 

@@ -159,28 +159,54 @@ pub async fn delete_by_id<C: ConnectionTrait>(
     Ok(Some(existing))
 }
 
+pub async fn update_name_by_id_with_limit<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    name: &str,
+    max_renames: Option<i64>,
+) -> Result<Option<minecraft_profile::Model>> {
+    use sea_orm::sea_query::Expr;
+
+    let mut query = MinecraftProfile::update_many()
+        .col_expr(
+            minecraft_profile::Column::Name,
+            Expr::value(name.to_string()),
+        )
+        .col_expr(
+            minecraft_profile::Column::NormalizedName,
+            Expr::value(normalize_profile_name(name)),
+        )
+        .col_expr(
+            minecraft_profile::Column::RenameCount,
+            Expr::col(minecraft_profile::Column::RenameCount).add(1),
+        )
+        .col_expr(
+            minecraft_profile::Column::UpdatedAt,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(minecraft_profile::Column::Id.eq(id));
+    if let Some(max_renames) = max_renames {
+        query = query.filter(minecraft_profile::Column::RenameCount.lt(max_renames));
+    }
+    let result = query
+        .exec(db)
+        .await
+        .map_aster_err(AsterError::database_operation)?;
+    if result.rows_affected == 0 {
+        return Ok(None);
+    }
+    MinecraftProfile::find_by_id(id)
+        .one(db)
+        .await
+        .map_aster_err(AsterError::database_operation)
+}
+
 pub async fn update_name_by_id<C: ConnectionTrait>(
     db: &C,
     id: i64,
     name: &str,
 ) -> Result<Option<minecraft_profile::Model>> {
-    let Some(existing) = MinecraftProfile::find_by_id(id)
-        .one(db)
-        .await
-        .map_aster_err(AsterError::database_operation)?
-    else {
-        return Ok(None);
-    };
-    let mut active: minecraft_profile::ActiveModel = existing.into();
-    active.name = Set(name.to_string());
-    active.normalized_name = Set(normalize_profile_name(name));
-    active.rename_count = Set(active.rename_count.unwrap() + 1);
-    active.updated_at = Set(chrono::Utc::now());
-    let updated = active
-        .update(db)
-        .await
-        .map_aster_err(AsterError::database_operation)?;
-    Ok(Some(updated))
+    update_name_by_id_with_limit(db, id, name, None).await
 }
 
 pub async fn touch_by_id<C: ConnectionTrait>(

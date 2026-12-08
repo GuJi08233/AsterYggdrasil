@@ -1,9 +1,9 @@
 use actix_web::HttpRequest;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 
 use crate::config::yggdrasil::RuntimeYggdrasilPolicy;
 use crate::db::repository::{minecraft_profile_repo, yggdrasil_token_repo};
-use crate::errors::Result;
+use crate::errors::{AsterError, Result};
 use crate::runtime::{CacheRuntimeState, DatabaseRuntimeState};
 use crate::services::ban_service;
 use aster_forge_crypto::sha256_hex;
@@ -39,6 +39,14 @@ async fn issue_token_in_connection<C: sea_orm::ConnectionTrait>(
         has_ip_address = ip_address.is_some(),
         "creating yggdrasil token"
     );
+    let clamped_ttl_days = token_ttl_days.clamp(1, 3650);
+    let expires_at = chrono::TimeDelta::try_days(clamped_ttl_days)
+        .and_then(|delta| now.checked_add_signed(delta))
+        .ok_or_else(|| {
+            AsterError::validation_error(format!(
+                "invalid yggdrasil token ttl days: {token_ttl_days}"
+            ))
+        })?;
     let token = yggdrasil_token_repo::create(
         db,
         yggdrasil_token_repo::CreateYggdrasilToken {
@@ -47,7 +55,7 @@ async fn issue_token_in_connection<C: sea_orm::ConnectionTrait>(
             client_token,
             selected_profile_id,
             issued_at: now,
-            expires_at: now + Duration::days(token_ttl_days),
+            expires_at,
             user_agent,
             ip_address,
         },
@@ -286,6 +294,30 @@ where
             token_id = token.id,
             user_id = token.user_id,
             "yggdrasil token rejected because client token did not match"
+        );
+        return Err(YggdrasilError::new(YggdrasilErrorKind::InvalidToken));
+    }
+    let user = match crate::db::repository::user_repo::find_by_id(state.reader_db(), token.user_id)
+        .await
+    {
+        Ok(user) => user,
+        Err(crate::errors::AsterError::RecordNotFound(_)) => {
+            tracing::debug!(
+                token_id = token.id,
+                user_id = token.user_id,
+                "yggdrasil token rejected because user no longer exists"
+            );
+            return Err(YggdrasilError::new(YggdrasilErrorKind::InvalidToken));
+        }
+        Err(error) => return Err(YggdrasilError::from(error)),
+    };
+    if !user.status.is_active() || user.must_change_password {
+        tracing::debug!(
+            token_id = token.id,
+            user_id = token.user_id,
+            status = ?user.status,
+            must_change_password = user.must_change_password,
+            "yggdrasil token rejected because user is inactive or must change password"
         );
         return Err(YggdrasilError::new(YggdrasilErrorKind::InvalidToken));
     }

@@ -676,8 +676,12 @@ pub(super) async fn resolve_external_auth_user_with_options(
     if options.allow_verified_email_auto_link
         && provider.auto_link_verified_email_enabled
         && claims.email_verified
-        && let Some(email) = claims.email.as_deref()
-        && let Some(user) = user_repo::find_by_email(state.writer_db(), email).await?
+        && let Some(email) = claims
+            .email
+            .as_deref()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+        && let Some(user) = user_repo::find_by_email(state.writer_db(), &email).await?
     {
         if !user.status.is_active() {
             tracing::debug!(
@@ -687,6 +691,16 @@ pub(super) async fn resolve_external_auth_user_with_options(
                 "external auth resolution rejected inactive email-linked user"
             );
             return Err(AsterError::auth_forbidden("account is disabled"));
+        }
+        if user.email_verified_at.is_none() {
+            tracing::debug!(
+                provider_id = provider.id,
+                user_id = user.id,
+                "external auth resolution rejected auto-link to unverified local account"
+            );
+            return Err(AsterError::auth_forbidden(
+                "local account email is not verified",
+            ));
         }
         create_identity_for_claims(state.writer_db(), user.id, provider, claims, now, metadata)
             .await?;
@@ -704,7 +718,12 @@ pub(super) async fn resolve_external_auth_user_with_options(
 
     if provider.auto_provision_enabled {
         let auth_policy = RuntimeAuthPolicy::from_runtime_config(state.runtime_config());
-        let Some(email) = claims.email.as_deref().filter(|email| !email.is_empty()) else {
+        let Some(email) = claims
+            .email
+            .as_deref()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|email| !email.is_empty())
+        else {
             tracing::debug!(
                 provider_id = provider.id,
                 "external auth resolution cannot auto provision without email claim"
@@ -727,7 +746,7 @@ pub(super) async fn resolve_external_auth_user_with_options(
             );
             return Ok(None);
         }
-        if user_repo::find_by_email(state.writer_db(), email)
+        if user_repo::find_by_email(state.writer_db(), &email)
             .await?
             .is_some()
         {

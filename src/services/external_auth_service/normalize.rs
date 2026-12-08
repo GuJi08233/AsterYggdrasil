@@ -128,7 +128,7 @@ pub(super) fn normalize_flow_token(value: &str) -> Result<String> {
 }
 
 pub(super) fn normalize_email_for_external_auth(value: &str) -> Result<String> {
-    let email = value.trim().to_string();
+    let email = aster_forge_validation::email::normalize_email(value)?;
     auth_service::validate_email(&email)?;
     Ok(email)
 }

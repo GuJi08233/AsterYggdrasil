@@ -326,9 +326,13 @@ pub async fn delete_minecraft_profile(
     );
     validate_profile_uuid(&uuid)?;
     let profile = find_profile_by_uuid(state.get_ref(), &uuid).await?;
-    let Some(deleted) =
-        yggdrasil_service::delete_profile_for_user(state.get_ref(), profile.user_id, &profile.uuid)
-            .await?
+    let Some(deleted) = yggdrasil_service::delete_profile_for_admin(
+        state.get_ref(),
+        profile.user_id,
+        &profile.uuid,
+        false,
+    )
+    .await?
     else {
         return Err(AsterError::record_not_found(format!(
             "minecraft profile '{uuid}'"

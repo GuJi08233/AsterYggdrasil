@@ -1222,7 +1222,9 @@ pub async fn delete_session(
         session_id,
         "auth revoke session request received"
     );
-    ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    if access_cookie_token(&req).is_some() {
+        ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    }
     let refresh_token = req
         .cookie(REFRESH_COOKIE)
         .map(|cookie| cookie.value().to_string());
@@ -1312,6 +1314,9 @@ pub async fn start_passkey_registration(
     body: web::Json<PasskeyRegisterStartReq>,
 ) -> Result<HttpResponse> {
     let user = auth_service::current_user(state.get_ref(), &req).await?;
+    if access_cookie_token(&req).is_some() {
+        ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    }
     tracing::debug!(
         user_id = user.id,
         has_name = body.name.is_some(),
@@ -1343,7 +1348,9 @@ pub async fn finish_passkey_registration(
 ) -> Result<HttpResponse> {
     let user = auth_service::current_user(state.get_ref(), &req).await?;
     tracing::debug!(user_id = user.id, flow_id = %body.flow_id, has_name = body.name.is_some(), "auth passkey registration finish request received");
-    ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    if access_cookie_token(&req).is_some() {
+        ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    }
     let passkey = passkey_service::finish_registration(
         state.get_ref(),
         user.id,
@@ -1394,7 +1401,9 @@ pub async fn rename_passkey(
     body: web::Json<PatchPasskeyReq>,
 ) -> Result<HttpResponse> {
     let user = auth_service::current_user(state.get_ref(), &req).await?;
-    ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    if access_cookie_token(&req).is_some() {
+        ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    }
     let id = path.into_inner();
     tracing::debug!(
         user_id = user.id,
@@ -1455,7 +1464,9 @@ pub async fn delete_passkey(
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
     let user = auth_service::current_user(state.get_ref(), &req).await?;
-    ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    if access_cookie_token(&req).is_some() {
+        ensure_cookie_write_allowed(state.get_ref(), &req)?;
+    }
     let id = path.into_inner();
     tracing::debug!(
         user_id = user.id,

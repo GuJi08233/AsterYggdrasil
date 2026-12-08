@@ -847,6 +847,16 @@ pub async fn current_user<S>(state: &S, req: &HttpRequest) -> Result<user::Model
 where
     S: SharedRuntimeState,
 {
+    if crate::api::request_auth::access_cookie_token(req).is_some()
+        && aster_forge_middleware::actix::csrf::is_unsafe_method(req.method())
+    {
+        crate::api::middleware::csrf::ensure_request_source_allowed(
+            req,
+            state.runtime_config(),
+            aster_forge_middleware::actix::csrf::RequestSourceMode::OptionalWhenPresent,
+        )?;
+        crate::api::middleware::csrf::ensure_double_submit_token(req)?;
+    }
     let token = crate::api::request_auth::access_token(req)
         .ok_or_else(|| AsterError::auth_token_invalid("missing access token"))?;
     let (user, claims) = current_user_and_claims_from_token(state, &token).await?;
@@ -1246,7 +1256,13 @@ where
     .check(&normalized_email)?;
     ensure_email_available(state.writer_db(), &normalized_email, Some(existing.id)).await?;
     if existing.pending_email.as_deref() == Some(normalized_email.as_str())
-        && !register_activation_resend_allowed(state, state.writer_db(), existing.id).await?
+        && !contact_verification_resend_allowed(
+            state,
+            state.writer_db(),
+            existing.id,
+            VerificationPurpose::ContactChange,
+        )
+        .await?
     {
         return Err(AsterError::rate_limited(
             "please wait before resending verification email",
@@ -1312,7 +1328,14 @@ where
     )
     .check_not_blocked(&pending_email)?;
     ensure_email_available(state.writer_db(), &pending_email, Some(user.id)).await?;
-    if !register_activation_resend_allowed(state, state.writer_db(), user.id).await? {
+    if !contact_verification_resend_allowed(
+        state,
+        state.writer_db(),
+        user.id,
+        VerificationPurpose::ContactChange,
+    )
+    .await?
+    {
         return Ok(None);
     }
 
@@ -1393,7 +1416,7 @@ pub async fn confirm_password_reset<S>(
     new_password: &str,
 ) -> Result<AuthUserInfo>
 where
-    S: DatabaseRuntimeState + RuntimeConfigRuntimeState,
+    S: crate::runtime::CacheRuntimeState + DatabaseRuntimeState + RuntimeConfigRuntimeState,
 {
     validate_password(new_password)?;
     let token_hash = sha256_hex(token.as_bytes());
@@ -1420,6 +1443,9 @@ where
     }
 
     let site_name = crate::config::branding::title_or_default(state.runtime_config());
+    let token_hashes =
+        crate::services::yggdrasil_service::invalidate_token_cache_for_user(state, record.user_id)
+            .await?;
     let updated = crate::db::transaction::with_transaction(state.writer_db(), async |txn| {
         let existing_user = user_repo::find_by_id(txn, record.user_id).await?;
         if !existing_user.status.is_active() {
@@ -1442,6 +1468,8 @@ where
         }
         let updated =
             update_password_in_connection(state, txn, existing_user, new_password).await?;
+        user_repo::revoke_sessions_for_user(txn, updated.id).await?;
+        crate::db::repository::yggdrasil_token_repo::revoke_all_for_user(txn, updated.id).await?;
         mail_outbox_service::enqueue(
             txn,
             require_user_email(&updated)?,
@@ -1452,6 +1480,7 @@ where
         Ok(updated)
     })
     .await?;
+    crate::services::yggdrasil_service::invalidate_token_cache_hashes(state, &token_hashes).await;
     auth_user_info(state, updated).await
 }
 
@@ -1490,7 +1519,14 @@ where
     {
         return Ok(RegisterActivationResendOutcome::EmailPolicyRejected);
     }
-    if !register_activation_resend_allowed(state, state.writer_db(), user.id).await? {
+    if !contact_verification_resend_allowed(
+        state,
+        state.writer_db(),
+        user.id,
+        VerificationPurpose::RegisterActivation,
+    )
+    .await?
+    {
         return Ok(RegisterActivationResendOutcome::Cooldown);
     }
 
@@ -1608,24 +1644,20 @@ where
                         .update(txn)
                         .await
                         .map_aster_err(AsterError::database_operation)?;
-                    mail_outbox_service::enqueue(
-                        txn,
-                        previous_email.as_deref().ok_or_else(|| {
-                            AsterError::validation_error("account does not have an email address")
-                        })?,
-                        Some(&username),
-                        MailTemplatePayload::contact_change_notice(
-                            &username,
-                            previous_email.as_deref().ok_or_else(|| {
-                                AsterError::validation_error(
-                                    "account does not have an email address",
-                                )
-                            })?,
-                            &target,
-                            &site_name,
-                        ),
-                    )
-                    .await?;
+                    if let Some(previous_email) = previous_email.as_deref() {
+                        mail_outbox_service::enqueue(
+                            txn,
+                            previous_email,
+                            Some(&username),
+                            MailTemplatePayload::contact_change_notice(
+                                &username,
+                                previous_email,
+                                &target,
+                                &site_name,
+                            ),
+                        )
+                        .await?;
+                    }
                 }
             }
             VerificationPurpose::PasswordReset => {
@@ -1651,7 +1683,12 @@ pub async fn cleanup_expired_contact_verification_tokens<S: DatabaseRuntimeState
     contact_verification_token_repo::delete_expired(state.writer_db()).await
 }
 
-async fn register_activation_resend_allowed<S, C>(state: &S, db: &C, user_id: i64) -> Result<bool>
+async fn contact_verification_resend_allowed<S, C>(
+    state: &S,
+    db: &C,
+    user_id: i64,
+    purpose: VerificationPurpose,
+) -> Result<bool>
 where
     S: RuntimeConfigRuntimeState,
     C: ConnectionTrait,
@@ -1663,7 +1700,7 @@ where
         db,
         user_id,
         VerificationChannel::Email,
-        VerificationPurpose::RegisterActivation,
+        purpose,
     )
     .await?
     else {

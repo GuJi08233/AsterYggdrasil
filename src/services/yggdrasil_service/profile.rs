@@ -305,6 +305,36 @@ where
     );
     ban_service::ensure_user_not_banned(state, user_id, UserBanScope::MinecraftProfileManage)
         .await?;
+    delete_profile_inner(state, user_id, uuid, false).await
+}
+
+pub async fn delete_profile_for_admin<S>(
+    state: &S,
+    user_id: i64,
+    uuid: &str,
+    allow_microsoft: bool,
+) -> Result<Option<DeleteMinecraftProfileResult>>
+where
+    S: CacheRuntimeState + DatabaseRuntimeState + ObjectStorageRuntimeState,
+{
+    tracing::debug!(
+        user_id,
+        profile_uuid = uuid,
+        allow_microsoft,
+        "deleting minecraft profile for admin"
+    );
+    delete_profile_inner(state, user_id, uuid, allow_microsoft).await
+}
+
+async fn delete_profile_inner<S>(
+    state: &S,
+    user_id: i64,
+    uuid: &str,
+    allow_microsoft: bool,
+) -> Result<Option<DeleteMinecraftProfileResult>>
+where
+    S: CacheRuntimeState + DatabaseRuntimeState + ObjectStorageRuntimeState,
+{
     let Some(profile) =
         minecraft_profile_repo::find_by_uuid_for_user(state.reader_db(), uuid, user_id).await?
     else {
@@ -315,7 +345,7 @@ where
         );
         return Ok(None);
     };
-    if profile.source == MinecraftProfileSource::Microsoft {
+    if !allow_microsoft && profile.source == MinecraftProfileSource::Microsoft {
         tracing::debug!(
             user_id,
             profile_id = profile.id,
@@ -328,7 +358,8 @@ where
         ));
     }
 
-    super::token::invalidate_token_cache_for_selected_profile(state, profile.id).await?;
+    let token_hashes =
+        super::token::invalidate_token_cache_for_selected_profile(state, profile.id).await?;
     let deleted_textures = texture_service::delete_all_textures_for_profile(state, &profile)
         .await
         .map_err(|error| AsterError::internal_error(error.protocol_message()))?;
@@ -338,6 +369,20 @@ where
     let deleted_profile = minecraft_profile_repo::delete_by_id(state.writer_db(), profile.id)
         .await?
         .unwrap_or_else(|| profile.clone());
+
+    // Clear token cache again after revocation/deletion so concurrent requests
+    // that repopulated cache entries during the operation observe revocation.
+    super::token::invalidate_token_cache_hashes(state, &token_hashes).await;
+    crate::services::yggdrasil_service::invalidate_profile_name_summary_cache(
+        state,
+        &deleted_profile.name,
+    )
+    .await;
+    crate::services::yggdrasil_service::invalidate_profile_properties_cache(
+        state,
+        deleted_profile.id,
+    )
+    .await;
 
     tracing::debug!(
         user_id,
@@ -433,6 +478,7 @@ where
             "profile rename limit reached",
         ));
     }
+    ensure_name_not_reserved_by_mojang(state, new_name).await?;
 
     if profile_name_taken(
         state.reader_db(),
@@ -454,15 +500,36 @@ where
         ));
     }
 
+    let max_renames_i64 = i64::try_from(policy.max_profile_renames).unwrap_or(i64::MAX);
     let old_name = profile.name.clone();
     let token_hashes =
         super::token::invalidate_token_cache_for_selected_profile(state, profile.id).await?;
     let result = crate::db::transaction::with_transaction(state.writer_db(), async |txn| {
-        let updated = minecraft_profile_repo::update_name_by_id(txn, profile.id, new_name)
-            .await?
-            .ok_or_else(|| {
-                AsterError::record_not_found(format!("minecraft profile '{}'", profile.uuid))
-            })?;
+        let updated = match minecraft_profile_repo::update_name_by_id_with_limit(
+            txn,
+            profile.id,
+            new_name,
+            Some(max_renames_i64),
+        )
+        .await?
+        {
+            Some(updated) => updated,
+            None => {
+                if minecraft_profile_repo::find_by_uuid(txn, &profile.uuid)
+                    .await?
+                    .is_some()
+                {
+                    return Err(AsterError::validation_error_code(
+                        crate::api::error_code::AsterErrorCode::MinecraftProfileRenameLimitExceeded,
+                        "profile rename limit reached",
+                    ));
+                }
+                return Err(AsterError::record_not_found(format!(
+                    "minecraft profile '{}'",
+                    profile.uuid
+                )));
+            }
+        };
         let temporarily_invalidated_token_count =
             yggdrasil_token_repo::temporarily_invalidate_all_for_selected_profile(txn, profile.id)
                 .await?;
@@ -484,6 +551,11 @@ where
     crate::services::yggdrasil_service::invalidate_profile_name_summary_cache(
         state,
         &result.profile.name,
+    )
+    .await;
+    crate::services::yggdrasil_service::invalidate_profile_properties_cache(
+        state,
+        result.profile.id,
     )
     .await;
     Ok(result)

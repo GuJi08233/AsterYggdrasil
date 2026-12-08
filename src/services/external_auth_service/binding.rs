@@ -400,6 +400,11 @@ pub async fn check_device_code_status(
 
     let provider =
         external_auth_provider_repo::find_by_id(state.writer_db(), flow.provider_id).await?;
+    if !provider.enabled {
+        return Err(AsterError::auth_forbidden(
+            "external auth provider is disabled",
+        ));
+    }
 
     let http_client = reqwest::Client::builder()
         .user_agent(OUTBOUND_HTTP_USER_AGENT)

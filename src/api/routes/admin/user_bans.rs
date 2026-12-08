@@ -95,9 +95,10 @@ pub async fn create_user_ban(
 ) -> Result<HttpResponse> {
     validate_request(&*body)?;
     let actor = auth_service::current_user(state.get_ref(), &req).await?;
+    let admin_actor = crate::services::admin_user_service::AdminActor::new(actor.id, actor.role);
     let ban = ban_service::create_user_ban(
         state.get_ref(),
-        actor.id,
+        admin_actor,
         ban_service::CreateUserBanInput {
             target_user_id: path.into_inner(),
             scopes: body.scopes.clone(),
@@ -144,9 +145,10 @@ pub async fn update_user_ban(
 ) -> Result<HttpResponse> {
     validate_request(&*body)?;
     let actor = auth_service::current_user(state.get_ref(), &req).await?;
+    let admin_actor = crate::services::admin_user_service::AdminActor::new(actor.id, actor.role);
     let ban = ban_service::update_user_ban(
         state.get_ref(),
-        actor.id,
+        admin_actor,
         path.into_inner(),
         ban_service::UpdateUserBanInput {
             scopes: body.scopes.clone(),
@@ -193,9 +195,10 @@ pub async fn revoke_user_ban(
 ) -> Result<HttpResponse> {
     validate_request(&*body)?;
     let actor = auth_service::current_user(state.get_ref(), &req).await?;
+    let admin_actor = crate::services::admin_user_service::AdminActor::new(actor.id, actor.role);
     let ban = ban_service::revoke_user_ban(
         state.get_ref(),
-        actor.id,
+        admin_actor,
         path.into_inner(),
         body.revoke_note.clone(),
     )

@@ -312,14 +312,14 @@ pub async fn finish_callback(
                 .and_then(|v| v.get("linuxdo_trust_level")?.as_i64())
         });
         let min_trust_level = linuxdo_opts.min_trust_level;
-        if let Some(level) = user_trust_level
-            && level < i64::from(min_trust_level)
+        if min_trust_level > 0
+            && user_trust_level.is_none_or(|level| level < i64::from(min_trust_level))
         {
             tracing::debug!(
                 provider_id = provider.id,
-                user_trust_level = level,
+                user_trust_level = ?user_trust_level,
                 min_trust_level = min_trust_level,
-                "LinuxDo callback rejected: trust level below minimum"
+                "LinuxDo callback rejected: trust level missing or below minimum"
             );
             return Err(AsterError::auth_forbidden(
                 "LinuxDO trust level below minimum requirement",
@@ -552,6 +552,7 @@ pub(super) async fn exchange_linuxdo_callback(
 ) -> Result<LinuxDoExchangeResult> {
     let http_client = reqwest::Client::builder()
         .user_agent(OUTBOUND_HTTP_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|err| AsterError::internal_error(format!("failed to build HTTP client: {err}")))?;
 

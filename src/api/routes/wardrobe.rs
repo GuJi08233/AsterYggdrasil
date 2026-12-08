@@ -741,6 +741,9 @@ struct ReceivedTextureUpload {
     file_path: std::path::PathBuf,
 }
 
+const MAX_IGNORED_MULTIPART_FIELD_BYTES: usize = 64 * 1024;
+const MAX_WARDROBE_DISPLAY_NAME_FIELD_BYTES: usize = 512;
+
 async fn receive_texture_upload(
     state: &AppState,
     mut payload: Multipart,
@@ -752,7 +755,7 @@ async fn receive_texture_upload(
     let mut texture_model = MinecraftTextureModel::Default;
     let mut visibility = MinecraftTextureVisibility::Private;
     let mut display_name = None;
-    let mut file_path = None;
+    let mut file_path: Option<std::path::PathBuf> = None;
     let mut field_count = 0_u64;
     tracing::debug!(
         texture_type = ?texture_type,
@@ -760,73 +763,95 @@ async fn receive_texture_upload(
         "receiving wardrobe texture multipart payload"
     );
 
-    while let Some(field) = payload.next().await {
-        field_count += 1;
-        let mut field = field.map_err(|error| {
-            texture_service::TextureError::with_detail(
-                texture_service::TextureErrorKind::InvalidPng,
-                format!("Invalid multipart payload: {error}"),
-            )
-        })?;
-        match field.name() {
-            Some("model") => {
-                tracing::debug!(field_count, "reading wardrobe texture model field");
-                let text = read_small_text_field(&mut field).await?;
-                texture_model = texture_service::parse_skin_model(Some(&text))?;
-                tracing::debug!(
-                    field_count,
-                    texture_model = ?texture_model,
-                    "parsed wardrobe texture model field"
-                );
-            }
-            Some("visibility") => {
-                tracing::debug!(field_count, "reading wardrobe texture visibility field");
-                let text = read_small_text_field(&mut field).await?;
-                visibility =
-                    MinecraftTextureVisibility::parse_form_value(&text).ok_or_else(|| {
-                        texture_service::TextureError::with_detail(
-                            texture_service::TextureErrorKind::InvalidDimensions,
-                            "Invalid texture visibility.",
-                        )
-                    })?;
-                tracing::debug!(
-                    field_count,
-                    visibility = ?visibility,
-                    "parsed wardrobe texture visibility field"
-                );
-            }
-            Some("name") | Some("display_name") => {
-                tracing::debug!(field_count, "reading wardrobe texture display name field");
-                display_name = Some(read_small_text_field(&mut field).await?);
-            }
-            Some("file") => {
-                if !is_png_field(&field) {
+    let result: std::result::Result<(), texture_service::TextureError> = async {
+        while let Some(field) = payload.next().await {
+            field_count += 1;
+            let mut field = field.map_err(|error| {
+                texture_service::TextureError::with_detail(
+                    texture_service::TextureErrorKind::InvalidPng,
+                    format!("Invalid multipart payload: {error}"),
+                )
+            })?;
+            match field.name() {
+                Some("model") => {
+                    tracing::debug!(field_count, "reading wardrobe texture model field");
+                    let text = read_small_text_field(&mut field, 128).await?;
+                    texture_model = texture_service::parse_skin_model(Some(&text))?;
                     tracing::debug!(
                         field_count,
-                        "wardrobe texture upload rejected non-png file field"
+                        texture_model = ?texture_model,
+                        "parsed wardrobe texture model field"
                     );
-                    return Err(texture_service::TextureError::new(
-                        texture_service::TextureErrorKind::InvalidContentType,
-                    ));
                 }
-                let path = texture_upload_temp_path(state);
-                tracing::debug!(field_count, "writing wardrobe texture file field");
-                texture_service::write_multipart_texture_field_to_file(
-                    &mut field,
-                    &path,
-                    policy.max_texture_upload_bytes,
-                )
-                .await?;
-                file_path = Some(path);
-            }
-            _ => {
-                tracing::debug!(
-                    field_count,
-                    "draining ignored wardrobe texture multipart field"
-                );
-                drain_field(&mut field).await?
+                Some("visibility") => {
+                    tracing::debug!(field_count, "reading wardrobe texture visibility field");
+                    let text = read_small_text_field(&mut field, 128).await?;
+                    visibility =
+                        MinecraftTextureVisibility::parse_form_value(&text).ok_or_else(|| {
+                            texture_service::TextureError::with_detail(
+                                texture_service::TextureErrorKind::InvalidDimensions,
+                                "Invalid texture visibility.",
+                            )
+                        })?;
+                    tracing::debug!(
+                        field_count,
+                        visibility = ?visibility,
+                        "parsed wardrobe texture visibility field"
+                    );
+                }
+                Some("name") | Some("display_name") => {
+                    tracing::debug!(field_count, "reading wardrobe texture display name field");
+                    let text =
+                        read_small_text_field(&mut field, MAX_WARDROBE_DISPLAY_NAME_FIELD_BYTES)
+                            .await?;
+                    if text.trim().chars().count() > 96 {
+                        return Err(texture_service::TextureError::with_detail(
+                            texture_service::TextureErrorKind::InvalidDimensions,
+                            "Texture display name must not exceed 96 characters.",
+                        ));
+                    }
+                    display_name = Some(text);
+                }
+                Some("file") => {
+                    if !is_png_field(&field) {
+                        tracing::debug!(
+                            field_count,
+                            "wardrobe texture upload rejected non-png file field"
+                        );
+                        return Err(texture_service::TextureError::new(
+                            texture_service::TextureErrorKind::InvalidContentType,
+                        ));
+                    }
+                    let path = texture_upload_temp_path(state);
+                    tracing::debug!(field_count, "writing wardrobe texture file field");
+                    texture_service::write_multipart_texture_field_to_file(
+                        &mut field,
+                        &path,
+                        policy.max_texture_upload_bytes,
+                    )
+                    .await?;
+                    if let Some(previous_path) = file_path.replace(path) {
+                        cleanup_upload_file(&previous_path).await;
+                    }
+                }
+                _ => {
+                    tracing::debug!(
+                        field_count,
+                        "draining ignored wardrobe texture multipart field"
+                    );
+                    drain_field(&mut field).await?
+                }
             }
         }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = result {
+        if let Some(path) = file_path.as_deref() {
+            cleanup_upload_file(path).await;
+        }
+        return Err(error);
     }
 
     if texture_type == MinecraftTextureType::Cape {
@@ -860,8 +885,9 @@ async fn receive_texture_upload(
 
 async fn read_small_text_field(
     field: &mut actix_multipart::Field,
+    max_bytes: usize,
 ) -> std::result::Result<String, texture_service::TextureError> {
-    let bytes = field.bytes(128).await.map_err(|_| {
+    let bytes = field.bytes(max_bytes).await.map_err(|_| {
         texture_service::TextureError::with_detail(
             texture_service::TextureErrorKind::InvalidDimensions,
             "Multipart text field is too large.",
@@ -890,13 +916,21 @@ async fn drain_field(
     field: &mut actix_multipart::Field,
 ) -> std::result::Result<(), texture_service::TextureError> {
     let mut chunk_count = 0_u64;
+    let mut total_bytes = 0_usize;
     while let Some(chunk) = field.next().await {
-        chunk.map_err(|error| {
+        let chunk = chunk.map_err(|error| {
             texture_service::TextureError::with_detail(
                 texture_service::TextureErrorKind::InvalidPng,
                 format!("Invalid multipart field: {error}"),
             )
         })?;
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > MAX_IGNORED_MULTIPART_FIELD_BYTES {
+            return Err(texture_service::TextureError::with_detail(
+                texture_service::TextureErrorKind::InvalidDimensions,
+                "Ignored multipart field is too large.",
+            ));
+        }
         chunk_count += 1;
     }
     tracing::debug!(chunk_count, "drained wardrobe texture multipart field");

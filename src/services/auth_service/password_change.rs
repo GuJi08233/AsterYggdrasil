@@ -85,17 +85,21 @@ pub async fn change_password<S>(
     new_password: &str,
 ) -> Result<auth_service::AuthUserInfo>
 where
-    S: DatabaseRuntimeState + RuntimeConfigRuntimeState,
+    S: crate::runtime::CacheRuntimeState + DatabaseRuntimeState + RuntimeConfigRuntimeState,
 {
+    let token_hashes =
+        crate::services::yggdrasil_service::invalidate_token_cache_for_user(state, user_id).await?;
     let updated = transaction::with_transaction(state.writer_db(), async |txn| {
         let user =
             verify_change_password_input(state, txn, user_id, current_password, new_password)
                 .await?;
         let updated = update_password_in_connection(state, txn, user, new_password).await?;
         user_repo::revoke_sessions_for_user(txn, updated.id).await?;
+        crate::db::repository::yggdrasil_token_repo::revoke_all_for_user(txn, updated.id).await?;
         Ok(updated)
     })
     .await?;
+    crate::services::yggdrasil_service::invalidate_token_cache_hashes(state, &token_hashes).await;
     auth_service::auth_user_info(state, updated).await
 }
 
@@ -130,15 +134,19 @@ pub async fn set_local_password<S>(
     new_password: &str,
 ) -> Result<auth_service::AuthUserInfo>
 where
-    S: DatabaseRuntimeState + RuntimeConfigRuntimeState,
+    S: crate::runtime::CacheRuntimeState + DatabaseRuntimeState + RuntimeConfigRuntimeState,
 {
+    let token_hashes =
+        crate::services::yggdrasil_service::invalidate_token_cache_for_user(state, user_id).await?;
     let updated = transaction::with_transaction(state.writer_db(), async |txn| {
         let user = verify_set_local_password_input(state, txn, user_id, new_password).await?;
         let updated = update_password_in_connection(state, txn, user, new_password).await?;
         user_repo::revoke_sessions_for_user(txn, updated.id).await?;
+        crate::db::repository::yggdrasil_token_repo::revoke_all_for_user(txn, updated.id).await?;
         Ok(updated)
     })
     .await?;
+    crate::services::yggdrasil_service::invalidate_token_cache_hashes(state, &token_hashes).await;
     auth_service::auth_user_info(state, updated).await
 }
 

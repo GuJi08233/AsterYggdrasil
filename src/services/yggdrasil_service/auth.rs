@@ -68,6 +68,13 @@ where
         );
         return Err(YggdrasilError::new(YggdrasilErrorKind::InvalidCredentials));
     }
+    if login_target.user.must_change_password {
+        tracing::debug!(
+            user_id = login_target.user.id,
+            "yggdrasil authenticate rejected because user must change password"
+        );
+        return Err(YggdrasilError::new(YggdrasilErrorKind::InvalidCredentials));
+    }
     if !crate::services::auth_service::verify_user_password(
         state,
         &body.password,

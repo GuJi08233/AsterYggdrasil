@@ -99,20 +99,19 @@ pub async fn revoke_by_access_hash<C: ConnectionTrait>(
     db: &C,
     access_token_hash: &str,
 ) -> Result<bool> {
-    let Some(token) = find_by_access_hash(db, access_token_hash).await? else {
-        return Ok(false);
-    };
-    if token.revoked_at.is_some() {
-        return Ok(false);
-    }
-
-    let mut active: yggdrasil_token::ActiveModel = token.into();
-    active.revoked_at = Set(Some(Utc::now()));
-    active
-        .update(db)
+    let now = Utc::now();
+    let result = YggdrasilToken::update_many()
+        .col_expr(
+            yggdrasil_token::Column::RevokedAt,
+            sea_orm::sea_query::Expr::value(Some(now)),
+        )
+        .filter(yggdrasil_token::Column::AccessTokenHash.eq(access_token_hash))
+        .filter(yggdrasil_token::Column::RevokedAt.is_null())
+        .filter(yggdrasil_token::Column::ExpiresAt.gt(now))
+        .exec(db)
         .await
         .map_aster_err(AsterError::database_operation)?;
-    Ok(true)
+    Ok(result.rows_affected > 0)
 }
 
 pub async fn revoke_all_for_user<C: ConnectionTrait>(db: &C, user_id: i64) -> Result<u64> {

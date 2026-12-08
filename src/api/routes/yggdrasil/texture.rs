@@ -434,13 +434,43 @@ async fn proxy_forwarded_texture_url(
         );
         return HttpResponse::BadGateway().finish();
     }
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!(error = %error, texture_ref, "failed to read forwarded yggdrasil texture body");
+    let max_bytes = crate::config::yggdrasil::RuntimeYggdrasilPolicy::from_runtime_config(
+        state.runtime_config(),
+    )
+    .max_texture_upload_bytes;
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes)
+    {
+        tracing::warn!(
+            content_length = ?response.content_length(),
+            max_bytes,
+            texture_ref,
+            "forwarded yggdrasil texture upstream exceeded maximum allowed size"
+        );
+        return HttpResponse::BadGateway().finish();
+    }
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                tracing::warn!(error = %error, texture_ref, "failed to read forwarded yggdrasil texture body");
+                return HttpResponse::BadGateway().finish();
+            }
+        };
+        let next_len = bytes.len().saturating_add(chunk.len());
+        if u64::try_from(next_len).unwrap_or(u64::MAX) > max_bytes {
+            tracing::warn!(
+                max_bytes,
+                texture_ref,
+                "forwarded yggdrasil texture upstream stream exceeded maximum allowed size"
+            );
             return HttpResponse::BadGateway().finish();
         }
-    };
+        bytes.extend_from_slice(&chunk);
+    }
     HttpResponse::Ok()
         .content_type("image/png")
         .insert_header((
@@ -459,6 +489,8 @@ struct ReceivedTextureUpload {
     file_path: std::path::PathBuf,
 }
 
+const MAX_IGNORED_MULTIPART_FIELD_BYTES: usize = 64 * 1024;
+
 async fn receive_texture_upload(
     state: &AppState,
     mut payload: Multipart,
@@ -468,7 +500,7 @@ async fn receive_texture_upload(
         state.runtime_config(),
     );
     let mut texture_model = aster_yggdrasil_model::types::yggdrasil::MinecraftTextureModel::Default;
-    let mut file_path = None;
+    let mut file_path: Option<std::path::PathBuf> = None;
     let mut field_count = 0_u64;
     tracing::debug!(
         texture_type = ?texture_type,
@@ -476,59 +508,72 @@ async fn receive_texture_upload(
         "receiving yggdrasil texture upload multipart payload"
     );
 
-    while let Some(field) = payload.next().await {
-        field_count += 1;
-        let mut field = field.map_err(|error| {
-            texture_service::TextureError::with_detail(
-                texture_service::TextureErrorKind::InvalidPng,
-                format!("Invalid multipart payload: {error}"),
-            )
-        })?;
-        match field.name() {
-            Some("model") => {
-                tracing::debug!(
-                    field_count,
-                    "reading yggdrasil texture model multipart field"
-                );
-                let text = read_small_text_field(&mut field).await?;
-                texture_model = texture_service::parse_skin_model(Some(&text))?;
-                tracing::debug!(
-                    field_count,
-                    texture_model = ?texture_model,
-                    "parsed yggdrasil texture model multipart field"
-                );
-            }
-            Some("file") => {
-                if !is_png_field(&field) {
+    let result: std::result::Result<(), texture_service::TextureError> = async {
+        while let Some(field) = payload.next().await {
+            field_count += 1;
+            let mut field = field.map_err(|error| {
+                texture_service::TextureError::with_detail(
+                    texture_service::TextureErrorKind::InvalidPng,
+                    format!("Invalid multipart payload: {error}"),
+                )
+            })?;
+            match field.name() {
+                Some("model") => {
                     tracing::debug!(
                         field_count,
-                        "yggdrasil texture upload rejected non-png file field"
+                        "reading yggdrasil texture model multipart field"
                     );
-                    return Err(texture_service::TextureError::new(
-                        texture_service::TextureErrorKind::InvalidContentType,
-                    ));
+                    let text = read_small_text_field(&mut field).await?;
+                    texture_model = texture_service::parse_skin_model(Some(&text))?;
+                    tracing::debug!(
+                        field_count,
+                        texture_model = ?texture_model,
+                        "parsed yggdrasil texture model multipart field"
+                    );
                 }
-                let path = texture_upload_temp_path(state);
-                tracing::debug!(
-                    field_count,
-                    "writing yggdrasil texture file multipart field"
-                );
-                texture_service::write_multipart_texture_field_to_file(
-                    &mut field,
-                    &path,
-                    policy.max_texture_upload_bytes,
-                )
-                .await?;
-                file_path = Some(path);
-            }
-            _ => {
-                tracing::debug!(
-                    field_count,
-                    "draining ignored yggdrasil texture multipart field"
-                );
-                drain_field(&mut field).await?
+                Some("file") => {
+                    if !is_png_field(&field) {
+                        tracing::debug!(
+                            field_count,
+                            "yggdrasil texture upload rejected non-png file field"
+                        );
+                        return Err(texture_service::TextureError::new(
+                            texture_service::TextureErrorKind::InvalidContentType,
+                        ));
+                    }
+                    let path = texture_upload_temp_path(state);
+                    tracing::debug!(
+                        field_count,
+                        "writing yggdrasil texture file multipart field"
+                    );
+                    texture_service::write_multipart_texture_field_to_file(
+                        &mut field,
+                        &path,
+                        policy.max_texture_upload_bytes,
+                    )
+                    .await?;
+                    if let Some(previous_path) = file_path.replace(path) {
+                        cleanup_upload_file(&previous_path).await;
+                    }
+                }
+                _ => {
+                    tracing::debug!(
+                        field_count,
+                        "draining ignored yggdrasil texture multipart field"
+                    );
+                    drain_field(&mut field).await?
+                }
             }
         }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = result {
+        if let Some(path) = file_path.as_deref() {
+            cleanup_upload_file(path).await;
+        }
+        return Err(error);
     }
 
     if texture_type == MinecraftTextureType::Cape {
@@ -588,13 +633,21 @@ async fn drain_field(
     field: &mut actix_multipart::Field,
 ) -> std::result::Result<(), texture_service::TextureError> {
     let mut chunk_count = 0_u64;
+    let mut total_bytes = 0_usize;
     while let Some(chunk) = field.next().await {
-        chunk.map_err(|error| {
+        let chunk = chunk.map_err(|error| {
             texture_service::TextureError::with_detail(
                 texture_service::TextureErrorKind::InvalidPng,
                 format!("Invalid multipart field: {error}"),
             )
         })?;
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > MAX_IGNORED_MULTIPART_FIELD_BYTES {
+            return Err(texture_service::TextureError::with_detail(
+                texture_service::TextureErrorKind::InvalidDimensions,
+                "Ignored multipart field is too large.",
+            ));
+        }
         chunk_count += 1;
     }
     tracing::debug!(chunk_count, "drained yggdrasil texture multipart field");

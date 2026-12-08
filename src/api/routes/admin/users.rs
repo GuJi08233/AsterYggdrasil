@@ -17,11 +17,15 @@ use aster_forge_api::{CreatedAtCursorQuery, LimitQuery, parse_datetime_id_cursor
 use aster_forge_api::{CursorPage, DateTimeIdCursor};
 use aster_yggdrasil_model::types::user::{UserRole, UserStatus};
 
-fn current_admin_user_id(req: &HttpRequest) -> Result<i64> {
+fn current_admin_actor(req: &HttpRequest) -> Result<admin_user_service::AdminActor> {
     req.extensions()
         .get::<AuthUserInfo>()
-        .map(|user| user.id)
+        .map(|user| admin_user_service::AdminActor::new(user.id, user.role))
         .ok_or_else(|| AsterError::internal_error("missing authenticated user in request context"))
+}
+
+fn current_admin_user_id(req: &HttpRequest) -> Result<i64> {
+    current_admin_actor(req).map(|actor| actor.user_id)
 }
 
 fn user_audit_details(user: &admin_user_service::AdminUserInfo) -> Option<serde_json::Value> {
@@ -110,8 +114,10 @@ pub async fn create_user(
         status = ?body.status.unwrap_or(UserStatus::Active),
         "admin creating user"
     );
+    let actor = current_admin_actor(&req)?;
     let output = admin_user_service::create_user(
         state.get_ref(),
+        actor,
         admin_user_service::AdminCreateUserInput {
             username: body.username.clone(),
             email: body.email.clone(),
@@ -124,7 +130,7 @@ pub async fn create_user(
     )
     .await?;
     let user = &output.user;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    let ctx = audit_service::AuditContext::from_request(&req, actor.user_id);
     audit_service::log_with_details(
         state.get_ref(),
         &ctx,
@@ -331,8 +337,10 @@ pub async fn update_user(
         must_change_password_changed = body.must_change_password.is_some(),
         "admin updating user"
     );
+    let actor = current_admin_actor(&req)?;
     let user = admin_user_service::update_user(
         state.get_ref(),
+        actor,
         user_id,
         admin_user_service::AdminUpdateUserInput {
             username: body.username.clone(),
@@ -345,7 +353,7 @@ pub async fn update_user(
         },
     )
     .await?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    let ctx = audit_service::AuditContext::from_request(&req, actor.user_id);
     let action = if body.status == Some(UserStatus::Disabled) {
         audit_service::AuditAction::AdminDisableUser
     } else {
@@ -390,9 +398,10 @@ pub async fn revoke_user_sessions(
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
     let user_id = *path;
+    let actor = current_admin_actor(&req)?;
     tracing::debug!(user_id, "admin revoking user sessions");
-    let removed = admin_user_service::revoke_user_sessions(state.get_ref(), user_id).await?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    let removed = admin_user_service::revoke_user_sessions(state.get_ref(), actor, user_id).await?;
+    let ctx = audit_service::AuditContext::from_request(&req, actor.user_id);
     audit_service::log_with_details(
         state.get_ref(),
         &ctx,
@@ -431,9 +440,10 @@ pub async fn delete_user(
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
     let user_id = *path;
+    let actor = current_admin_actor(&req)?;
     tracing::debug!(user_id, "admin deleting user");
-    let output = admin_user_service::delete_user(state.get_ref(), user_id).await?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    let output = admin_user_service::delete_user(state.get_ref(), actor, user_id).await?;
+    let ctx = audit_service::AuditContext::from_request(&req, actor.user_id);
     audit_service::log_with_details(
         state.get_ref(),
         &ctx,

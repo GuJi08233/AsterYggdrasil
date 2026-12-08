@@ -252,7 +252,74 @@ where
         .ok_or_else(|| AsterError::internal_error("admin user hydration returned no item"))
 }
 
-pub async fn create_user<S>(state: &S, input: AdminCreateUserInput) -> Result<CreateAdminUserOutput>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminActor {
+    pub user_id: i64,
+    pub role: UserRole,
+}
+
+impl AdminActor {
+    pub const fn new(user_id: i64, role: UserRole) -> Self {
+        Self { user_id, role }
+    }
+}
+
+pub fn ensure_actor_can_create_user(
+    actor: AdminActor,
+    role: UserRole,
+    operator_scopes: Option<&[OperatorScope]>,
+) -> Result<()> {
+    if !actor.role.is_admin()
+        && (role != UserRole::User || operator_scopes.is_some_and(|scopes| !scopes.is_empty()))
+    {
+        return Err(AsterError::auth_admin_required(
+            "only administrators can create privileged accounts",
+        ));
+    }
+    Ok(())
+}
+
+pub fn ensure_actor_can_manage_target(
+    actor: AdminActor,
+    target_id: i64,
+    target_role: UserRole,
+) -> Result<()> {
+    if target_id == SUPER_ADMIN_USER_ID && actor.user_id != SUPER_ADMIN_USER_ID {
+        return Err(AsterError::auth_forbidden(
+            "super administrator account cannot be modified by other users",
+        ));
+    }
+    if !actor.role.is_admin() && target_role != UserRole::User {
+        return Err(AsterError::auth_admin_required(
+            "only administrators can manage privileged accounts",
+        ));
+    }
+    Ok(())
+}
+
+pub fn ensure_actor_can_ban_target(
+    actor: AdminActor,
+    target_id: i64,
+    target_role: UserRole,
+) -> Result<()> {
+    if target_id == SUPER_ADMIN_USER_ID && actor.user_id != SUPER_ADMIN_USER_ID {
+        return Err(AsterError::auth_forbidden(
+            "only super administrator can manage super administrator bans",
+        ));
+    }
+    if !actor.role.is_admin() && target_role != UserRole::User {
+        return Err(AsterError::auth_admin_required(
+            "only administrators can ban privileged accounts",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn create_user<S>(
+    state: &S,
+    actor: AdminActor,
+    input: AdminCreateUserInput,
+) -> Result<CreateAdminUserOutput>
 where
     S: DatabaseRuntimeState + RuntimeConfigRuntimeState,
 {
@@ -265,7 +332,9 @@ where
         status,
         must_change_password,
     } = input;
+    ensure_actor_can_create_user(actor, role, operator_scopes.as_deref())?;
     tracing::debug!(
+        actor_user_id = actor.user_id,
         username = %username,
         role = ?role,
         status = ?status,
@@ -319,11 +388,12 @@ where
 
 pub async fn update_user<S>(
     state: &S,
+    actor: AdminActor,
     id: i64,
     input: AdminUpdateUserInput,
 ) -> Result<AdminUserInfo>
 where
-    S: DatabaseRuntimeState + RuntimeConfigRuntimeState,
+    S: CacheRuntimeState + DatabaseRuntimeState + RuntimeConfigRuntimeState,
 {
     let AdminUpdateUserInput {
         username,
@@ -335,6 +405,7 @@ where
         must_change_password,
     } = input;
     tracing::debug!(
+        actor_user_id = actor.user_id,
         user_id = id,
         username_changed = username.is_some(),
         email_changed = email.is_some(),
@@ -345,6 +416,14 @@ where
         "updating admin user"
     );
     let existing = user_repo::find_by_id(state.reader_db(), id).await?;
+    ensure_actor_can_manage_target(actor, existing.id, existing.role)?;
+    if !actor.role.is_admin()
+        && (role.is_some_and(|next| next != UserRole::User) || operator_scopes.is_some())
+    {
+        return Err(AsterError::auth_admin_required(
+            "only administrators can assign privileged roles or operator permissions",
+        ));
+    }
     if id == SUPER_ADMIN_USER_ID
         && (role.is_some() || status.is_some() || operator_scopes.is_some())
     {
@@ -378,6 +457,14 @@ where
     let bump_session_version = password_hash.is_some()
         || status == Some(UserStatus::Disabled)
         || must_change_password.is_some();
+    let revoke_yggdrasil = password_hash.is_some()
+        || status == Some(UserStatus::Disabled)
+        || must_change_password == Some(true);
+    let token_hashes = if revoke_yggdrasil {
+        yggdrasil_service::invalidate_token_cache_for_user(state, id).await?
+    } else {
+        Vec::new()
+    };
     let user = crate::db::transaction::with_transaction(state.writer_db(), async |txn| {
         if let Some(username) = normalized_username.as_deref() {
             auth_service::shared::ensure_username_available(txn, username, Some(id)).await?;
@@ -399,9 +486,18 @@ where
         if let Some(scopes) = normalized_operator_scopes.as_deref() {
             user_operator_scope_repo::replace_for_user(txn, id, scopes).await?;
         }
+        if bump_session_version {
+            user_repo::revoke_sessions_for_user(txn, id).await?;
+        }
+        if revoke_yggdrasil {
+            yggdrasil_token_repo::revoke_all_for_user(txn, id).await?;
+        }
         Ok(user)
     })
     .await?;
+    if revoke_yggdrasil {
+        yggdrasil_service::invalidate_token_cache_hashes(state, &token_hashes).await;
+    }
     let users = hydrate_users(state, vec![user]).await?;
     tracing::debug!(user_id = id, "admin user updated");
     users
@@ -410,19 +506,35 @@ where
         .ok_or_else(|| AsterError::internal_error("updated admin user hydration returned no item"))
 }
 
-pub async fn revoke_user_sessions<S>(state: &S, user_id: i64) -> Result<u64>
+pub async fn revoke_user_sessions<S>(state: &S, actor: AdminActor, user_id: i64) -> Result<u64>
 where
-    S: DatabaseRuntimeState,
+    S: CacheRuntimeState + DatabaseRuntimeState,
 {
-    tracing::debug!(user_id, "revoking admin user sessions");
-    user_repo::find_by_id(state.reader_db(), user_id).await?;
-    user_repo::bump_session_version(state.writer_db(), user_id).await?;
-    let removed = user_repo::revoke_sessions_for_user(state.writer_db(), user_id).await?;
+    tracing::debug!(
+        actor_user_id = actor.user_id,
+        user_id,
+        "revoking admin user sessions"
+    );
+    let target = user_repo::find_by_id(state.reader_db(), user_id).await?;
+    ensure_actor_can_manage_target(actor, target.id, target.role)?;
+    let token_hashes = yggdrasil_service::invalidate_token_cache_for_user(state, user_id).await?;
+    let removed = crate::db::transaction::with_transaction(state.writer_db(), async |txn| {
+        user_repo::bump_session_version(txn, user_id).await?;
+        let removed = user_repo::revoke_sessions_for_user(txn, user_id).await?;
+        yggdrasil_token_repo::revoke_all_for_user(txn, user_id).await?;
+        Ok(removed)
+    })
+    .await?;
+    yggdrasil_service::invalidate_token_cache_hashes(state, &token_hashes).await;
     tracing::debug!(user_id, removed, "admin user sessions revoked");
     Ok(removed)
 }
 
-pub async fn delete_user<S>(state: &S, user_id: i64) -> Result<DeleteAdminUserOutput>
+pub async fn delete_user<S>(
+    state: &S,
+    actor: AdminActor,
+    user_id: i64,
+) -> Result<DeleteAdminUserOutput>
 where
     S: CacheRuntimeState
         + DatabaseRuntimeState
@@ -435,8 +547,13 @@ where
         ));
     }
 
-    tracing::debug!(user_id, "deleting admin user");
+    tracing::debug!(
+        actor_user_id = actor.user_id,
+        user_id,
+        "deleting admin user"
+    );
     let user = get_user(state, user_id).await?;
+    ensure_actor_can_manage_target(actor, user.id, user.role)?;
     let deleted_profile_count = u64_to_usize(user.profile_count, "deleted profile count")?;
     profile_service::delete_uploaded_avatar_for_user(state, user_id).await?;
 
@@ -445,7 +562,7 @@ where
     let mut revoked_yggdrasil_token_count = 0u64;
     for profile in profiles {
         if let Some(result) =
-            yggdrasil_service::delete_profile_for_user(state, user_id, &profile.uuid).await?
+            yggdrasil_service::delete_profile_for_admin(state, user_id, &profile.uuid, true).await?
         {
             deleted_profile_texture_count += result.deleted_texture_count;
             revoked_yggdrasil_token_count += result.revoked_token_count;
@@ -795,12 +912,17 @@ mod tests {
         }
     }
 
+    fn super_admin_actor() -> AdminActor {
+        AdminActor::new(SUPER_ADMIN_USER_ID, UserRole::Admin)
+    }
+
     #[tokio::test]
     async fn create_list_get_and_update_user_cover_admin_workflow() {
         let ctx = test_context().await;
         let _super_admin = insert_user(&ctx.state, "root-user").await;
         let created = create_user(
             &ctx.state,
+            super_admin_actor(),
             create_input(
                 " new-user ",
                 " NEW-USER@EXAMPLE.COM ",
@@ -836,6 +958,7 @@ mod tests {
 
         let updated = update_user(
             &ctx.state,
+            super_admin_actor(),
             created.user.id,
             AdminUpdateUserInput {
                 username: Some("renamed-user".to_string()),
@@ -868,6 +991,7 @@ mod tests {
 
         let error = update_user(
             &ctx.state,
+            super_admin_actor(),
             super_admin.id,
             AdminUpdateUserInput {
                 username: None,
@@ -892,6 +1016,7 @@ mod tests {
 
         let operator = create_user(
             &ctx.state,
+            super_admin_actor(),
             create_input(
                 "operator-user",
                 "operator@example.com",
@@ -917,6 +1042,7 @@ mod tests {
 
         let admin_with_scopes = create_user(
             &ctx.state,
+            super_admin_actor(),
             create_input(
                 "scoped-admin",
                 "scoped-admin@example.com",
@@ -938,6 +1064,7 @@ mod tests {
 
         let user_with_scopes = create_user(
             &ctx.state,
+            super_admin_actor(),
             create_input(
                 "scoped-user",
                 "scoped-user@example.com",
@@ -970,6 +1097,7 @@ mod tests {
         let _super_admin = insert_user(&ctx.state, "root-user").await;
         let target = create_user(
             &ctx.state,
+            super_admin_actor(),
             create_input(
                 "target-user",
                 "target@example.com",
@@ -986,6 +1114,7 @@ mod tests {
 
         let downgraded = update_user(
             &ctx.state,
+            super_admin_actor(),
             target.id,
             AdminUpdateUserInput {
                 username: None,
@@ -1008,6 +1137,7 @@ mod tests {
 
         let promoted = update_user(
             &ctx.state,
+            super_admin_actor(),
             target.id,
             AdminUpdateUserInput {
                 username: None,
@@ -1033,6 +1163,7 @@ mod tests {
 
         let downgraded_again = update_user(
             &ctx.state,
+            super_admin_actor(),
             target.id,
             AdminUpdateUserInput {
                 username: None,
@@ -1052,6 +1183,7 @@ mod tests {
 
         let renamed_operator = update_user(
             &ctx.state,
+            super_admin_actor(),
             target.id,
             AdminUpdateUserInput {
                 username: Some("renamed-operator".to_string()),
@@ -1071,6 +1203,7 @@ mod tests {
 
         let demoted_user = update_user(
             &ctx.state,
+            super_admin_actor(),
             target.id,
             AdminUpdateUserInput {
                 username: None,
@@ -1103,6 +1236,7 @@ mod tests {
 
         let error = update_user(
             &ctx.state,
+            super_admin_actor(),
             super_admin.id,
             AdminUpdateUserInput {
                 username: None,
@@ -1121,11 +1255,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operator_and_non_super_admin_privilege_boundaries_are_enforced() {
+        let ctx = test_context().await;
+        let super_admin = insert_user(&ctx.state, "root-user").await;
+        let operator = create_user(
+            &ctx.state,
+            super_admin_actor(),
+            create_input(
+                "op-actor",
+                "op-actor@example.com",
+                Some("op-password-123"),
+                UserRole::Operator,
+                Some(vec![OperatorScope::Users]),
+                UserStatus::Active,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .user;
+        let other_admin = create_user(
+            &ctx.state,
+            super_admin_actor(),
+            create_input(
+                "other-admin",
+                "other-admin@example.com",
+                Some("admin-password-123"),
+                UserRole::Admin,
+                None,
+                UserStatus::Active,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .user;
+        let normal_user = create_user(
+            &ctx.state,
+            super_admin_actor(),
+            create_input(
+                "normal-user",
+                "normal-user@example.com",
+                Some("user-password-123"),
+                UserRole::User,
+                None,
+                UserStatus::Active,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .user;
+
+        let op_actor = AdminActor::new(operator.id, UserRole::Operator);
+        let other_admin_actor = AdminActor::new(other_admin.id, UserRole::Admin);
+
+        // Operator cannot create an Admin or Operator.
+        assert!(
+            create_user(
+                &ctx.state,
+                op_actor,
+                create_input(
+                    "rogue-admin",
+                    "rogue@example.com",
+                    Some("rogue-password-123"),
+                    UserRole::Admin,
+                    None,
+                    UserStatus::Active,
+                    None,
+                ),
+            )
+            .await
+            .is_err()
+        );
+
+        // Operator cannot escalate themselves or a normal user to Admin.
+        assert!(
+            update_user(
+                &ctx.state,
+                op_actor,
+                operator.id,
+                AdminUpdateUserInput {
+                    username: None,
+                    email: None,
+                    password: None,
+                    role: Some(UserRole::Admin),
+                    operator_scopes: None,
+                    status: None,
+                    must_change_password: None,
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            update_user(
+                &ctx.state,
+                op_actor,
+                normal_user.id,
+                AdminUpdateUserInput {
+                    username: None,
+                    email: None,
+                    password: None,
+                    role: Some(UserRole::Admin),
+                    operator_scopes: None,
+                    status: None,
+                    must_change_password: None,
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Operator cannot delete or revoke sessions of another Admin.
+        assert!(
+            delete_user(&ctx.state, op_actor, other_admin.id)
+                .await
+                .is_err()
+        );
+        assert!(
+            revoke_user_sessions(&ctx.state, op_actor, other_admin.id)
+                .await
+                .is_err()
+        );
+
+        // Another Admin cannot reset super admin's password or revoke super admin's sessions.
+        assert!(
+            update_user(
+                &ctx.state,
+                other_admin_actor,
+                super_admin.id,
+                AdminUpdateUserInput {
+                    username: None,
+                    email: None,
+                    password: Some("attacker-password-123".to_string()),
+                    role: None,
+                    operator_scopes: None,
+                    status: None,
+                    must_change_password: None,
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            revoke_user_sessions(&ctx.state, other_admin_actor, super_admin.id)
+                .await
+                .is_err()
+        );
+
+        // Operator can still manage normal users.
+        let updated = update_user(
+            &ctx.state,
+            op_actor,
+            normal_user.id,
+            AdminUpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role: None,
+                operator_scopes: None,
+                status: Some(UserStatus::Disabled),
+                must_change_password: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.status, UserStatus::Disabled);
+    }
+
+    #[tokio::test]
     async fn auth_user_info_includes_operator_scopes_only_for_operator() {
         let ctx = test_context().await;
         let _super_admin = insert_user(&ctx.state, "root-user").await;
         let operator = create_user(
             &ctx.state,
+            super_admin_actor(),
             create_input(
                 "auth-operator",
                 "auth-operator@example.com",
@@ -1141,6 +1446,7 @@ mod tests {
         .user;
         let user = create_user(
             &ctx.state,
+            super_admin_actor(),
             create_input(
                 "auth-user",
                 "auth-user@example.com",
@@ -1181,8 +1487,11 @@ mod tests {
         let user = insert_user(&ctx.state, "session-target").await;
         insert_active_session(&ctx.state, user.id, "session-a").await;
         insert_active_session(&ctx.state, user.id, "session-b").await;
+        insert_yggdrasil_token(&ctx.state, user.id, "session-ygg-token", None).await;
 
-        let removed = revoke_user_sessions(&ctx.state, user.id).await.unwrap();
+        let removed = revoke_user_sessions(&ctx.state, super_admin_actor(), user.id)
+            .await
+            .unwrap();
 
         assert_eq!(removed, 2);
         let updated = user_repo::find_by_id(ctx.state.reader_db(), user.id)
@@ -1194,6 +1503,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(active_count.get(&user.id).copied().unwrap_or(0), 0);
+        let active_yggdrasil =
+            yggdrasil_token_repo::list_active_hashes_for_user(ctx.state.reader_db(), user.id)
+                .await
+                .unwrap();
+        assert!(active_yggdrasil.is_empty());
     }
 
     #[tokio::test]
@@ -1227,7 +1541,9 @@ mod tests {
         .await;
         insert_yggdrasil_token(&ctx.state, user.id, "user-token", None).await;
 
-        let output = delete_user(&ctx.state, user.id).await.unwrap();
+        let output = delete_user(&ctx.state, super_admin_actor(), user.id)
+            .await
+            .unwrap();
 
         assert_eq!(output.user.id, user.id);
         assert_eq!(
@@ -1299,7 +1615,9 @@ mod tests {
         let _super_admin = insert_user(&ctx.state, "root-user").await;
         let user = insert_user(&ctx.state, "plain-target").await;
 
-        let output = delete_user(&ctx.state, user.id).await.unwrap();
+        let output = delete_user(&ctx.state, super_admin_actor(), user.id)
+            .await
+            .unwrap();
 
         assert_eq!(output.deleted_profile_count, 0);
         assert_eq!(output.deleted_profile_texture_count, 0);
@@ -1319,7 +1637,9 @@ mod tests {
         let super_admin = insert_user(&ctx.state, "root-user").await;
         assert_eq!(super_admin.id, SUPER_ADMIN_USER_ID);
 
-        let super_error = delete_user(&ctx.state, super_admin.id).await.unwrap_err();
+        let super_error = delete_user(&ctx.state, super_admin_actor(), super_admin.id)
+            .await
+            .unwrap_err();
         assert!(super_error.message().contains("super administrator"));
         assert!(
             user_repo::find_by_id(ctx.state.reader_db(), super_admin.id)
@@ -1327,7 +1647,9 @@ mod tests {
                 .is_ok()
         );
 
-        let missing_error = delete_user(&ctx.state, 404).await.unwrap_err();
+        let missing_error = delete_user(&ctx.state, super_admin_actor(), 404)
+            .await
+            .unwrap_err();
         assert!(missing_error.message().contains("user #404"));
     }
 }

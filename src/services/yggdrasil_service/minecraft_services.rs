@@ -43,7 +43,14 @@ where
         "issuing minecraft services profile key certificate"
     );
 
-    let key_pair = generate_profile_key_pair().map_err(YggdrasilError::from)?;
+    let key_pair = tokio::task::spawn_blocking(generate_profile_key_pair)
+        .await
+        .map_err(|error| {
+            YggdrasilError::from(AsterError::internal_error(format!(
+                "profile key generation task failed: {error}"
+            )))
+        })?
+        .map_err(YggdrasilError::from)?;
     let now = Utc::now();
     Ok(MinecraftServicesCertificateResp {
         key_pair,

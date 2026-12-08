@@ -163,13 +163,13 @@ pub async fn list_user_bans<S>(
 where
     S: DatabaseRuntimeState,
 {
-    let scope_filter = input.scope;
     let page = user_ban_repo::list_cursor(
         state.reader_db(),
         input.limit,
         user_ban_repo::UserBanListFilter {
             user_id: input.user_id,
             status: input.status,
+            scope: input.scope,
             effective_only: input.effective_only,
         },
         input.cursor,
@@ -188,16 +188,10 @@ where
         .items
         .iter()
         .map(|ban| ban_info_at(ban, now))
-        .filter(|ban| scope_filter.is_none_or(|scope| ban.scopes.contains(&scope)))
         .collect::<Vec<_>>();
-    let total = if scope_filter.is_some() {
-        aster_forge_utils::numbers::usize_to_u64(items.len(), "filtered user ban total")?
-    } else {
-        page.total
-    };
     Ok(CursorPage::new(
         items,
-        total,
+        page.total,
         input.limit.clamp(1, 100),
         next_cursor,
     ))
@@ -213,13 +207,18 @@ where
 
 pub async fn create_user_ban<S>(
     state: &S,
-    actor_user_id: i64,
+    actor: crate::services::admin_user_service::AdminActor,
     input: CreateUserBanInput,
 ) -> Result<UserBanInfo>
 where
     S: DatabaseRuntimeState,
 {
-    user_repo::find_by_id(state.reader_db(), input.target_user_id).await?;
+    let target = user_repo::find_by_id(state.reader_db(), input.target_user_id).await?;
+    crate::services::admin_user_service::ensure_actor_can_ban_target(
+        actor,
+        target.id,
+        target.role,
+    )?;
     let starts_at = input.starts_at.unwrap_or_else(Utc::now);
     validate_time_range(starts_at, input.expires_at)?;
     let reason = normalize_required_text(
@@ -253,7 +252,7 @@ where
                 reason,
                 public_reason,
                 admin_note,
-                created_by_user_id: Some(actor_user_id),
+                created_by_user_id: Some(actor.user_id),
                 starts_at,
                 expires_at: input.expires_at,
             },
@@ -263,7 +262,7 @@ where
             txn,
             user_ban_repo::CreateUserBanEvent {
                 ban_id: ban.id,
-                actor_user_id: Some(actor_user_id),
+                actor_user_id: Some(actor.user_id),
                 event_type: UserBanEventType::Created,
                 previous_status: None,
                 next_status: Some(ban.status),
@@ -284,7 +283,7 @@ where
 
 pub async fn update_user_ban<S>(
     state: &S,
-    actor_user_id: i64,
+    actor: crate::services::admin_user_service::AdminActor,
     ban_id: i64,
     input: UpdateUserBanInput,
 ) -> Result<UserBanInfo>
@@ -292,6 +291,12 @@ where
     S: DatabaseRuntimeState,
 {
     let ban = user_ban(state, ban_id).await?;
+    let target = user_repo::find_by_id(state.reader_db(), ban.user_id).await?;
+    crate::services::admin_user_service::ensure_actor_can_ban_target(
+        actor,
+        target.id,
+        target.role,
+    )?;
     if !is_effective(&ban, Utc::now()) {
         return Err(AsterError::validation_error_code(
             AsterErrorCode::UserBanNotActive,
@@ -361,7 +366,7 @@ where
             txn,
             user_ban_repo::CreateUserBanEvent {
                 ban_id: updated.id,
-                actor_user_id: Some(actor_user_id),
+                actor_user_id: Some(actor.user_id),
                 event_type: UserBanEventType::Updated,
                 previous_status: Some(previous_status),
                 next_status: Some(updated.status),
@@ -381,7 +386,7 @@ where
 
 pub async fn revoke_user_ban<S>(
     state: &S,
-    actor_user_id: i64,
+    actor: crate::services::admin_user_service::AdminActor,
     ban_id: i64,
     revoke_note: Option<String>,
 ) -> Result<UserBanInfo>
@@ -389,7 +394,13 @@ where
     S: DatabaseRuntimeState,
 {
     let ban = user_ban(state, ban_id).await?;
-    if !is_effective(&ban, Utc::now()) {
+    let target = user_repo::find_by_id(state.reader_db(), ban.user_id).await?;
+    crate::services::admin_user_service::ensure_actor_can_ban_target(
+        actor,
+        target.id,
+        target.role,
+    )?;
+    if !is_modifiable_active(&ban, Utc::now()) {
         return Err(AsterError::validation_error_code(
             AsterErrorCode::UserBanNotActive,
             "only active user bans can be revoked",
@@ -409,7 +420,7 @@ where
         let updated = user_ban_repo::revoke(
             txn,
             ban,
-            Some(actor_user_id),
+            Some(actor.user_id),
             revoke_note.clone(),
             revoked_at,
         )
@@ -418,7 +429,7 @@ where
             txn,
             user_ban_repo::CreateUserBanEvent {
                 ban_id: updated.id,
-                actor_user_id: Some(actor_user_id),
+                actor_user_id: Some(actor.user_id),
                 event_type: UserBanEventType::Revoked,
                 previous_status: Some(previous_status),
                 next_status: Some(updated.status),
@@ -570,6 +581,12 @@ fn is_effective(ban: &user_ban::Model, now: DateTime<Utc>) -> bool {
     ban.status.is_active()
         && ban.revoked_at.is_none()
         && ban.starts_at <= now
+        && ban.expires_at.is_none_or(|expires_at| expires_at > now)
+}
+
+fn is_modifiable_active(ban: &user_ban::Model, now: DateTime<Utc>) -> bool {
+    ban.status.is_active()
+        && ban.revoked_at.is_none()
         && ban.expires_at.is_none_or(|expires_at| expires_at > now)
 }
 

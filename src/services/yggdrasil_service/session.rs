@@ -230,6 +230,25 @@ where
     let profile = minecraft_profile_repo::find_by_id(state.reader_db(), session.profile_id)
         .await
         .map_err(YggdrasilError::from)?;
+    let user = match crate::db::repository::user_repo::find_by_id(
+        state.reader_db(),
+        profile.user_id,
+    )
+    .await
+    {
+        Ok(user) => user,
+        Err(crate::errors::AsterError::RecordNotFound(_)) => return Ok(None),
+        Err(error) => return Err(YggdrasilError::from(error)),
+    };
+    if !user.status.is_active() || user.must_change_password {
+        tracing::debug!(
+            profile_id = profile.id,
+            user_id = profile.user_id,
+            server_id_hash = %server_id_hash,
+            "yggdrasil hasJoined ignored cached session because user is inactive or must change password"
+        );
+        return Ok(None);
+    }
     if ban_service::is_user_banned(state, profile.user_id, UserBanScope::YggdrasilJoin)
         .await
         .map_err(YggdrasilError::from)?
@@ -485,7 +504,32 @@ where
     else {
         return Ok(false);
     };
-    Ok(bound_profile.source == MinecraftProfileSource::Microsoft)
+    if bound_profile.source != MinecraftProfileSource::Microsoft {
+        return Ok(false);
+    }
+    let user = match crate::db::repository::user_repo::find_by_id(
+        state.reader_db(),
+        bound_profile.user_id,
+    )
+    .await
+    {
+        Ok(user) => user,
+        Err(crate::errors::AsterError::RecordNotFound(_)) => return Ok(false),
+        Err(error) => return Err(YggdrasilError::from(error)),
+    };
+    if !user.status.is_active() || user.must_change_password {
+        return Ok(false);
+    }
+    if ban_service::is_user_banned(state, bound_profile.user_id, UserBanScope::YggdrasilAccess)
+        .await
+        .map_err(YggdrasilError::from)?
+        || ban_service::is_user_banned(state, bound_profile.user_id, UserBanScope::YggdrasilJoin)
+            .await
+            .map_err(YggdrasilError::from)?
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 struct ForwardCheckAuditEvent<'a> {
@@ -604,10 +648,30 @@ where
             continue;
         };
         let original_url = original_url.to_string();
+        let parsed_original = reqwest::Url::parse(&original_url)
+            .map_err(|error| format!("invalid forwarded texture URL: {error}"))?;
+        if !is_forwarded_texture_target_allowed(&parsed_original, upstream.base_url.as_deref())
+            .await
+        {
+            tracing::warn!(
+                upstream_id = upstream.id,
+                upstream_name = %upstream.display_name,
+                profile_uuid = %profile.id,
+                texture_type,
+                "forwarded yggdrasil texture rewrite rejected disallowed target URL"
+            );
+            continue;
+        }
         let texture_hash = forwarded_texture_hash(&original_url);
+        let exp = usize::try_from(
+            (Utc::now() + chrono::Duration::seconds(FORWARDED_TEXTURE_TICKET_TTL_SECS)).timestamp(),
+        )
+        .map_err(|_| "failed to compute forwarded texture ticket expiration".to_string())?;
         let ticket = encode_forwarded_texture_ticket(
             state,
             ForwardedTextureTicket {
+                typ: FORWARDED_TEXTURE_TICKET_TYP.to_string(),
+                exp,
                 s: upstream.id,
                 h: texture_hash.clone(),
                 u: original_url.clone(),
@@ -763,6 +827,9 @@ fn session_forward_has_joined_path(kind: YggdrasilSessionForwardEndpointKind) ->
     }
 }
 
+const FORWARDED_TEXTURE_TICKET_TYP: &str = "ygg_fwd_tex";
+const FORWARDED_TEXTURE_TICKET_TTL_SECS: i64 = 24 * 60 * 60;
+
 pub async fn forwarded_texture_url<S>(
     state: &S,
     upstream_id: i64,
@@ -770,7 +837,7 @@ pub async fn forwarded_texture_url<S>(
     ticket: &str,
 ) -> std::result::Result<Option<String>, YggdrasilError>
 where
-    S: AppConfigRuntimeState,
+    S: AppConfigRuntimeState + CacheRuntimeState + DatabaseRuntimeState,
 {
     if !is_forwarded_texture_hash(texture_hash) {
         tracing::debug!("forwarded texture lookup rejected invalid texture hash");
@@ -788,7 +855,10 @@ where
             return Ok(None);
         }
     };
-    if ticket.s != upstream_id || ticket.h != texture_hash {
+    if ticket.typ != FORWARDED_TEXTURE_TICKET_TYP
+        || ticket.s != upstream_id
+        || ticket.h != texture_hash
+    {
         tracing::warn!(
             upstream_id,
             texture_hash,
@@ -798,6 +868,18 @@ where
         );
         return Ok(None);
     }
+    let servers =
+        yggdrasil_session_forward_server_repo::list_enabled_ordered(state.reader_db()).await?;
+    let Some(upstream) = servers.into_iter().find(|server| {
+        server.id == upstream_id && server.enabled && server.texture_forward_enabled
+    }) else {
+        tracing::warn!(
+            upstream_id,
+            texture_hash,
+            "forwarded yggdrasil texture ticket rejected because upstream is disabled or texture forwarding is off"
+        );
+        return Ok(None);
+    };
     let parsed_url = match reqwest::Url::parse(&ticket.u) {
         Ok(url) if matches!(url.scheme(), "http" | "https") => url,
         Ok(url) => {
@@ -819,7 +901,101 @@ where
             return Ok(None);
         }
     };
+    if !is_forwarded_texture_target_allowed(&parsed_url, upstream.base_url.as_deref()).await {
+        tracing::warn!(
+            upstream_id,
+            texture_hash,
+            "forwarded yggdrasil texture ticket rejected disallowed target URL"
+        );
+        return Ok(None);
+    }
     Ok(Some(parsed_url.to_string()))
+}
+
+async fn is_forwarded_texture_target_allowed(
+    target: &reqwest::Url,
+    upstream_base_url: Option<&str>,
+) -> bool {
+    if !matches!(target.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(target_host) = target.host_str() else {
+        return false;
+    };
+    let target_host_lower = target_host.to_ascii_lowercase();
+    if let Some(upstream_host) = upstream_base_url
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        && upstream_host == target_host_lower
+    {
+        return true;
+    }
+    if let Ok(ip) = target_host_lower
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+    {
+        return is_public_ip(ip);
+    }
+    let port = target.port_or_known_default().unwrap_or(443);
+    match tokio::net::lookup_host((target_host, port)).await {
+        Ok(addrs) => {
+            let mut found = false;
+            for addr in addrs {
+                found = true;
+                if !is_public_ip(addr.ip()) {
+                    return false;
+                }
+            }
+            found
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            let segments = v6.segments();
+            let is_ula = (segments[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_documentation)
+        }
+    }
+}
+
+fn is_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let is_benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
+    !(v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || is_cgnat
+        || is_benchmark)
+}
+
+fn forwarded_texture_ticket_secret<S: AppConfigRuntimeState>(state: &S) -> String {
+    sha256_hex(
+        format!(
+            "aster-yggdrasil-forwarded-texture-ticket:{}",
+            state.config().auth.jwt_secret
+        )
+        .as_bytes(),
+    )
 }
 
 fn encode_forwarded_texture_ticket<S>(
@@ -829,10 +1005,10 @@ fn encode_forwarded_texture_ticket<S>(
 where
     S: AppConfigRuntimeState,
 {
-    let encoding_key = EncodingKey::from_secret(state.config().auth.jwt_secret.as_bytes())
-        .map_err(|error| {
-            crate::errors::AsterError::internal_error(format!("jwt encoding key: {error}"))
-        })?;
+    let secret = forwarded_texture_ticket_secret(state);
+    let encoding_key = EncodingKey::from_secret(secret.as_bytes()).map_err(|error| {
+        crate::errors::AsterError::internal_error(format!("jwt encoding key: {error}"))
+    })?;
     encode(&Header::new(Algorithm::HS256), &ticket, &encoding_key).map_err(|error| {
         crate::errors::AsterError::internal_error(format!(
             "failed to sign forwarded texture ticket: {error}"
@@ -848,12 +1024,11 @@ where
     S: AppConfigRuntimeState,
 {
     let mut validation = Validation::new(Algorithm::HS256);
-    validation.validate_exp = false;
-    validation.required_spec_claims.clear();
-    let decoding_key = DecodingKey::from_secret(state.config().auth.jwt_secret.as_bytes())
-        .map_err(|error| {
-            crate::errors::AsterError::internal_error(format!("jwt decoding key: {error}"))
-        })?;
+    validation.validate_exp = true;
+    let secret = forwarded_texture_ticket_secret(state);
+    let decoding_key = DecodingKey::from_secret(secret.as_bytes()).map_err(|error| {
+        crate::errors::AsterError::internal_error(format!("jwt decoding key: {error}"))
+    })?;
     decode::<ForwardedTextureTicket>(ticket, &decoding_key, &validation)
         .map(|data| data.claims)
         .map_err(|error| {
@@ -938,6 +1113,8 @@ fn weighted_group_order(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ForwardedTextureTicket {
+    typ: String,
+    exp: usize,
     s: i64,
     h: String,
     u: String,

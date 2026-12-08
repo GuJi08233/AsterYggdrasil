@@ -49,6 +49,16 @@ pub async fn link_with_password(
             "external auth provider is disabled",
         ));
     }
+    let provider_options =
+        aster_yggdrasil_model::types::external_auth::parse_external_auth_provider_options(
+            provider.options.as_ref(),
+        );
+    if !provider_options.allow_login {
+        return Err(AsterError::auth_forbidden_code(
+            crate::api::error_code::AsterErrorCode::ExternalAuthProviderLoginDisabled,
+            "external auth provider is not available for login",
+        ));
+    }
 
     let user = auth_service::shared::find_user_by_identifier(state.writer_db(), identifier).await?;
     let password_hash = user

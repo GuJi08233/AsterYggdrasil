@@ -53,6 +53,7 @@ pub struct CreateUserBanEvent {
 pub struct UserBanListFilter {
     pub user_id: Option<i64>,
     pub status: Option<UserBanStatus>,
+    pub scope: Option<UserBanScope>,
     pub effective_only: bool,
 }
 
@@ -246,6 +247,13 @@ fn filtered_query(filter: UserBanListFilter) -> sea_orm::Select<UserBan> {
     }
     if let Some(status) = filter.status {
         query = query.filter(user_ban::Column::Status.eq(status));
+    }
+    if let Some(scope) = filter.scope {
+        let needle = format!("\"{}\"", scope.as_str());
+        query = query.filter(aster_forge_db::search_query::lower_like_condition(
+            user_ban::Column::Scopes,
+            &needle,
+        ));
     }
     if filter.effective_only {
         query = query.filter(effective_condition(Utc::now()));
