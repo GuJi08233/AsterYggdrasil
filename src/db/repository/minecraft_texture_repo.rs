@@ -685,9 +685,18 @@ pub async fn delete_wardrobe_by_id<C: ConnectionTrait>(
 fn texture_keyword_condition(keyword: &str) -> Condition {
     let normalized = keyword.to_ascii_lowercase();
     let mut condition = Condition::any()
-        .add(minecraft_texture::Column::Hash.contains(keyword))
-        .add(minecraft_texture::Column::MimeType.contains(keyword))
-        .add(minecraft_texture::Column::DisplayName.contains(keyword));
+        .add(aster_forge_db::search_query::lower_like_condition(
+            minecraft_texture::Column::Hash,
+            keyword,
+        ))
+        .add(aster_forge_db::search_query::lower_like_condition(
+            minecraft_texture::Column::MimeType,
+            keyword,
+        ))
+        .add(aster_forge_db::search_query::lower_like_condition(
+            minecraft_texture::Column::DisplayName,
+            keyword,
+        ));
 
     if normalized == MinecraftTextureType::Skin.as_str() {
         condition =

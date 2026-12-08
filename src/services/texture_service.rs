@@ -804,8 +804,9 @@ where
     let texture = admin_wardrobe_texture(state, report.texture_id).await?;
     let note = normalize_admin_report_note(admin_note)?;
     let now = chrono::Utc::now();
+    let txn = crate::db::transaction::begin(state.writer_db()).await?;
     minecraft_texture_repo::update_library_review(
-        state.writer_db(),
+        &txn,
         texture,
         minecraft_texture_repo::UpdateTextureLibraryReview {
             library_status: MinecraftTextureLibraryStatus::Private,
@@ -817,7 +818,7 @@ where
     )
     .await?;
     let report = minecraft_texture_report_repo::handle(
-        state.writer_db(),
+        &txn,
         report,
         minecraft_texture_report_repo::HandleTextureReport {
             status: MinecraftTextureReportStatus::Accepted,
@@ -827,6 +828,7 @@ where
         },
     )
     .await?;
+    crate::db::transaction::commit(txn).await?;
     texture_report_info(state, &report).await
 }
 
@@ -2213,14 +2215,23 @@ where
         max_texture_pixels = policy.max_texture_pixels,
         "processing texture asset"
     );
-    let processing = process_texture_file(
+    let processing = match process_texture_file(
         &source_path,
         &processed_path,
         texture_type,
         policy.max_texture_pixels,
     )
     .await
-    .map_err(|error| TextureError::with_detail(TextureErrorKind::InvalidPng, error.message()))?;
+    {
+        Ok(processing) => processing,
+        Err(error) => {
+            aster_forge_utils::fs::cleanup_temp_file(&processed_path).await;
+            return Err(TextureError::with_detail(
+                TextureErrorKind::InvalidPng,
+                error.message(),
+            ));
+        }
+    };
     let storage_key = object_storage_key(&processing.hash);
     tracing::debug!(
         user_id,
@@ -2232,7 +2243,7 @@ where
         "processed texture asset"
     );
 
-    if let Some(existing) = minecraft_texture_repo::find_wardrobe_by_fingerprint(
+    let existing = match minecraft_texture_repo::find_wardrobe_by_fingerprint(
         state.reader_db(),
         user_id,
         texture_type,
@@ -2241,8 +2252,14 @@ where
         texture_model,
     )
     .await
-    .map_err(TextureError::from)?
     {
+        Ok(existing) => existing,
+        Err(error) => {
+            aster_forge_utils::fs::cleanup_temp_file(&processed_path).await;
+            return Err(TextureError::from(error));
+        }
+    };
+    if let Some(existing) = existing {
         aster_forge_utils::fs::cleanup_temp_file(&processed_path).await;
         tracing::debug!(
             user_id,
@@ -2253,13 +2270,13 @@ where
         return Ok(existing);
     }
 
-    state
+    let put_result = state
         .object_storage()
         .put_file(&storage_key, &processed_path)
-        .await
-        .map_err(TextureError::from)?;
-    tracing::debug!(user_id, hash = %processing.hash, "stored texture blob");
+        .await;
     aster_forge_utils::fs::cleanup_temp_file(&processed_path).await;
+    put_result.map_err(TextureError::from)?;
+    tracing::debug!(user_id, hash = %processing.hash, "stored texture blob");
 
     let file_size =
         aster_forge_utils::numbers::u64_to_i64(processing.file_size, "texture file size")
@@ -2669,7 +2686,7 @@ where
     else {
         return Err(TextureError::with_detail(
             TextureErrorKind::NotFound,
-            "wardrobe texture #{wardrobe_texture_id}",
+            format!("wardrobe texture #{wardrobe_texture_id}"),
         ));
     };
     if wardrobe_texture.texture_type != texture_type {
@@ -3084,5 +3101,8 @@ fn temporary_processed_path(source_path: &Path) -> PathBuf {
 }
 
 fn is_valid_texture_hash(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }

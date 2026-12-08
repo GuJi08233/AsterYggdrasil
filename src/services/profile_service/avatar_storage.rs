@@ -9,21 +9,33 @@ use super::shared::{AVATAR_SIZE_LG, AVATAR_SIZE_SM, stored_avatar_prefix};
 const AVATAR_OBJECT_ROOT: &str = "avatar";
 
 pub(super) fn user_avatar_prefix(user_id: i64, version: i32) -> String {
-    format!("{AVATAR_OBJECT_ROOT}/user/{user_id}/v{version}")
+    format!(
+        "{AVATAR_OBJECT_ROOT}/user/{user_id}/v{version}-{}",
+        aster_forge_utils::id::new_short_token()
+    )
 }
 
 pub(super) fn user_avatar_variant_key(prefix: &str, size: u32) -> String {
     format!("{prefix}/{size}.webp")
 }
 
-fn expected_user_avatar_prefix(user_id: i64, version: i32) -> String {
-    user_avatar_prefix(user_id, version)
+fn expected_user_avatar_prefix_base(user_id: i64, version: i32) -> String {
+    format!("{AVATAR_OBJECT_ROOT}/user/{user_id}/v{version}")
 }
 
 pub(super) fn resolve_stored_avatar_prefix(profile: &user_profile::Model) -> Option<&str> {
     let stored_prefix = stored_avatar_prefix(Some(profile))?;
-    let expected = expected_user_avatar_prefix(profile.user_id, profile.avatar_version);
-    if stored_prefix == expected {
+    let base = expected_user_avatar_prefix_base(profile.user_id, profile.avatar_version);
+    if stored_prefix == base {
+        return Some(stored_prefix);
+    }
+    let suffix = stored_prefix.strip_prefix(&base)?.strip_prefix('-')?;
+    if !suffix.is_empty()
+        && suffix.len() <= 64
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
         Some(stored_prefix)
     } else {
         None

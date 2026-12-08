@@ -302,10 +302,12 @@ pub fn normalize_texture_preview_config_value(key: &str, value: &str) -> Result<
             normalize_bool_config_value(TEXTURE_PREVIEW_SHOW_OUTER_LAYER_KEY, value)
                 .map_err(Into::into)
         }
-        TEXTURE_PREVIEW_WIDTH_KEY
-        | TEXTURE_PREVIEW_HEIGHT_KEY
-        | TEXTURE_PREVIEW_2D_PADDING_KEY
-        | TEXTURE_PREVIEW_2D_SPACING_KEY => normalize_u32(value),
+        TEXTURE_PREVIEW_WIDTH_KEY | TEXTURE_PREVIEW_HEIGHT_KEY => {
+            normalize_bounded_u32(key, value, 1, MAX_TEXTURE_PREVIEW_DIMENSION)
+        }
+        TEXTURE_PREVIEW_2D_PADDING_KEY | TEXTURE_PREVIEW_2D_SPACING_KEY => {
+            normalize_bounded_u32(key, value, 1, MAX_TEXTURE_PREVIEW_2D_MARGIN)
+        }
         TEXTURE_PREVIEW_3D_SUPERSAMPLING_KEY => normalize_supersampling(value),
         TEXTURE_PREVIEW_3D_SCALE_KEY
         | TEXTURE_PREVIEW_3D_PITCH_KEY
@@ -318,6 +320,9 @@ pub fn normalize_texture_preview_config_value(key: &str, value: &str) -> Result<
         _ => Ok(value.to_string()),
     }
 }
+
+pub const MAX_TEXTURE_PREVIEW_DIMENSION: u32 = 2048;
+pub const MAX_TEXTURE_PREVIEW_2D_MARGIN: u32 = 512;
 
 fn read_engine(runtime_config: &RuntimeConfig) -> TexturePreviewEngine {
     runtime_config
@@ -341,7 +346,13 @@ fn read_background(runtime_config: &RuntimeConfig) -> TexturePreviewBackground {
 }
 
 fn read_u32(runtime_config: &RuntimeConfig, key: &str, default: u32) -> u32 {
-    read_positive_u32(runtime_config, key, default)
+    let max = match key {
+        TEXTURE_PREVIEW_2D_PADDING_KEY | TEXTURE_PREVIEW_2D_SPACING_KEY => {
+            MAX_TEXTURE_PREVIEW_2D_MARGIN
+        }
+        _ => MAX_TEXTURE_PREVIEW_DIMENSION,
+    };
+    read_positive_u32(runtime_config, key, default).min(max)
 }
 
 fn read_supersampling(runtime_config: &RuntimeConfig, profile: TexturePreviewQualityProfile) -> u8 {
@@ -399,7 +410,7 @@ fn parse_hex_background(value: &str) -> Result<[u8; 4]> {
             "texture preview background must be transparent, none, white, black, #RRGGBB, or #RRGGBBAA",
         )
     })?;
-    if hex.len() != 6 && hex.len() != 8 {
+    if !hex.is_ascii() || (hex.len() != 6 && hex.len() != 8) {
         return Err(AsterError::validation_error(
             "texture preview background hex must be #RRGGBB or #RRGGBBAA",
         ));
@@ -421,8 +432,17 @@ fn parse_hex_byte(hex: &str, start: usize) -> Result<u8> {
     })
 }
 
-fn normalize_u32(value: &str) -> Result<String> {
-    normalize_positive_u32_config_value("texture preview value", value).map_err(Into::into)
+fn normalize_bounded_u32(key: &str, value: &str, min: u32, max: u32) -> Result<String> {
+    let normalized = normalize_positive_u32_config_value(key, value).map_err(AsterError::from)?;
+    let parsed: u32 = normalized.parse().map_err(|_| {
+        AsterError::validation_error(format!("{key} must be an integer between {min} and {max}"))
+    })?;
+    if !(min..=max).contains(&parsed) {
+        return Err(AsterError::validation_error(format!(
+            "{key} must be between {min} and {max}"
+        )));
+    }
+    Ok(parsed.to_string())
 }
 
 fn normalize_supersampling(value: &str) -> Result<String> {

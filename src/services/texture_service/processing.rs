@@ -63,8 +63,7 @@ where
         texture_type = ?texture_type,
         "decoded png texture header"
     );
-    validate_texture_pixel_limit(width, height, max_pixels)?;
-    super::validate_texture_dimensions(texture_type, width, height)?;
+    validate_texture_dimensions_and_limits(texture_type, width, height, max_pixels)?;
 
     reader
         .seek(SeekFrom::Start(0))
@@ -79,12 +78,16 @@ where
         texture_type = ?texture_type,
         "decoded png texture image"
     );
-    validate_texture_pixel_limit(decoded_width, decoded_height, max_pixels)?;
-    super::validate_texture_dimensions(texture_type, decoded_width, decoded_height)?;
+    validate_texture_dimensions_and_limits(
+        texture_type,
+        decoded_width,
+        decoded_height,
+        max_pixels,
+    )?;
 
     let rgba = image.to_rgba8();
     let (rgba, output_width, output_height) =
-        normalize_texture_canvas(texture_type, rgba, decoded_width, decoded_height);
+        normalize_texture_canvas(texture_type, rgba, decoded_width, decoded_height)?;
     let mut hasher = sha2::Sha256::new();
     let mut hashing_writer = HashingWriter {
         inner: BufWriter::new(writer),
@@ -123,6 +126,42 @@ where
     })
 }
 
+fn validate_texture_dimensions_and_limits(
+    texture_type: MinecraftTextureType,
+    width: u32,
+    height: u32,
+    max_pixels: u64,
+) -> Result<()> {
+    validate_texture_pixel_limit(width, height, max_pixels)?;
+    super::validate_texture_dimensions(texture_type, width, height)?;
+    let (normalized_width, normalized_height) =
+        normalized_texture_dimensions(texture_type, width, height)?;
+    if (normalized_width, normalized_height) != (width, height) {
+        validate_texture_pixel_limit(normalized_width, normalized_height, max_pixels)?;
+    }
+    Ok(())
+}
+
+fn normalized_texture_dimensions(
+    texture_type: MinecraftTextureType,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32)> {
+    if texture_type == MinecraftTextureType::Cape
+        && super::is_multiple_texture_size(width, height, 22, 17)
+    {
+        let scale = width / 22;
+        let output_width = 64u32
+            .checked_mul(scale)
+            .ok_or_else(|| AsterError::validation_error("texture dimensions are too large"))?;
+        let output_height = 32u32
+            .checked_mul(scale)
+            .ok_or_else(|| AsterError::validation_error("texture dimensions are too large"))?;
+        return Ok((output_width, output_height));
+    }
+    Ok((width, height))
+}
+
 fn validate_texture_pixel_limit(width: u32, height: u32, max_pixels: u64) -> Result<()> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
@@ -150,22 +189,18 @@ fn normalize_texture_canvas(
     rgba: image::RgbaImage,
     width: u32,
     height: u32,
-) -> (image::RgbaImage, u32, u32) {
-    if texture_type != MinecraftTextureType::Cape
-        || !super::is_multiple_texture_size(width, height, 22, 17)
-    {
+) -> Result<(image::RgbaImage, u32, u32)> {
+    let (output_width, output_height) = normalized_texture_dimensions(texture_type, width, height)?;
+    if (output_width, output_height) == (width, height) {
         tracing::debug!(
             texture_type = ?texture_type,
             width,
             height,
             "texture canvas normalization not required"
         );
-        return (rgba, width, height);
+        return Ok((rgba, width, height));
     }
 
-    let scale = width / 22;
-    let output_width = 64 * scale;
-    let output_height = 32 * scale;
     let mut padded =
         image::RgbaImage::from_pixel(output_width, output_height, image::Rgba([0, 0, 0, 0]));
     for y in 0..height {
@@ -180,7 +215,7 @@ fn normalize_texture_canvas(
         output_height,
         "normalized legacy cape texture canvas"
     );
-    (padded, output_width, output_height)
+    Ok((padded, output_width, output_height))
 }
 
 struct HashingWriter<'a, W: Write> {

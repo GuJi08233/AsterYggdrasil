@@ -49,6 +49,8 @@ pub async fn send_test_email(
         "mail: building test email"
     );
 
+    let escaped_triggered_by = aster_forge_mail::escape_html(triggered_by);
+    let escaped_site_url = aster_forge_mail::escape_html(&site_url);
     send_rendered(
         state,
         MailRecipient {
@@ -61,7 +63,7 @@ pub async fn send_test_email(
                 "This is a test email from AsterYggdrasil.\n\nTriggered by: {triggered_by}\nSent at (UTC): {timestamp}\nPublic site URL: {site_url}\n\nIf you received this email, your SMTP settings are working."
             ),
             html_body: format!(
-                "<p>This is a test email from AsterYggdrasil.</p><p><strong>Triggered by:</strong> {triggered_by}<br /><strong>Sent at (UTC):</strong> {timestamp}<br /><strong>Public site URL:</strong> {site_url}</p><p>If you received this email, your SMTP settings are working.</p>"
+                "<p>This is a test email from AsterYggdrasil.</p><p><strong>Triggered by:</strong> {escaped_triggered_by}<br /><strong>Sent at (UTC):</strong> {timestamp}<br /><strong>Public site URL:</strong> {escaped_site_url}</p><p>If you received this email, your SMTP settings are working.</p>"
             ),
         },
     )

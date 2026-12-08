@@ -34,20 +34,53 @@ impl ObjectStorage for LocalObjectStorage {
     async fn put_file(&self, storage_key: &str, local_path: &Path) -> Result<String> {
         let key = normalize_storage_object_key(storage_key)?;
         let target = self.base_path.join(&key);
-        if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_aster_err_ctx("create object storage dir", AsterError::internal_error)?;
-        }
+        let parent = target.parent().ok_or_else(|| {
+            AsterError::internal_error(format!("invalid object storage target path: {key}"))
+        })?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_aster_err_ctx("create object storage dir", AsterError::internal_error)?;
         if tokio::fs::try_exists(&target)
             .await
             .map_aster_err_ctx("check existing object", AsterError::internal_error)?
         {
             return Ok(key);
         }
-        tokio::fs::copy(local_path, &target)
-            .await
-            .map_aster_err_ctx("store object", AsterError::internal_error)?;
+        let temp_name = format!(
+            ".{}.{}.tmp",
+            target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("object"),
+            aster_forge_utils::id::new_short_token()
+        );
+        let temp_target = parent.join(temp_name);
+        if let Err(error) = tokio::fs::copy(local_path, &temp_target).await {
+            if let Err(cleanup_error) = tokio::fs::remove_file(&temp_target).await
+                && cleanup_error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    path = %temp_target.display(),
+                    error = %cleanup_error,
+                    "failed to clean up local object storage temp file after copy error"
+                );
+            }
+            return Err(AsterError::internal_error(format!("store object: {error}")));
+        }
+        if let Err(error) = tokio::fs::rename(&temp_target, &target).await {
+            if let Err(cleanup_error) = tokio::fs::remove_file(&temp_target).await
+                && cleanup_error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    path = %temp_target.display(),
+                    error = %cleanup_error,
+                    "failed to clean up local object storage temp file after rename error"
+                );
+            }
+            return Err(AsterError::internal_error(format!(
+                "commit stored object: {error}"
+            )));
+        }
         Ok(key)
     }
 

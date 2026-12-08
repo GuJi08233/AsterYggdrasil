@@ -150,7 +150,6 @@ pub(in crate::services::task_service) async fn set_task_runtime_json(
     )
     .await?
     {
-        lease_guard.record_renewed();
         tracing::debug!(
             task_id = lease.task_id,
             processing_token = lease.processing_token,
@@ -190,7 +189,6 @@ pub(in crate::services::task_service) async fn set_task_display_name(
     )
     .await?
     {
-        lease_guard.record_renewed();
         tracing::debug!(
             task_id = lease.task_id,
             processing_token = lease.processing_token,
@@ -309,7 +307,11 @@ pub(super) fn task_expiration_from(
     state: &impl RuntimeConfigRuntimeState,
     now: chrono::DateTime<chrono::Utc>,
 ) -> chrono::DateTime<chrono::Utc> {
-    now + Duration::hours(load_task_retention_hours(state))
+    let hours = load_task_retention_hours(state).clamp(1, 87_600);
+    let delta = chrono::TimeDelta::try_hours(hours)
+        .unwrap_or_else(|| chrono::TimeDelta::hours(DEFAULT_TASK_RETENTION_HOURS));
+    now.checked_add_signed(delta)
+        .unwrap_or_else(|| now + Duration::hours(DEFAULT_TASK_RETENTION_HOURS))
 }
 
 pub(super) fn task_lease_expires_at(
@@ -326,7 +328,7 @@ fn load_task_retention_hours(state: &impl RuntimeConfigRuntimeState) -> i64 {
         return DEFAULT_TASK_RETENTION_HOURS;
     };
     match raw.parse::<i64>() {
-        Ok(hours) if hours > 0 => hours,
+        Ok(hours) if hours > 0 => hours.min(87_600),
         _ => {
             tracing::warn!(
                 "invalid task_retention_hours value '{}', using default",

@@ -21,6 +21,7 @@ const PASSWORD_HASH_MAX_CONCURRENCY: usize = 8;
 /// TTL changes rebuild the signer/verifier policies on config apply; the secret
 /// is boot-time-only, so rotating it still requires a restart.
 pub struct AuthRuntimes {
+    jwt_key: aster_forge_auth::JwtKey,
     jwt_signer: JwtSigner,
     jwt_verifier: JwtVerifier,
     password_hash_runtime: PasswordHashRuntime,
@@ -45,7 +46,7 @@ impl AuthRuntimes {
         let policy = JwtPolicy::new(JWT_ISSUER, JWT_AUDIENCE, access_ttl_secs, refresh_ttl_secs)
             .map_err(|error| AsterError::internal_error(format!("jwt policy: {error}")))?;
         let jwt_signer = JwtSigner::with_system_clock(key.clone(), policy.clone());
-        let jwt_verifier = JwtVerifier::with_system_clock(key, policy);
+        let jwt_verifier = JwtVerifier::with_system_clock(key.clone(), policy);
         let password_hash_runtime = PasswordHashRuntime::new(PASSWORD_HASH_MAX_CONCURRENCY)
             .map_err(|error| {
                 AsterError::internal_error(format!("password hash runtime: {error}"))
@@ -62,10 +63,25 @@ impl AuthRuntimes {
                 })?,
         );
         Ok(Arc::new(Self {
+            jwt_key: key,
             jwt_signer,
             jwt_verifier,
             password_hash_runtime,
             dummy_password_hash,
+        }))
+    }
+
+    fn with_ttls(&self, access_ttl_secs: u64, refresh_ttl_secs: u64) -> Result<Arc<Self>> {
+        let policy = JwtPolicy::new(JWT_ISSUER, JWT_AUDIENCE, access_ttl_secs, refresh_ttl_secs)
+            .map_err(|error| AsterError::internal_error(format!("jwt policy: {error}")))?;
+        let jwt_signer = JwtSigner::with_system_clock(self.jwt_key.clone(), policy.clone());
+        let jwt_verifier = JwtVerifier::with_system_clock(self.jwt_key.clone(), policy);
+        Ok(Arc::new(Self {
+            jwt_key: self.jwt_key.clone(),
+            jwt_signer,
+            jwt_verifier,
+            password_hash_runtime: self.password_hash_runtime.clone(),
+            dummy_password_hash: Arc::clone(&self.dummy_password_hash),
         }))
     }
 
@@ -101,12 +117,7 @@ impl RuntimeConfig {
         }
     }
 
-    /// Installs the auth runtimes after the runtime snapshot has been loaded,
-    /// reading the TTL values from it.
-    ///
-    /// # Errors
-    /// Returns an error when the JWT secret or TTL snapshot values are invalid.
-    pub async fn install_auth_runtimes(&self, jwt_secret: &str) -> Result<()> {
+    fn read_jwt_ttls(&self) -> (u64, u64) {
         use crate::config::auth_runtime::{
             AUTH_ACCESS_TOKEN_TTL_SECS_KEY, AUTH_REFRESH_TOKEN_TTL_SECS_KEY,
             DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS, DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS,
@@ -115,12 +126,45 @@ impl RuntimeConfig {
             AUTH_ACCESS_TOKEN_TTL_SECS_KEY,
             i64::try_from(DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS).unwrap_or(900),
         ))
+        .ok()
+        .filter(|secs| *secs > 0)
         .unwrap_or(DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS);
         let refresh_ttl_secs = u64::try_from(self.get_i64_or(
             AUTH_REFRESH_TOKEN_TTL_SECS_KEY,
             i64::try_from(DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS).unwrap_or(604_800),
         ))
+        .ok()
+        .filter(|secs| *secs > 0)
         .unwrap_or(DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS);
+        (access_ttl_secs, refresh_ttl_secs)
+    }
+
+    fn rebuild_auth_runtimes_for_ttls(&self) {
+        let mut guard = self.auth_runtimes.write();
+        let Some(current) = guard.as_ref() else {
+            return;
+        };
+        let (access_ttl_secs, refresh_ttl_secs) = self.read_jwt_ttls();
+        match current.with_ttls(access_ttl_secs, refresh_ttl_secs) {
+            Ok(updated) => *guard = Some(updated),
+            Err(error) => {
+                tracing::warn!(
+                    access_ttl_secs,
+                    refresh_ttl_secs,
+                    error = %error,
+                    "failed to rebuild auth JWT runtimes after TTL config update"
+                );
+            }
+        }
+    }
+
+    /// Installs the auth runtimes after the runtime snapshot has been loaded,
+    /// reading the TTL values from it.
+    ///
+    /// # Errors
+    /// Returns an error when the JWT secret or TTL snapshot values are invalid.
+    pub async fn install_auth_runtimes(&self, jwt_secret: &str) -> Result<()> {
+        let (access_ttl_secs, refresh_ttl_secs) = self.read_jwt_ttls();
         *self.auth_runtimes.write() =
             Some(AuthRuntimes::new(jwt_secret, access_ttl_secs, refresh_ttl_secs).await?);
         Ok(())
@@ -147,6 +191,7 @@ impl RuntimeConfig {
         let audit_log_settings = build_audit_log_settings(&next_snapshot);
         self.snapshot.replace(configs);
         *self.audit_log_settings.write() = audit_log_settings;
+        self.rebuild_auth_runtimes_for_ttls();
         Ok(())
     }
 
@@ -195,9 +240,13 @@ impl RuntimeConfig {
 
     pub fn apply(&self, config: system_config::Model) {
         let is_audit_runtime_key = audit::is_audit_runtime_key(&config.key);
+        let is_jwt_ttl_key = is_jwt_ttl_runtime_key(&config.key);
         let changed = self.snapshot.apply(config).is_some();
         if changed && is_audit_runtime_key {
             *self.audit_log_settings.write() = build_audit_log_settings(&self.snapshot.snapshot());
+        }
+        if changed && is_jwt_ttl_key {
+            self.rebuild_auth_runtimes_for_ttls();
         }
     }
 
@@ -206,7 +255,18 @@ impl RuntimeConfig {
         if removed && audit::is_audit_runtime_key(key) {
             *self.audit_log_settings.write() = build_audit_log_settings(&self.snapshot.snapshot());
         }
+        if removed && is_jwt_ttl_runtime_key(key) {
+            self.rebuild_auth_runtimes_for_ttls();
+        }
     }
+}
+
+fn is_jwt_ttl_runtime_key(key: &str) -> bool {
+    matches!(
+        key,
+        crate::config::auth_runtime::AUTH_ACCESS_TOKEN_TTL_SECS_KEY
+            | crate::config::auth_runtime::AUTH_REFRESH_TOKEN_TTL_SECS_KEY
+    )
 }
 
 impl Default for RuntimeConfig {

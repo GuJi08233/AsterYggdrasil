@@ -61,19 +61,24 @@ where
         return Err(texture_preview_not_found("invalid texture hash"));
     }
 
-    let source = resolve_preview_source(state, hash).await?;
     let policy = RuntimeTexturePreviewPolicy::from_runtime_config(state.runtime_config());
-    let expected_file_name = preview_file_name(&policy.spec, source.texture_model);
-    if file_name != expected_file_name {
+    let default_file_name = preview_file_name(&policy.spec, MinecraftTextureModel::Default);
+    let slim_file_name = preview_file_name(&policy.spec, MinecraftTextureModel::Slim);
+    let requested_model = if file_name == default_file_name {
+        MinecraftTextureModel::Default
+    } else if file_name == slim_file_name {
+        MinecraftTextureModel::Slim
+    } else {
         tracing::debug!(
             hash,
             file_name,
-            expected_file_name,
             "texture preview filename does not match current render spec"
         );
         return Err(texture_preview_not_found("texture preview variant"));
-    }
+    };
 
+    let source = resolve_preview_source(state, hash, requested_model).await?;
+    let expected_file_name = preview_file_name(&policy.spec, source.texture_model);
     let storage_key = preview_storage_key(hash, &expected_file_name);
     if state.object_storage().exists(&storage_key).await? {
         let bytes = read_object_storage_key(state, &storage_key).await?;
@@ -110,14 +115,26 @@ struct PreviewSource {
     texture_model: MinecraftTextureModel,
 }
 
-async fn resolve_preview_source<S>(state: &S, hash: &str) -> Result<PreviewSource>
+async fn resolve_preview_source<S>(
+    state: &S,
+    hash: &str,
+    requested_model: MinecraftTextureModel,
+) -> Result<PreviewSource>
 where
     S: DatabaseRuntimeState + ObjectStorageRuntimeState,
 {
-    if let Some(texture) = super::texture_by_hash(state, hash).await? {
+    let textures =
+        crate::db::repository::minecraft_texture_repo::list_by_hash(state.reader_db(), hash)
+            .await?;
+    if let Some(texture) = textures.into_iter().find(|texture| {
+        texture.texture_type == MinecraftTextureType::Skin
+            && texture.texture_model == requested_model
+    }) {
         return preview_source_from_texture(state, texture).await;
     }
-    if let Some(default_skin) = default_skin::by_hash(hash) {
+    if let Some(default_skin) = default_skin::by_hash(hash)
+        && default_skin.model == requested_model
+    {
         return Ok(PreviewSource {
             bytes: default_skin.bytes.to_vec(),
             texture_model: default_skin.model,
@@ -215,7 +232,10 @@ where
 {
     PathBuf::from(&state.config().server.temp_dir)
         .join("texture-previews")
-        .join(format!("{hash}-{file_name}"))
+        .join(format!(
+            "{hash}-{}-{file_name}",
+            aster_forge_utils::id::new_short_token()
+        ))
 }
 
 fn renderer_skin_model(model: MinecraftTextureModel) -> SkinModel {

@@ -45,7 +45,7 @@ pub(crate) fn render_skin_2d_preview_image(
     model: SkinModel,
     options: &Skin2dPreviewOptions,
 ) -> Result<RgbaImage, RenderError> {
-    validate_output_size(options)?;
+    validate_output_size(options, model)?;
     let mut output = ImageBuffer::from_pixel(
         options.output_width,
         options.output_height,
@@ -73,7 +73,7 @@ pub(crate) fn render_skin_2d_preview_image_with_workspace<'a>(
     options: &Skin2dPreviewOptions,
     workspace: &'a mut RenderWorkspace,
 ) -> Result<&'a RgbaImage, RenderError> {
-    validate_output_size(options)?;
+    validate_output_size(options, model)?;
     prepare_image(
         &mut workspace.output,
         options.output_width,
@@ -84,18 +84,31 @@ pub(crate) fn render_skin_2d_preview_image_with_workspace<'a>(
     Ok(&workspace.output)
 }
 
-fn validate_output_size(options: &Skin2dPreviewOptions) -> Result<(), RenderError> {
+fn validate_output_size(
+    options: &Skin2dPreviewOptions,
+    model: SkinModel,
+) -> Result<(), RenderError> {
     if options.output_width == 0 || options.output_height == 0 {
         return Err(RenderError::InvalidOutputSize {
             width: options.output_width,
             height: options.output_height,
         });
     }
-    if options.padding.saturating_mul(2) >= options.output_width
-        || options.padding.saturating_mul(2) >= options.output_height
-    {
+    let padding_total = options.padding.saturating_mul(2);
+    if padding_total >= options.output_width || padding_total >= options.output_height {
         return Err(RenderError::InvalidPadding {
             padding: options.padding,
+        });
+    }
+    let layout = FlatLayout::new(model);
+    let min_width = layout
+        .player_width
+        .saturating_mul(2)
+        .saturating_add(options.view_spacing);
+    if min_width > options.output_width || PLAYER_HEIGHT > options.output_height {
+        return Err(RenderError::InvalidOutputSize {
+            width: options.output_width,
+            height: options.output_height,
         });
     }
     Ok(())
@@ -109,9 +122,13 @@ fn draw_player_views(
 ) {
     let legacy = texture.height() * 2 == texture.width();
     let layout = FlatLayout::new(model);
-    let available_width = options.output_width.saturating_sub(options.padding * 2);
-    let available_height = options.output_height.saturating_sub(options.padding * 2);
-    let available_width = available_width.saturating_sub(options.view_spacing);
+    let available_width = options
+        .output_width
+        .saturating_sub(options.padding.saturating_mul(2))
+        .saturating_sub(options.view_spacing);
+    let available_height = options
+        .output_height
+        .saturating_sub(options.padding.saturating_mul(2));
     let total_model_width = layout.player_width * 2;
     let scale = crate::convert::floor_to_u32(
         (available_width as f32 / total_model_width as f32)
@@ -119,11 +136,15 @@ fn draw_player_views(
             .floor(),
     )
     .max(1);
-    let rendered_width = total_model_width * scale + options.view_spacing;
-    let rendered_height = PLAYER_HEIGHT * scale;
-    let start_x = (options.output_width - rendered_width) / 2;
-    let start_y = (options.output_height - rendered_height) / 2;
-    let back_x = start_x + layout.player_width * scale + options.view_spacing;
+    let rendered_width = total_model_width
+        .saturating_mul(scale)
+        .saturating_add(options.view_spacing);
+    let rendered_height = PLAYER_HEIGHT.saturating_mul(scale);
+    let start_x = options.output_width.saturating_sub(rendered_width) / 2;
+    let start_y = options.output_height.saturating_sub(rendered_height) / 2;
+    let back_x = start_x
+        .saturating_add(layout.player_width.saturating_mul(scale))
+        .saturating_add(options.view_spacing);
 
     let base_context = FlatPlayerContext {
         layout,
@@ -452,7 +473,7 @@ mod tests {
             ..Skin2dPreviewOptions::default()
         };
 
-        let error = validate_output_size(&options).unwrap_err();
+        let error = validate_output_size(&options, SkinModel::Default).unwrap_err();
 
         assert!(matches!(error, RenderError::InvalidPadding { padding: 16 }));
     }

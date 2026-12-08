@@ -128,7 +128,9 @@ pub fn sign_texture_property(
     ))
 }
 
-pub async fn ensure_signature_key<C: ConnectionTrait>(db: &C) -> Result<Option<String>> {
+pub async fn ensure_signature_key<C: ConnectionTrait + sea_orm::TransactionTrait>(
+    db: &C,
+) -> Result<Option<String>> {
     tracing::debug!("ensuring persistent yggdrasil signature key");
     let existing = system_config_repo::find_by_key(db, YGGDRASIL_SIGNATURE_PRIVATE_KEY_KEY).await?;
     if let Some(config) = existing
@@ -140,21 +142,31 @@ pub async fn ensure_signature_key<C: ConnectionTrait>(db: &C) -> Result<Option<S
         return Ok(None);
     }
 
-    let private_key = generate_private_key_pem(SIGNATURE_KEY_BITS)?;
+    let private_key = tokio::task::spawn_blocking(|| generate_private_key_pem(SIGNATURE_KEY_BITS))
+        .await
+        .map_err(|error| {
+            AsterError::internal_error(format!(
+                "failed to join yggdrasil signature key generation task: {error}"
+            ))
+        })??;
+    let txn = crate::db::transaction::begin(db).await?;
     let saved = system_config_repo::upsert_with_options(
-        db,
+        &txn,
         YGGDRASIL_SIGNATURE_PRIVATE_KEY_KEY,
         &private_key,
         None,
         None,
     )
     .await?;
-    sync_public_key_config(db, &private_key, None).await?;
+    sync_public_key_config(&txn, &private_key, None).await?;
+    crate::db::transaction::commit(txn).await?;
     tracing::info!("generated persistent Yggdrasil signature key");
     Ok(Some(saved.value))
 }
 
-pub async fn prepare_runtime_signature_key<C: ConnectionTrait>(db: &C) -> Result<Option<String>> {
+pub async fn prepare_runtime_signature_key<C: ConnectionTrait + sea_orm::TransactionTrait>(
+    db: &C,
+) -> Result<Option<String>> {
     ensure_signature_key(db).await
 }
 

@@ -23,14 +23,23 @@ pub(super) struct ProcessedAvatar {
     pub large_bytes: Vec<u8>,
 }
 
+const AVATAR_MAX_NON_FILE_BYTES: usize = 64 * 1024;
+const AVATAR_MAX_MULTIPART_FIELDS: u64 = 16;
+
 pub(super) async fn read_avatar_upload(payload: &mut Multipart) -> Result<AvatarUploadData> {
     let mut bytes = Vec::new();
     let mut saw_file = false;
     let mut field_count = 0_u64;
+    let mut drained_non_file_bytes = 0_usize;
     tracing::debug!("reading avatar upload multipart payload");
 
     while let Some(field) = payload.next().await {
         field_count += 1;
+        if field_count > AVATAR_MAX_MULTIPART_FIELDS {
+            return Err(AsterError::request_payload_too_large(
+                "avatar upload contains too many multipart fields",
+            ));
+        }
         let mut field = field.map_aster_err(|message| {
             AsterError::validation_error_code(AsterErrorCode::AvatarUploadReadFailed, message)
         })?;
@@ -43,12 +52,18 @@ pub(super) async fn read_avatar_upload(payload: &mut Multipart) -> Result<Avatar
         if !has_file_name {
             tracing::debug!(field_count, "draining non-file avatar multipart field");
             while let Some(chunk) = field.next().await {
-                chunk.map_aster_err(|message| {
+                let chunk = chunk.map_aster_err(|message| {
                     AsterError::validation_error_code(
                         AsterErrorCode::AvatarUploadReadFailed,
                         message,
                     )
                 })?;
+                drained_non_file_bytes = drained_non_file_bytes.saturating_add(chunk.len());
+                if drained_non_file_bytes > AVATAR_MAX_NON_FILE_BYTES {
+                    return Err(AsterError::request_payload_too_large(
+                        "avatar upload metadata exceeds allowed size",
+                    ));
+                }
             }
             continue;
         }

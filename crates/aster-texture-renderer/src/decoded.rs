@@ -40,8 +40,31 @@ impl DecodedSkin {
     }
 }
 
+const MAX_SKIN_DIMENSION: u32 = 4096;
+
 pub(crate) fn decode_skin_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
-    image::load_from_memory_with_format(bytes, ImageFormat::Png)
+    use image::ImageDecoder as _;
+
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(RenderError::InvalidPng)?;
+    let (width, height) = decoder.dimensions();
+    let ratio_valid = width % 64 == 0 && (height == width || height.checked_mul(2) == Some(width));
+    if width == 0
+        || height == 0
+        || width > MAX_SKIN_DIMENSION
+        || height > MAX_SKIN_DIMENSION
+        || !ratio_valid
+    {
+        return Err(RenderError::InvalidDimensions { width, height });
+    }
+
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SKIN_DIMENSION);
+    limits.max_image_height = Some(MAX_SKIN_DIMENSION);
+    reader.limits(limits);
+    reader
+        .decode()
         .map_err(RenderError::InvalidPng)
         .map(|image| image.to_rgba8())
 }

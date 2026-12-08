@@ -22,7 +22,7 @@ use super::shared::{
     AVATAR_SIZE_LG, AVATAR_SIZE_SM, default_profile_active_model, stored_avatar_prefix,
 };
 
-pub const AVATAR_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+pub const AVATAR_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 pub const AVATAR_CONTENT_TYPE: &str = "image/webp";
 
 async fn put_avatar_bytes<S: ObjectStorageRuntimeState>(

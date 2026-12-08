@@ -122,9 +122,15 @@ where
 {
     let retention_days = state
         .runtime_config()
-        .get_i64("audit_log_retention_days")
+        .get_i64(crate::config::definitions::AUDIT_LOG_RETENTION_DAYS_KEY)
         .filter(|days| *days > 0)
-        .unwrap_or(90);
-    let cutoff = Utc::now() - chrono::Duration::days(retention_days);
+        .unwrap_or(180)
+        .min(36_500);
+    let now = Utc::now();
+    let delta =
+        chrono::TimeDelta::try_days(retention_days).unwrap_or_else(|| chrono::TimeDelta::days(180));
+    let cutoff = now
+        .checked_sub_signed(delta)
+        .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH);
     audit_log_repo::delete_before(state.writer_db(), cutoff).await
 }

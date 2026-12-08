@@ -185,8 +185,20 @@ pub fn normalize_yggdrasil_config_value(key: &str, value: &str) -> Result<String
             normalize_texture_public_base_url_config_value(value)
         }
         YGGDRASIL_SKIN_DOMAINS_KEY => normalize_skin_domains_config_value(value),
-        YGGDRASIL_TOKEN_TTL_DAYS_KEY
-        | YGGDRASIL_MAX_ACTIVE_TOKENS_KEY
+        YGGDRASIL_TOKEN_TTL_DAYS_KEY => {
+            let normalized =
+                normalize_positive_u64_config_value(key, value).map_err(AsterError::from)?;
+            let days = normalized.parse::<u64>().map_err(|_| {
+                AsterError::validation_error(format!("{key} must be an integer between 1 and 3650"))
+            })?;
+            if days > 3650 {
+                return Err(AsterError::validation_error(format!(
+                    "{key} must be between 1 and 3650 days"
+                )));
+            }
+            Ok(normalized)
+        }
+        YGGDRASIL_MAX_ACTIVE_TOKENS_KEY
         | YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES_KEY
         | YGGDRASIL_MAX_TEXTURE_PIXELS_KEY
         | YGGDRASIL_MAX_PROFILES_PER_USER_KEY

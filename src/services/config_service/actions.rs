@@ -276,11 +276,22 @@ async fn execute_yggdrasil_action(
                 actor_user_id = input.actor_user_id,
                 "rotating yggdrasil signature key"
             );
-            let private_key = yggdrasil_signature::generate_private_key_pem(4096)?;
-            let public_key =
-                yggdrasil_signature::public_key_pem_from_private_key_pem(&private_key)?;
+            let (private_key, public_key) =
+                tokio::task::spawn_blocking(|| -> Result<(String, String)> {
+                    let private_key = yggdrasil_signature::generate_private_key_pem(4096)?;
+                    let public_key =
+                        yggdrasil_signature::public_key_pem_from_private_key_pem(&private_key)?;
+                    Ok((private_key, public_key))
+                })
+                .await
+                .map_err(|error| {
+                    AsterError::internal_error(format!(
+                        "failed to join yggdrasil signature key rotation task: {error}"
+                    ))
+                })??;
+            let txn = crate::db::transaction::begin(state.writer_db()).await?;
             let private_saved = system_config_repo::upsert_with_options(
-                state.writer_db(),
+                &txn,
                 YGGDRASIL_SIGNATURE_PRIVATE_KEY_KEY,
                 &private_key,
                 None,
@@ -288,13 +299,14 @@ async fn execute_yggdrasil_action(
             )
             .await?;
             let public_saved = system_config_repo::upsert_with_options(
-                state.writer_db(),
+                &txn,
                 YGGDRASIL_SIGNATURE_PUBLIC_KEY_KEY,
                 &public_key,
                 None,
                 Some(input.actor_user_id),
             )
             .await?;
+            crate::db::transaction::commit(txn).await?;
             state.runtime_config().apply(private_saved);
             state.runtime_config().apply(public_saved);
             super::system::publish_config_reload(

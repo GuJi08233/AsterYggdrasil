@@ -204,14 +204,15 @@ pub async fn delete<C: ConnectionTrait>(db: &C, id: i64) -> Result<bool> {
     Ok(result.rows_affected > 0)
 }
 
-pub async fn replace_texture_tags<C: ConnectionTrait>(
+pub async fn replace_texture_tags<C: ConnectionTrait + sea_orm::TransactionTrait>(
     db: &C,
     texture_id: i64,
     tag_ids: &[i64],
 ) -> Result<()> {
+    let txn = crate::db::transaction::begin(db).await?;
     MinecraftTextureTagBinding::delete_many()
         .filter(minecraft_texture_tag_binding::Column::TextureId.eq(texture_id))
-        .exec(db)
+        .exec(&txn)
         .await
         .map_aster_err(AsterError::database_operation)?;
 
@@ -223,10 +224,11 @@ pub async fn replace_texture_tags<C: ConnectionTrait>(
             created_at: Set(now),
             ..Default::default()
         }
-        .insert(db)
+        .insert(&txn)
         .await
         .map_aster_err(AsterError::database_operation)?;
     }
+    crate::db::transaction::commit(txn).await?;
     Ok(())
 }
 

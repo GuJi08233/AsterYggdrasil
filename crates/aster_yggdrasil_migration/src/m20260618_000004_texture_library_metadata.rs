@@ -31,6 +31,15 @@ impl MigrationTrait for Migration {
             )
             .await?;
         manager
+            .drop_index(
+                Index::drop()
+                    .name("idx_minecraft_textures_library_status")
+                    .table(MinecraftTextures::Table)
+                    .if_exists()
+                    .to_owned(),
+            )
+            .await?;
+        manager
             .alter_table(
                 Table::alter()
                     .table(MinecraftTextures::Table)

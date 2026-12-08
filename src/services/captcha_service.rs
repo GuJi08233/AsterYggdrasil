@@ -73,7 +73,12 @@ where
     S: CacheRuntimeState + RuntimeConfigRuntimeState,
 {
     let policy = policy(state);
-    let captcha = render_challenge(&policy)?;
+    if !policy.enabled {
+        return Err(AsterError::validation_error("captcha is disabled"));
+    }
+    let captcha = tokio::task::spawn_blocking(move || render_challenge(&policy))
+        .await
+        .map_aster_err_ctx("render captcha task", AsterError::internal_error)??;
     let challenge_id = aster_forge_utils::id::new_short_token();
     let state_value = CaptchaChallengeState {
         answer_hash: answer_hash(&captcha.answer),
@@ -155,23 +160,19 @@ async fn verify_answer<S>(state: &S, challenge_id: &str, answer: &str) -> Result
 where
     S: CacheRuntimeState,
 {
-    let Some(mut challenge) = get_challenge(state, challenge_id).await else {
+    let Some(mut challenge) = take_challenge(state, challenge_id).await else {
         return Err(captcha_expired_error());
     };
     if challenge.expires_at <= Utc::now() {
-        delete_challenge(state, challenge_id).await;
         return Err(captcha_expired_error());
     }
 
     if challenge.answer_hash == answer_hash(answer) {
-        delete_challenge(state, challenge_id).await;
         return Ok(());
     }
 
     challenge.attempts = challenge.attempts.saturating_add(1);
-    if challenge.attempts >= challenge.max_attempts {
-        delete_challenge(state, challenge_id).await;
-    } else {
+    if challenge.attempts < challenge.max_attempts {
         store_challenge(
             state,
             challenge_id,
@@ -212,18 +213,11 @@ async fn store_challenge<S>(
         .await;
 }
 
-async fn get_challenge<S>(state: &S, challenge_id: &str) -> Option<CaptchaChallengeState>
+async fn take_challenge<S>(state: &S, challenge_id: &str) -> Option<CaptchaChallengeState>
 where
     S: CacheRuntimeState,
 {
-    state.cache().get(&cache_key(challenge_id)).await
-}
-
-async fn delete_challenge<S>(state: &S, challenge_id: &str)
-where
-    S: CacheRuntimeState,
-{
-    state.cache().delete(&cache_key(challenge_id)).await;
+    state.cache().take(&cache_key(challenge_id)).await
 }
 
 fn answer_hash(answer: &str) -> String {

@@ -61,6 +61,10 @@ async fn rebuild_sqlite_users(manager: &SchemaManager<'_>, nullable: bool) -> Re
         .get_connection()
         .execute_unprepared("PRAGMA foreign_keys=OFF")
         .await?;
+    manager
+        .get_connection()
+        .execute_unprepared("DROP TABLE IF EXISTS users_rebuild")
+        .await?;
 
     create_sqlite_users_rebuild_table(manager, nullable).await?;
     let email_expr = if nullable {
@@ -191,6 +195,29 @@ async fn create_user_indexes(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
             .table(Users::Table)
             .col(Users::PendingEmail)
             .unique()
+            .if_not_exists()
+            .to_owned(),
+        Index::create()
+            .name("idx_users_created_id")
+            .table(Users::Table)
+            .col(Users::CreatedAt)
+            .col(Users::Id)
+            .if_not_exists()
+            .to_owned(),
+        Index::create()
+            .name("idx_users_role_created_id")
+            .table(Users::Table)
+            .col(Users::Role)
+            .col(Users::CreatedAt)
+            .col(Users::Id)
+            .if_not_exists()
+            .to_owned(),
+        Index::create()
+            .name("idx_users_status_created_id")
+            .table(Users::Table)
+            .col(Users::Status)
+            .col(Users::CreatedAt)
+            .col(Users::Id)
             .if_not_exists()
             .to_owned(),
     ] {

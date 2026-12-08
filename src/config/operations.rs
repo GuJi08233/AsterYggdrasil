@@ -19,7 +19,21 @@ pub const DEFAULT_MAINTENANCE_CLEANUP_INTERVAL_SECS: u64 = 3600;
 pub const DEFAULT_MAIL_OUTBOX_DISPATCH_INTERVAL_SECS: u64 = 5;
 
 pub fn normalize_interval_config_value(key: &str, value: &str) -> Result<String> {
-    aster_forge_config::normalize_positive_u64_config_value(key, value).map_err(Into::into)
+    let normalized = aster_forge_config::normalize_positive_u64_config_value(key, value)
+        .map_err(crate::errors::AsterError::from)?;
+    if key == TASK_RETENTION_HOURS_KEY {
+        let hours = normalized.parse::<u64>().map_err(|_| {
+            crate::errors::AsterError::validation_error(format!(
+                "{key} must be an integer between 1 and 87600"
+            ))
+        })?;
+        if hours > 87_600 {
+            return Err(crate::errors::AsterError::validation_error(format!(
+                "{key} must be between 1 and 87600 hours"
+            )));
+        }
+    }
+    Ok(normalized)
 }
 
 pub fn background_task_dispatch_interval_secs(runtime_config: &RuntimeConfig) -> u64 {

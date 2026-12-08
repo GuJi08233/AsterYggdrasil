@@ -32,7 +32,8 @@ fn load_from_dir(
     let config_path = base_dir.join(DEFAULT_CONFIG_PATH);
 
     ensure_default_config_exists(&config_path, &Config::default())?;
-    let stable_defaults_config = ensure_stable_default_config_keys(&config_path, None)?;
+    let stable_defaults_config =
+        ensure_stable_default_config_keys(&config_path, None, include_env)?;
 
     let mut builder = RawConfig::builder();
     builder = match stable_defaults_config {
@@ -108,9 +109,16 @@ fn create_default_config(config_path: &Path, default: &Config) -> Result<()> {
     Ok(())
 }
 
+fn has_non_empty_env_var(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 fn ensure_stable_default_config_keys(
     config_path: &Path,
     current_content: Option<&str>,
+    include_env: bool,
 ) -> Result<Option<String>> {
     let content = match current_content {
         Some(content) => content.to_string(),
@@ -126,20 +134,40 @@ fn ensure_stable_default_config_keys(
         ))
     })?;
 
+    let env_jwt_secret = include_env && has_non_empty_env_var("ASTER__AUTH__JWT_SECRET");
+    let env_mfa_secret = include_env && has_non_empty_env_var("ASTER__AUTH__MFA_SECRET_KEY");
+
     let mut changed = false;
-    let auth_item = doc
-        .as_table_mut()
-        .entry("auth")
-        .or_insert(Item::Table(Table::new()));
-    let Some(auth_table) = auth_item.as_table_mut() else {
-        return Err(AsterError::config_error("auth must be a table"));
-    };
-    if !auth_table.contains_key("mfa_secret_key") {
-        auth_table.insert(
-            "mfa_secret_key",
-            value(crate::config::AuthConfig::default().mfa_secret_key),
-        );
-        changed = true;
+    let needs_jwt_secret = !env_jwt_secret
+        && doc
+            .as_table()
+            .get("auth")
+            .and_then(Item::as_table)
+            .is_none_or(|table| !table.contains_key("jwt_secret"));
+    let needs_mfa_secret = !env_mfa_secret
+        && doc
+            .as_table()
+            .get("auth")
+            .and_then(Item::as_table)
+            .is_none_or(|table| !table.contains_key("mfa_secret_key"));
+
+    if needs_jwt_secret || needs_mfa_secret {
+        let auth_item = doc
+            .as_table_mut()
+            .entry("auth")
+            .or_insert(Item::Table(Table::new()));
+        let Some(auth_table) = auth_item.as_table_mut() else {
+            return Err(AsterError::config_error("auth must be a table"));
+        };
+        let defaults = crate::config::AuthConfig::default();
+        if needs_jwt_secret {
+            auth_table.insert("jwt_secret", value(defaults.jwt_secret));
+            changed = true;
+        }
+        if needs_mfa_secret {
+            auth_table.insert("mfa_secret_key", value(defaults.mfa_secret_key));
+            changed = true;
+        }
     }
 
     if !changed {

@@ -26,8 +26,12 @@ pub(super) async fn prepare_common_state(config: Arc<Config>) -> Result<AppState
         db_handles.writer(),
     )
     .await?;
-    crate::services::yggdrasil_signature::prepare_runtime_signature_key(db_handles.writer())
-        .await?;
+    if crate::services::yggdrasil_signature::prepare_runtime_signature_key(db_handles.writer())
+        .await?
+        .is_some()
+    {
+        runtime_config.reload(db_handles.writer()).await?;
+    }
     let cache = create_runtime_cache(config.as_ref()).await?;
     let object_storage = object_storage::create_object_storage(&config.object_storage)?;
     let config_sync = aster_forge_config::build_config_sync_runtime(

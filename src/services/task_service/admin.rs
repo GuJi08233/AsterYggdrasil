@@ -179,7 +179,6 @@ async fn retry_task_record(
         ));
     }
 
-    cleanup_task_temp_dir_for_task(state, task.id).await?;
     let steps_json = serialize_task_steps(&registry::initial_task_steps(task.kind))?;
     let max_attempts = registry::max_attempts(state.runtime_config().as_ref(), task.kind);
     let now = Utc::now();
@@ -193,10 +192,17 @@ async fn retry_task_record(
     )
     .await?
     {
-        return Err(AsterError::internal_error(format!(
-            "failed to reset task #{} for retry",
+        return Err(AsterError::validation_error(format!(
+            "task #{} can no longer be retried because its state changed",
             task.id
         )));
+    }
+    if let Err(error) = cleanup_task_temp_dir_for_task(state, task.id).await {
+        tracing::warn!(
+            task_id = task.id,
+            error = %error,
+            "failed to clean previous task temp dir during manual retry"
+        );
     }
     tracing::debug!(
         task_id = task.id,

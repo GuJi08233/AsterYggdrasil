@@ -223,6 +223,23 @@ fn normalize_recorded_actions(
     map_normalizer_result(audit::normalize_recorded_actions_config_value(value))
 }
 
+fn normalize_audit_retention_days(
+    _lookup: &dyn ConfigValueLookup,
+    key: &str,
+    value: &str,
+) -> ConfigCoreResult<String> {
+    let normalized = aster_forge_config::normalize_positive_u64_config_value(key, value)?;
+    let days = normalized.parse::<u64>().map_err(|_| {
+        ConfigCoreError::invalid_value(format!("{key} must be between 1 and 36500"))
+    })?;
+    if days > 36_500 {
+        return Err(ConfigCoreError::invalid_value(format!(
+            "{key} must be between 1 and 36500 days"
+        )));
+    }
+    Ok(normalized)
+}
+
 fn normalize_cookie_secure(
     _lookup: &dyn ConfigValueLookup,
     _key: &str,
@@ -1054,6 +1071,7 @@ pub static ALL_CONFIGS: &[ConfigDefinition] = &[
         is_sensitive: false,
         category: CONFIG_CATEGORY_AUDIT_LOG,
         description: "Audit log retention in days",
+        normalize_fn: Some(normalize_audit_retention_days),
         ..ConfigDefinition::private_system()
     },
     ConfigDefinition {
@@ -1640,6 +1658,7 @@ pub static ALL_CONFIGS: &[ConfigDefinition] = &[
         is_sensitive: false,
         category: CONFIG_CATEGORY_YGGDRASIL_SIGNING,
         description: "PEM public key exposed in authlib-injector metadata when no signing private key is configured; when a private key exists, metadata derives the public key from it",
+        normalize_fn: Some(normalize_yggdrasil),
         ..ConfigDefinition::private_system()
     },
     ConfigDefinition {
