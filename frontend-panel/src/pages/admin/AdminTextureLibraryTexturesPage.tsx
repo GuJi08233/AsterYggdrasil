@@ -5,6 +5,7 @@ import {
 	useCallback,
 	useEffect,
 	useMemo,
+	useRef,
 	useState,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -221,7 +222,11 @@ export default function AdminTextureLibraryTexturesPage({
 		],
 	);
 
+	const listRequestIdRef = useRef(0);
+	const detailRequestIdRef = useRef(0);
+
 	const reload = useCallback(async () => {
+		const requestId = ++listRequestIdRef.current;
 		if (detailMode) {
 			setTextures([]);
 			setTotal(0);
@@ -232,13 +237,18 @@ export default function AdminTextureLibraryTexturesPage({
 		setLoading(true);
 		try {
 			const page = await adminTextureLibraryService.listTextures(query);
+			if (requestId !== listRequestIdRef.current) return;
 			setTextures(page.items);
 			setTotal(page.total);
 			setNextCursor(page.next_cursor ?? null);
 		} catch (error) {
-			handleApiError(error);
+			if (requestId === listRequestIdRef.current) {
+				handleApiError(error);
+			}
 		} finally {
-			setLoading(false);
+			if (requestId === listRequestIdRef.current) {
+				setLoading(false);
+			}
 		}
 	}, [detailMode, query]);
 
@@ -247,6 +257,7 @@ export default function AdminTextureLibraryTexturesPage({
 	}, [reload]);
 
 	const loadDetailTexture = useCallback(async () => {
+		const requestId = ++detailRequestIdRef.current;
 		if (!detailMode) return;
 		if (!textureId) {
 			setDetailTexture(null);
@@ -255,12 +266,17 @@ export default function AdminTextureLibraryTexturesPage({
 		}
 		setDetailLoading(true);
 		try {
-			setDetailTexture(await adminTextureLibraryService.getTexture(textureId));
+			const texture = await adminTextureLibraryService.getTexture(textureId);
+			if (requestId !== detailRequestIdRef.current) return;
+			setDetailTexture(texture);
 		} catch (error) {
+			if (requestId !== detailRequestIdRef.current) return;
 			setDetailTexture(null);
 			handleApiError(error);
 		} finally {
-			setDetailLoading(false);
+			if (requestId === detailRequestIdRef.current) {
+				setDetailLoading(false);
+			}
 		}
 	}, [detailMode, textureId]);
 

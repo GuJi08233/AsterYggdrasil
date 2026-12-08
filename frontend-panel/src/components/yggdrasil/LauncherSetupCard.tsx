@@ -1,6 +1,7 @@
 import type { DragEvent } from "react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { Icon, type IconName } from "@/components/ui/icon";
 import { CopyField } from "@/components/yggdrasil/CopyField";
 import { cn } from "@/lib/utils";
@@ -24,6 +25,7 @@ export function LauncherSetupCard({
 	const { t } = useTranslation();
 	const yggdrasilConfig = useFrontendConfigStore((state) => state.yggdrasil);
 	const [copiedDragUri, setCopiedDragUri] = useState(false);
+	const copiedTimerRef = useRef<number | null>(null);
 	const [serverOwnerExpanded, setServerOwnerExpanded] = useState(false);
 	const apiRoot = yggdrasilApiRoot(yggdrasilConfig);
 	const addServerUri = yggdrasilAddServerUri(apiRoot);
@@ -32,6 +34,14 @@ export function LauncherSetupCard({
 	const secureProfileProperties =
 		"online-mode=true\nenforce-secure-profile=true";
 
+	useEffect(() => {
+		return () => {
+			if (copiedTimerRef.current !== null) {
+				window.clearTimeout(copiedTimerRef.current);
+			}
+		};
+	}, []);
+
 	function handleDragStart(event: DragEvent<HTMLElement>) {
 		event.dataTransfer.setData("text/plain", addServerUri);
 		event.dataTransfer.dropEffect = "copy";
@@ -39,9 +49,19 @@ export function LauncherSetupCard({
 	}
 
 	async function copyAddServerUri() {
-		await navigator.clipboard.writeText(addServerUri);
-		setCopiedDragUri(true);
-		window.setTimeout(() => setCopiedDragUri(false), 1200);
+		try {
+			await navigator.clipboard.writeText(addServerUri);
+			setCopiedDragUri(true);
+			if (copiedTimerRef.current !== null) {
+				window.clearTimeout(copiedTimerRef.current);
+			}
+			copiedTimerRef.current = window.setTimeout(() => {
+				setCopiedDragUri(false);
+				copiedTimerRef.current = null;
+			}, 1200);
+		} catch {
+			toast.error(t("common.copyFailed"));
+		}
 	}
 
 	return (

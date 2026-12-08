@@ -400,8 +400,11 @@ function useLoginPageController() {
 		const externalAuthStatus = searchParams.get("external_auth");
 		const externalAuthFlow = searchParams.get("flow");
 		const externalAuthMessage = searchParams.get("message");
+		const rawReturnPath = searchParams.get("return_path")?.trim() ?? "";
 		const externalAuthReturnPath =
-			searchParams.get("return_path") || accountPaths.home;
+			/^\/(?!\/)/.test(rawReturnPath) && !rawReturnPath.includes("\\")
+				? rawReturnPath
+				: accountPaths.home;
 		if (!contactVerification && !passwordReset && !externalAuthStatus) {
 			return;
 		}

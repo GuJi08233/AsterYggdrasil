@@ -109,7 +109,11 @@ function StaticSkinCanvas({
 		const observer = new ResizeObserver(([entry]) => {
 			if (!entry || disposed || viewer.disposed) return;
 			const { width, height } = entry.contentRect;
-			viewer.setSize(Math.max(120, Math.round(width)), Math.round(height));
+			if (width <= 0 || height <= 0) return;
+			viewer.setSize(
+				Math.max(120, Math.round(width)),
+				Math.max(120, Math.round(height)),
+			);
 			render();
 		});
 		observer.observe(frame);
@@ -125,8 +129,9 @@ function StaticSkinCanvas({
 
 	useEffect(() => {
 		const viewer = viewerRef.current;
-		if (!viewer) return;
+		if (!viewer || viewer.disposed) return;
 
+		let cancelled = false;
 		const options: SkinLoadOptions = {
 			model: model === "slim" ? "slim" : "default",
 			ears: "load-only",
@@ -134,14 +139,21 @@ function StaticSkinCanvas({
 
 		void viewer.loadSkin(skinUrl, options).then(
 			() => {
+				if (cancelled || viewer.disposed) return;
+				setFailed(false);
 				viewer.render();
 			},
 			() => {
+				if (cancelled || viewer.disposed) return;
 				setFailed(true);
 				viewer.loadSkin(null);
 				viewer.render();
 			},
 		);
+
+		return () => {
+			cancelled = true;
+		};
 	}, [skinUrl, model]);
 
 	return (

@@ -144,6 +144,8 @@ export default function TextureWardrobePage() {
 		setNextTextureCursor((current) => (current ? null : current));
 	}, []);
 
+	const texturesRequestIdRef = useRef(0);
+
 	const loadTextures = useCallback(
 		async (
 			nextCursorStack = textureCursorStack,
@@ -152,6 +154,7 @@ export default function TextureWardrobePage() {
 			nextTagIds = selectedTagIds,
 			nextTagSearchMethod = tagSearchMethod,
 		) => {
+			const requestId = ++texturesRequestIdRef.current;
 			dispatch({ type: "loading", value: true });
 			const keyword = nextQuery.trim();
 			const tagIds = Array.from(new Set(nextTagIds));
@@ -167,6 +170,16 @@ export default function TextureWardrobePage() {
 					tag_search_method:
 						tagIds.length > 0 ? nextTagSearchMethod : undefined,
 				});
+				if (requestId !== texturesRequestIdRef.current) return;
+				if (
+					nextTextures.items.length === 0 &&
+					nextTextures.total > 0 &&
+					nextCursorStack.length > 0
+				) {
+					setTextureCursorStack((current) => current.slice(0, -1));
+					setNextTextureCursor(null);
+					return;
+				}
 				dispatch({
 					type: "texturesSuccess",
 					textureTotal: nextTextures.total,
@@ -174,10 +187,13 @@ export default function TextureWardrobePage() {
 				});
 				setNextTextureCursor(nextTextures.next_cursor ?? null);
 			} catch (nextError) {
-				toast.error(formatUnknownError(nextError));
-				dispatch({ type: "loading", value: false });
+				if (requestId === texturesRequestIdRef.current) {
+					toast.error(formatUnknownError(nextError));
+				}
 			} finally {
-				dispatch({ type: "loading", value: false });
+				if (requestId === texturesRequestIdRef.current) {
+					dispatch({ type: "loading", value: false });
+				}
 			}
 		},
 		[

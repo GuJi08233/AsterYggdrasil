@@ -352,7 +352,11 @@ export function MinecraftPreview({
 		const observer = new ResizeObserver(([entry]) => {
 			if (!entry || disposed || viewer.disposed) return;
 			const { width, height } = entry.contentRect;
-			viewer.setSize(Math.max(240, Math.round(width)), Math.round(height));
+			if (width <= 0 || height <= 0) return;
+			viewer.setSize(
+				Math.max(240, Math.round(width)),
+				Math.max(240, Math.round(height)),
+			);
 		});
 		observer.observe(frame);
 
@@ -367,7 +371,7 @@ export function MinecraftPreview({
 
 	useEffect(() => {
 		const viewer = viewerRef.current;
-		if (!viewer) return;
+		if (!viewer || viewer.disposed) return;
 		viewer.autoRotate = !autoRotatePaused;
 	}, [autoRotatePaused]);
 
@@ -378,7 +382,7 @@ export function MinecraftPreview({
 
 	useEffect(() => {
 		const viewer = viewerRef.current;
-		if (!viewer || pose) return;
+		if (!viewer || viewer.disposed || pose) return;
 		const animation =
 			motion === "walk" ? new WalkingAnimation() : new IdleAnimation();
 		animation.speed = motion === "walk" ? 0.78 : 0.9;
@@ -387,7 +391,7 @@ export function MinecraftPreview({
 
 	useEffect(() => {
 		const viewer = viewerRef.current;
-		if (!viewer || !pose) return;
+		if (!viewer || viewer.disposed || !pose) return;
 		viewer.animation = null;
 		const skin = viewer.playerObject.skin;
 		skin.head.rotation.x = pose.headPitch ?? 0;
@@ -400,7 +404,7 @@ export function MinecraftPreview({
 
 	useEffect(() => {
 		const viewer = viewerRef.current;
-		if (!viewer) return;
+		if (!viewer || viewer.disposed) return;
 		let cancelled = false;
 		const loadingSkinKey = skinKey;
 
@@ -416,14 +420,14 @@ export function MinecraftPreview({
 
 		void viewer.loadSkin(skinUrl, options).then(
 			() => {
-				if (cancelled) return;
+				if (cancelled || viewer.disposed) return;
 				setFailedSkinKey((current) =>
 					current === loadingSkinKey ? null : current,
 				);
 				applyFaceHighlight(viewer);
 			},
 			() => {
-				if (cancelled || loadingSkinKey === null) return;
+				if (cancelled || viewer.disposed || loadingSkinKey === null) return;
 				setFailedSkinKey(loadingSkinKey);
 				viewer.loadSkin(null);
 			},
@@ -435,15 +439,20 @@ export function MinecraftPreview({
 
 	useEffect(() => {
 		const viewer = viewerRef.current;
-		if (!viewer) return;
+		if (!viewer || viewer.disposed) return;
+		let cancelled = false;
 
 		if (!capeUrl) {
 			viewer.loadCape(null);
 			return;
 		}
 		void viewer.loadCape(capeUrl).catch(() => {
+			if (cancelled || viewer.disposed) return;
 			viewer.loadCape(null);
 		});
+		return () => {
+			cancelled = true;
+		};
 	}, [capeUrl]);
 
 	return (

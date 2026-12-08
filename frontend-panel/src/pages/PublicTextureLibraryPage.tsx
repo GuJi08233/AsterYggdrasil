@@ -103,7 +103,10 @@ export default function PublicTextureLibraryPage() {
 		setNextCursor((current) => (current ? null : current));
 	}, []);
 
+	const loadRequestIdRef = useRef(0);
+
 	const loadTextures = useCallback(async () => {
+		const requestId = ++loadRequestIdRef.current;
 		if (!textureLibraryEnabled) {
 			setTextures([]);
 			setTotal(0);
@@ -124,13 +127,18 @@ export default function PublicTextureLibraryPage() {
 				tag_search_method:
 					selectedTagIds.length > 0 ? tagSearchMethod : undefined,
 			});
+			if (requestId !== loadRequestIdRef.current) return;
 			setTextures(page.items);
 			setTotal(page.total);
 			setNextCursor(page.next_cursor ?? null);
 		} catch (error) {
-			toast.error(formatUnknownError(error));
+			if (requestId === loadRequestIdRef.current) {
+				toast.error(formatUnknownError(error));
+			}
 		} finally {
-			setLoading(false);
+			if (requestId === loadRequestIdRef.current) {
+				setLoading(false);
+			}
 		}
 	}, [
 		appliedQuery,

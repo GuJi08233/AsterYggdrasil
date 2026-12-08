@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer } from "react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
 import { authService } from "@/services/authService";
 
 type CaptchaState = {
@@ -54,8 +54,10 @@ function reducer(state: CaptchaState, action: CaptchaAction): CaptchaState {
 
 export function useCaptchaChallenge(enabled: boolean) {
 	const [state, dispatch] = useReducer(reducer, initialState);
+	const requestIdRef = useRef(0);
 
 	const refresh = useCallback(async () => {
+		const requestId = ++requestIdRef.current;
 		if (!enabled) {
 			dispatch({ type: "clear" });
 			return;
@@ -63,12 +65,14 @@ export function useCaptchaChallenge(enabled: boolean) {
 		dispatch({ type: "loading" });
 		try {
 			const challenge = await authService.issueCaptcha();
+			if (requestId !== requestIdRef.current) return;
 			dispatch({
 				type: "loaded",
 				challengeId: challenge.challenge_id,
 				imageBase64: challenge.image_base64,
 			});
 		} catch (error) {
+			if (requestId !== requestIdRef.current) return;
 			dispatch({
 				type: "error",
 				message: error instanceof Error ? error.message : "captcha load failed",
@@ -78,10 +82,14 @@ export function useCaptchaChallenge(enabled: boolean) {
 
 	useEffect(() => {
 		if (!enabled) {
+			requestIdRef.current += 1;
 			dispatch({ type: "clear" });
 			return;
 		}
 		void refresh();
+		return () => {
+			requestIdRef.current += 1;
+		};
 	}, [enabled, refresh]);
 
 	return {

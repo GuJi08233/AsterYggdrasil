@@ -39,12 +39,14 @@ import type {
 	UpdateProfileRequest,
 	UserProfileInfo,
 } from "@/types/api";
+import { invalidateExternalAuthLinksCache } from "./externalAuthService";
 import { api } from "./http";
 
 type RevokeAuthSessionPath = OperationPath<"revoke_auth_session">;
 
 type CachedRequestOptions = {
 	force?: boolean;
+	skipAuthRefresh?: boolean;
 };
 
 export type { PasskeyInfo };
@@ -117,6 +119,7 @@ export function invalidateAuthServiceCaches() {
 	invalidateMeCache();
 	invalidateSessionsCache();
 	invalidatePasskeysCache();
+	invalidateExternalAuthLinksCache();
 }
 
 function me(options?: CachedRequestOptions) {
@@ -129,8 +132,11 @@ function me(options?: CachedRequestOptions) {
 	}
 
 	const requestSerial = ++meCacheSerial;
-	const request = api
-		.get<AuthUserInfo>("/auth/me")
+	const request = (
+		options?.skipAuthRefresh
+			? api.get<AuthUserInfo>("/auth/me", { skipAuthRefresh: true })
+			: api.get<AuthUserInfo>("/auth/me")
+	)
 		.then((user) => {
 			if (requestSerial === meCacheSerial) {
 				primeMeCache(user);
@@ -438,4 +444,5 @@ export const authService = {
 			OperationRequestBody<"auth_external_auth_link_with_password">
 		>("/auth/external-auth/password-link", data);
 	},
+	invalidateCaches: invalidateAuthServiceCaches,
 };

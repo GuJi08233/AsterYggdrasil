@@ -768,6 +768,24 @@ export default function SkinEditorPage() {
 		return () => window.removeEventListener("keydown", handleKeyDown);
 	}, []);
 
+	const wheelZoomActionRef = useRef<(deltaY: number) => void>(() => undefined);
+	wheelZoomActionRef.current = (deltaY: number) => {
+		changeZoom(zoom + (deltaY < 0 ? zoomStep : -zoomStep));
+	};
+
+	useEffect(() => {
+		if (loading || !texture) return;
+		const canvas = editorCanvasRef.current;
+		if (!canvas) return;
+		const handleWheel = (event: WheelEvent) => {
+			if (!event.ctrlKey && !event.metaKey) return;
+			event.preventDefault();
+			wheelZoomActionRef.current(event.deltaY);
+		};
+		canvas.addEventListener("wheel", handleWheel, { passive: false });
+		return () => canvas.removeEventListener("wheel", handleWheel);
+	}, [loading, texture]);
+
 	function commitMutation(entry: SkinEditorHistoryEntry | null) {
 		if (!entry) throw new Error("missing_skin_history");
 		pushBoundedHistory(historyRef.current, entry);
@@ -815,6 +833,7 @@ export default function SkinEditorPage() {
 
 	function undo() {
 		if (loading || savingMode) return;
+		finishStroke();
 		const previous = historyRef.current.pop();
 		if (!previous) return;
 		pushBoundedHistory(redoRef.current, restoreHistoryEntry(previous));
@@ -822,6 +841,7 @@ export default function SkinEditorPage() {
 
 	function redo() {
 		if (loading || savingMode) return;
+		finishStroke();
 		const next = redoRef.current.pop();
 		if (!next) return;
 		pushBoundedHistory(historyRef.current, restoreHistoryEntry(next));
@@ -1030,6 +1050,7 @@ export default function SkinEditorPage() {
 
 	function switchModel(nextModel: MinecraftTextureModel) {
 		if (nextModel === model || loading || savingMode) return;
+		finishStroke();
 		pendingHistoryRef.current = currentSnapshot();
 		repackSkinCanvasModel(
 			fullCanvasRef.current as HTMLCanvasElement,
@@ -1138,6 +1159,7 @@ export default function SkinEditorPage() {
 
 	function clearSkin() {
 		if (loading || savingMode) return;
+		finishStroke();
 		pendingHistoryRef.current = currentSnapshot();
 		getFullContext().clearRect(0, 0, skinSize, skinSize);
 		commitMutation(pendingHistoryRef.current);
@@ -1699,11 +1721,6 @@ export default function SkinEditorPage() {
 								onPointerUp={finishStroke}
 								onPointerCancel={finishStroke}
 								onPointerLeave={handlePointerLeave}
-								onWheel={(event) => {
-									if (!event.ctrlKey && !event.metaKey) return;
-									event.preventDefault();
-									changeZoom(zoom + (event.deltaY < 0 ? zoomStep : -zoomStep));
-								}}
 							/>
 						</div>
 					</div>

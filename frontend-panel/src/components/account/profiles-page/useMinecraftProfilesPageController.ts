@@ -52,12 +52,17 @@ export function useMinecraftProfilesPageController() {
 
 	usePageTitle(t("profiles.title"));
 
+	const profilesRequestIdRef = useRef(0);
+	const texturesRequestIdRef = useRef(0);
+	const skinUrlsRequestIdRef = useRef(0);
+
 	const loadProfiles = useCallback(
 		async (
 			nextCursorStack = profileCursorStack,
 			nextPageSize = profilePageSize,
 			selectedUuidAfterLoad?: string,
 		) => {
+			const requestId = ++profilesRequestIdRef.current;
 			const trimmedQuery = debouncedQuery.trim();
 			const cursor = nextCursorStack.at(-1);
 			const params = {
@@ -69,6 +74,9 @@ export function useMinecraftProfilesPageController() {
 				const next = await yggdrasilService.listProfiles(
 					trimmedQuery ? { ...params, query: trimmedQuery } : params,
 				);
+				if (requestId !== profilesRequestIdRef.current) {
+					return;
+				}
 				if (
 					next.items.length === 0 &&
 					next.total > 0 &&
@@ -90,7 +98,9 @@ export function useMinecraftProfilesPageController() {
 					},
 				});
 			} finally {
-				dispatch({ type: "profilesLoading", value: false });
+				if (requestId === profilesRequestIdRef.current) {
+					dispatch({ type: "profilesLoading", value: false });
+				}
 			}
 		},
 		[debouncedQuery, dispatch, profileCursorStack, profilePageSize],
@@ -98,21 +108,32 @@ export function useMinecraftProfilesPageController() {
 
 	const loadTextures = useCallback(
 		async (uuid: string) => {
+			const requestId = ++texturesRequestIdRef.current;
 			if (!uuid) {
 				dispatch({ type: "textures", value: [] });
+				dispatch({ type: "texturesLoading", value: false });
 				return;
 			}
 			dispatch({ type: "texturesLoading", value: true });
 			try {
+				const nextTextures = await yggdrasilService.listProfileTextures(uuid);
+				if (requestId !== texturesRequestIdRef.current) {
+					return;
+				}
 				dispatch({
 					type: "textures",
-					value: await yggdrasilService.listProfileTextures(uuid),
+					value: nextTextures,
 				});
 			} catch (nextError) {
+				if (requestId !== texturesRequestIdRef.current) {
+					return;
+				}
 				toast.error(formatUnknownError(nextError));
 				dispatch({ type: "textures", value: [] });
 			} finally {
-				dispatch({ type: "texturesLoading", value: false });
+				if (requestId === texturesRequestIdRef.current) {
+					dispatch({ type: "texturesLoading", value: false });
+				}
 			}
 		},
 		[dispatch],
@@ -120,18 +141,26 @@ export function useMinecraftProfilesPageController() {
 
 	const loadProfileSkinUrls = useCallback(
 		async (nextProfiles = profiles) => {
+			const requestId = ++skinUrlsRequestIdRef.current;
 			if (nextProfiles.length === 0) {
 				dispatch({ type: "profileSkinUrls", value: {} });
 				return;
 			}
 			try {
+				const urls = await yggdrasilService.listProfileSkinTextureUrls(
+					nextProfiles.map((profile) => profile.id),
+				);
+				if (requestId !== skinUrlsRequestIdRef.current) {
+					return;
+				}
 				dispatch({
 					type: "profileSkinUrls",
-					value: await yggdrasilService.listProfileSkinTextureUrls(
-						nextProfiles.map((profile) => profile.id),
-					),
+					value: urls,
 				});
 			} catch (nextError) {
+				if (requestId !== skinUrlsRequestIdRef.current) {
+					return;
+				}
 				console.warn(
 					"Failed to load Minecraft profile skin avatars",
 					nextError,
@@ -149,13 +178,17 @@ export function useMinecraftProfilesPageController() {
 	}, [loadProfiles]);
 
 	useEffect(() => {
+		const trimmed = query.trim();
+		if (trimmed === debouncedQuery) {
+			return;
+		}
 		const timeout = window.setTimeout(() => {
 			dispatch({ type: "profileCursorStack", value: [] });
 			dispatch({ type: "profileNextCursor", value: null });
-			dispatch({ type: "debouncedQuery", value: query.trim() });
+			dispatch({ type: "debouncedQuery", value: trimmed });
 		}, PROFILE_SEARCH_DEBOUNCE_MS);
 		return () => window.clearTimeout(timeout);
-	}, [dispatch, query]);
+	}, [debouncedQuery, dispatch, query]);
 
 	useEffect(() => {
 		void loadTextures(selectedUuid);
@@ -468,9 +501,6 @@ export function useMinecraftProfilesPageController() {
 		dispatch({ type: "profilePageSize", value: nextPageSize });
 		dispatch({ type: "profileCursorStack", value: [] });
 		dispatch({ type: "profileNextCursor", value: null });
-		void loadProfiles([], nextPageSize).catch((nextError) =>
-			toast.error(formatUnknownError(nextError)),
-		);
 	}
 
 	function nextProfilePage() {

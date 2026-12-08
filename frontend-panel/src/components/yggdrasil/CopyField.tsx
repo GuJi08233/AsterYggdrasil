@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -20,11 +21,30 @@ export function CopyField({
 }: CopyFieldProps) {
 	const { t } = useTranslation();
 	const [copied, setCopied] = useState(false);
+	const copiedTimerRef = useRef<number | null>(null);
+
+	useEffect(() => {
+		return () => {
+			if (copiedTimerRef.current !== null) {
+				window.clearTimeout(copiedTimerRef.current);
+			}
+		};
+	}, []);
 
 	async function copy() {
-		await navigator.clipboard.writeText(value);
-		setCopied(true);
-		window.setTimeout(() => setCopied(false), 1200);
+		try {
+			await navigator.clipboard.writeText(value);
+			setCopied(true);
+			if (copiedTimerRef.current !== null) {
+				window.clearTimeout(copiedTimerRef.current);
+			}
+			copiedTimerRef.current = window.setTimeout(() => {
+				setCopied(false);
+				copiedTimerRef.current = null;
+			}, 1200);
+		} catch {
+			toast.error(t("common.copyFailed"));
+		}
 	}
 
 	return (

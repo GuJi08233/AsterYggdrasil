@@ -1,4 +1,10 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import {
+	type FormEvent,
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AdminOffsetPagination } from "@/components/admin/AdminOffsetPagination";
@@ -99,30 +105,49 @@ export default function AdminTextureLibraryPage() {
 
 	usePageTitle(t("admin.textureLibraryPage.title"));
 
-	const loadTags = useCallback(async () => {
-		setLoading(true);
-		try {
-			const cursor = cursorStack[pageIndex] ?? null;
-			const page = await adminTextureLibraryService.listTags({
-				limit: pageSize,
-				after_sort_order: cursor?.sort_order,
-				after_name: cursor?.name,
-				after_id: cursor?.id,
-			});
-			if (page.items.length === 0 && page.total > 0 && pageIndex > 0) {
-				setCursorStack((current) => current.slice(0, -1));
-				setPageIndex((current) => Math.max(0, current - 1));
-				return;
+	const loadRequestIdRef = useRef(0);
+
+	const loadTags = useCallback(
+		async (overrideCursor?: TagCursor | null, overridePageIndex?: number) => {
+			const requestId = ++loadRequestIdRef.current;
+			setLoading(true);
+			try {
+				const effectivePageIndex = overridePageIndex ?? pageIndex;
+				const cursor =
+					overrideCursor !== undefined
+						? overrideCursor
+						: (cursorStack[effectivePageIndex] ?? null);
+				const page = await adminTextureLibraryService.listTags({
+					limit: pageSize,
+					after_sort_order: cursor?.sort_order,
+					after_name: cursor?.name,
+					after_id: cursor?.id,
+				});
+				if (requestId !== loadRequestIdRef.current) return;
+				if (
+					page.items.length === 0 &&
+					page.total > 0 &&
+					effectivePageIndex > 0
+				) {
+					setCursorStack((current) => current.slice(0, -1));
+					setPageIndex((current) => Math.max(0, current - 1));
+					return;
+				}
+				setItems(page.items);
+				setTotal(page.total);
+				setNextCursor(page.next_cursor ?? null);
+			} catch (error) {
+				if (requestId === loadRequestIdRef.current) {
+					handleApiError(error);
+				}
+			} finally {
+				if (requestId === loadRequestIdRef.current) {
+					setLoading(false);
+				}
 			}
-			setItems(page.items);
-			setTotal(page.total);
-			setNextCursor(page.next_cursor ?? null);
-		} catch (error) {
-			handleApiError(error);
-		} finally {
-			setLoading(false);
-		}
-	}, [cursorStack, pageIndex, pageSize]);
+		},
+		[cursorStack, pageIndex, pageSize],
+	);
 
 	useEffect(() => {
 		void loadTags();
@@ -142,7 +167,7 @@ export default function AdminTextureLibraryPage() {
 			setPageIndex(0);
 			setNextCursor(null);
 			toast.success(t("admin.textureLibraryPage.createSuccess"));
-			await loadTags();
+			await loadTags(null, 0);
 		} catch (error) {
 			handleApiError(error);
 		} finally {

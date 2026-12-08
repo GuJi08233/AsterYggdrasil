@@ -7,6 +7,7 @@ import ReactCrop, {
 } from "react-image-crop";
 import "react-image-crop/dist/ReactCrop.css";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -18,6 +19,7 @@ import {
 } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
 import { cropAvatarImage, renderAvatarCropPreview } from "@/lib/avatarCrop";
+import { formatUnknownError } from "@/services/http";
 
 type AvatarCropDialogProps = {
 	open: boolean;
@@ -90,12 +92,16 @@ function AvatarCropDialogSession({
 	const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 	const [crop, setCrop] = useState<PercentCrop>();
 	const [completedCrop, setCompletedCrop] = useState<PixelCrop | null>(null);
-	const [imageUrl] = useState(() => URL.createObjectURL(file));
+	const [imageUrl, setImageUrl] = useState<string | null>(null);
 	const [processing, setProcessing] = useState(false);
 
 	useEffect(() => {
-		return () => URL.revokeObjectURL(imageUrl);
-	}, [imageUrl]);
+		const nextUrl = URL.createObjectURL(file);
+		setImageUrl(nextUrl);
+		return () => {
+			URL.revokeObjectURL(nextUrl);
+		};
+	}, [file]);
 
 	useEffect(() => {
 		if (
@@ -152,6 +158,8 @@ function AvatarCropDialogSession({
 			);
 			const shouldClose = await onConfirm(croppedFile);
 			if (shouldClose) onOpenChange(false);
+		} catch (error) {
+			toast.error(formatUnknownError(error));
 		} finally {
 			setProcessing(false);
 		}

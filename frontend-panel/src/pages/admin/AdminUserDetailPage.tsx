@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router-dom";
-import { UserDetailPanel } from "@/components/admin/admin-users-page/UserDetailPanel";
+import {
+	UserDetailPanel,
+	userDetailDraftKey,
+} from "@/components/admin/admin-users-page/UserDetailPanel";
 import { EmptyState } from "@/components/common/EmptyState";
 import { AdminPageHeader } from "@/components/layout/AdminPageHeader";
 import { AdminPageShell } from "@/components/layout/AdminPageShell";
@@ -113,6 +116,7 @@ export default function AdminUserDetailPage() {
 				</div>
 			) : user ? (
 				<UserDetailPanel
+					key={userDetailDraftKey(user)}
 					user={user}
 					onBack={backToUsers}
 					onRevokeSessions={revokeUserSessions}

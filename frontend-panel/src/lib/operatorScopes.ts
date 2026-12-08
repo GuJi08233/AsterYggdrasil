@@ -19,6 +19,7 @@ export const ADMIN_NAV_SCOPE_BY_PATH = {
 	[adminPaths.externalAuth]: "external_auth",
 	[adminPaths.yggdrasilForwarding]: "settings",
 	[adminPaths.textureLibrary]: "texture_library",
+	[adminPaths.textureLibraryDetail]: "texture_library",
 	[adminPaths.textureLibraryReviews]: "texture_library",
 	[adminPaths.textureLibraryReports]: "texture_library",
 	[adminPaths.textureLibraryTags]: "texture_library",

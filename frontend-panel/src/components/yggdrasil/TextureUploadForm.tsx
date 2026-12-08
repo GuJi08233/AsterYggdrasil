@@ -158,9 +158,11 @@ export function TextureUploadForm({
 						accept="image/png"
 						aria-label={t("profiles.file")}
 						className="sr-only"
-						onChange={(event) =>
-							void onFileChange(event.currentTarget.files?.[0] ?? null)
-						}
+						onChange={(event) => {
+							const selectedFile = event.currentTarget.files?.[0] ?? null;
+							event.currentTarget.value = "";
+							void onFileChange(selectedFile);
+						}}
 					/>
 					{file ? (
 						<span className="flex max-w-full flex-col items-center gap-1 text-sm font-medium">

@@ -41,6 +41,7 @@ import { convertNumberUnitValueToBaseUnit } from "@/lib/numberUnit";
 import { cn } from "@/lib/utils";
 import { adminSettingsCategoryPath } from "@/routes/routePaths";
 import { adminConfigService } from "@/services/adminService";
+import { useFrontendConfigStore } from "@/stores/frontendConfigStore";
 import type {
 	ConfigSchemaItem,
 	ConfigValue,
@@ -523,6 +524,9 @@ export default function AdminSettingsPage() {
 			);
 			const updated = results.map((result) => result.config);
 			dispatch({ type: "saved", updated });
+			if (updated.some((config) => config.visibility === "public")) {
+				void useFrontendConfigStore.getState().load({ force: true });
+			}
 			for (const warning of results.flatMap((result) => result.warnings)) {
 				if (warning.message) toast.warning(warning.message);
 			}
@@ -1817,7 +1821,10 @@ function StringArrayControl({
 					const arrayRows = [...draft.arrayRows, createDraftArrayRow("")];
 					onChange({
 						...draft,
-						array: arrayRows.map((item) => item.value),
+						array: arrayRows.flatMap((item) => {
+							const nextValue = item.value.trim();
+							return nextValue ? [nextValue] : [];
+						}),
 						arrayRows,
 					});
 				}}

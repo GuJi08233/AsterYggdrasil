@@ -276,7 +276,10 @@ export function AuditLogPage({
 		);
 	}, [actionFilter, entityTypeFilter, pageSize, searchParams, setSearchParams]);
 
+	const loadRequestIdRef = useRef(0);
+
 	const reload = useCallback(async () => {
+		const requestId = ++loadRequestIdRef.current;
 		setLoading(true);
 		try {
 			setError(null);
@@ -289,6 +292,7 @@ export function AuditLogPage({
 					entityTypeFilter === "__all__" ? undefined : entityTypeFilter,
 				limit: pageSize,
 			});
+			if (requestId !== loadRequestIdRef.current) return;
 			if (page.items.length === 0 && page.total > 0 && cursorStack.length > 0) {
 				dispatchQuery({ type: "previous_page" });
 				return;
@@ -300,9 +304,13 @@ export function AuditLogPage({
 				value: page.next_cursor ?? null,
 			});
 		} catch (error) {
-			setError(error instanceof Error ? error.message : String(error));
+			if (requestId === loadRequestIdRef.current) {
+				setError(error instanceof Error ? error.message : String(error));
+			}
 		} finally {
-			setLoading(false);
+			if (requestId === loadRequestIdRef.current) {
+				setLoading(false);
+			}
 		}
 	}, [actionFilter, cursorStack, entityTypeFilter, list, pageSize]);
 

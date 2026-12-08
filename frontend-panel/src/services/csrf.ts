@@ -20,7 +20,13 @@ function configuredValue(value: unknown): string | null {
 	}
 
 	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : null;
+	if (
+		trimmed.length === 0 ||
+		(trimmed.startsWith("%") && trimmed.endsWith("%"))
+	) {
+		return null;
+	}
+	return trimmed;
 }
 
 function configuredMetaContent(name: string): string | null {

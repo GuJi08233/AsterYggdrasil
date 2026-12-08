@@ -1,4 +1,4 @@
-import { type FormEvent, useReducer } from "react";
+import { type FormEvent, useEffect, useReducer } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -56,7 +56,8 @@ type ResetPasswordAction =
 	  }
 	| { type: "togglePassword" }
 	| { type: "submitting"; value: boolean }
-	| { type: "status"; value: ResetStatus };
+	| { type: "status"; value: ResetStatus }
+	| { type: "resetForToken" };
 
 const initialState: ResetPasswordState = {
 	confirmPassword: "",
@@ -122,6 +123,16 @@ function reducer(
 			return { ...state, submitting: action.value };
 		case "status":
 			return { ...state, status: action.value };
+		case "resetForToken":
+			return {
+				...state,
+				confirmPassword: "",
+				confirmPasswordError: null,
+				password: "",
+				passwordError: null,
+				status: "form",
+				submitting: false,
+			};
 	}
 }
 
@@ -145,6 +156,11 @@ export default function ResetPasswordPage() {
 	} = state;
 	const isConfirmMode = token.length > 0;
 	const brandTitle = branding.title || t("brand.name");
+
+	useEffect(() => {
+		void token;
+		dispatch({ type: "resetForToken" });
+	}, [token]);
 
 	usePageTitle(
 		isConfirmMode ? t("login.resetPasswordTitle") : t("login.forgotPassword"),

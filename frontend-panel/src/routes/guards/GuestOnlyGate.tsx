@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Outlet } from "react-router-dom";
 import { AuthRouteFallback } from "@/router/RouteFallback";
 import { RouteAccessState } from "@/routes/guards/RouteAccessState";
@@ -13,12 +13,21 @@ export function GuestOnlyGate() {
 	const mustChangePassword = useAuthStore(
 		(state) => state.user?.must_change_password ?? false,
 	);
+	const hydratedRef = useRef(false);
 
 	useEffect(() => {
-		if (!isAuthenticated && !isAuthStale) return;
+		if (!isAuthenticated && !isAuthStale) {
+			hydratedRef.current = false;
+			return;
+		}
+		if (hydratedRef.current) return;
+		hydratedRef.current = true;
 		void hydrate();
 	}, [hydrate, isAuthenticated, isAuthStale]);
 
+	if (checking && isAuthStale) {
+		return <AuthRouteFallback />;
+	}
 	if (isAuthenticated) {
 		return (
 			<RouteAccessState
@@ -45,9 +54,6 @@ export function GuestOnlyGate() {
 				}
 			/>
 		);
-	}
-	if (checking && isAuthStale) {
-		return <AuthRouteFallback />;
 	}
 	return <Outlet />;
 }

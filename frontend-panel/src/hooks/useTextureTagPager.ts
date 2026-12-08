@@ -39,6 +39,7 @@ export function useTextureTagPager({
 	const onErrorRef = useRef(onError);
 	const retainedTagIdsRef = useRef(retainedTagIds);
 	const ensuredKeywordRef = useRef<string | null>(null);
+	const requestIdRef = useRef(0);
 	const hasMore = nextCursor !== null;
 
 	useEffect(() => {
@@ -61,6 +62,7 @@ export function useTextureTagPager({
 				keyword?: string;
 			} = {},
 		) => {
+			const requestId = ++requestIdRef.current;
 			const nextKeyword = params.keyword ?? keyword;
 			const cursor = params.cursor ?? null;
 			if (!params.append && cursor === null) {
@@ -75,6 +77,9 @@ export function useTextureTagPager({
 					after_name: cursor?.name,
 					after_id: cursor?.id,
 				});
+				if (requestId !== requestIdRef.current) {
+					return;
+				}
 				setTags((current) => {
 					if (params.append) {
 						return mergeTextureTags(current, page.items);
@@ -87,9 +92,13 @@ export function useTextureTagPager({
 				});
 				setNextCursor(page.next_cursor ?? null);
 			} catch (error) {
-				onErrorRef.current(error);
+				if (requestId === requestIdRef.current) {
+					onErrorRef.current(error);
+				}
 			} finally {
-				setLoading(false);
+				if (requestId === requestIdRef.current) {
+					setLoading(false);
+				}
 			}
 		},
 		[keyword],

@@ -6,6 +6,10 @@ import type {
 } from "axios";
 import axios, { AxiosHeaders } from "axios";
 import { config } from "@/config/app";
+import {
+	isCrossTabRefreshAuthFailure,
+	runWithCrossTabRefreshLock,
+} from "@/lib/crossTabRefresh";
 import type { ApiErrorInfo, ApiResponse, AsterErrorCode } from "@/types/api";
 import { getCsrfHeaderName, getCsrfToken } from "./csrf";
 
@@ -29,10 +33,13 @@ const rootClient: AxiosInstance = axios.create({
 export type ApiRequestConfig = Pick<
 	AxiosRequestConfig,
 	"data" | "headers" | "params" | "signal"
->;
+> & {
+	skipAuthRefresh?: boolean;
+};
 
 type RetriableRequestConfig = InternalAxiosRequestConfig & {
 	_retry?: boolean;
+	skipAuthRefresh?: boolean;
 };
 
 export class ApiError extends Error {
@@ -176,25 +183,13 @@ const SKIP_REFRESH_PATHS = [
 ];
 
 function shouldSkipRefresh(url: string) {
-	return SKIP_REFRESH_PATHS.some((path) => url.endsWith(path));
+	const pathname = url.split("?")[0] ?? url;
+	return SKIP_REFRESH_PATHS.some((path) => pathname.endsWith(path));
 }
 
 function isUnsafeMethod(method?: string) {
 	return !["get", "head", "options", "trace"].includes(
 		(method ?? "get").toLowerCase(),
-	);
-}
-
-function hasHeader(
-	headers: InternalAxiosRequestConfig["headers"],
-	name: string,
-): boolean {
-	if (!headers) return false;
-	if ("get" in headers && typeof headers.get === "function") {
-		return headers.get(name) != null;
-	}
-	return Object.keys(headers).some(
-		(key) => key.toLowerCase() === name.toLowerCase(),
 	);
 }
 
@@ -300,9 +295,7 @@ function attachCsrfHeader(request: InternalAxiosRequestConfig) {
 	const csrfToken = getCsrfToken();
 	if (!csrfToken || !isUnsafeMethod(request.method)) return request;
 	const csrfHeaderName = getCsrfHeaderName();
-	if (!hasHeader(request.headers, csrfHeaderName)) {
-		setHeader(request, csrfHeaderName, csrfToken);
-	}
+	setHeader(request, csrfHeaderName, csrfToken);
 	return request;
 }
 
@@ -319,6 +312,14 @@ rootClient.interceptors.request.use(prepareRequest);
 let isRefreshing = false;
 let refreshPromise: Promise<void> | null = null;
 
+function isTransientPeerRefreshError(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		(error.name === "PeerRefreshFailedError" ||
+			error.name === "PeerRefreshTimedOutError")
+	);
+}
+
 client.interceptors.response.use(
 	(response) => response,
 	async (error) => {
@@ -333,6 +334,7 @@ client.interceptors.response.use(
 			error.response?.status === 401 &&
 			original &&
 			!original._retry &&
+			!original.skipAuthRefresh &&
 			!shouldSkipRefresh(url) &&
 			isTokenAuthError(apiError)
 		) {
@@ -340,8 +342,18 @@ client.interceptors.response.use(
 			if (!isRefreshing) {
 				isRefreshing = true;
 				refreshPromise = (async () => {
-					const { useAuthStore } = await import("@/stores/authStore");
-					await useAuthStore.getState().refresh();
+					await runWithCrossTabRefreshLock(
+						async () => {
+							const { useAuthStore } = await import("@/stores/authStore");
+							await useAuthStore.getState().refresh();
+						},
+						{
+							classifyError: (refreshErr) =>
+								isApiConnectionError(extractApiError(refreshErr) ?? refreshErr)
+									? "transient"
+									: "auth",
+						},
+					);
 				})().finally(() => {
 					isRefreshing = false;
 					refreshPromise = null;
@@ -352,7 +364,11 @@ client.interceptors.response.use(
 				return client(original);
 			} catch (refreshError) {
 				const apiRefreshError = extractApiError(refreshError) ?? refreshError;
-				if (!isApiConnectionError(apiRefreshError)) {
+				if (
+					isCrossTabRefreshAuthFailure(apiRefreshError) ||
+					(!isApiConnectionError(apiRefreshError) &&
+						!isTransientPeerRefreshError(apiRefreshError))
+				) {
 					const { useAuthStore } = await import("@/stores/authStore");
 					useAuthStore.getState().clear();
 				}

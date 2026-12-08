@@ -88,15 +88,19 @@ export const adminRoutes = [
 					},
 					{
 						path: adminPaths.textureLibrary,
-						element: <AdminTextureLibraryTexturesPage mode="all" />,
+						element: <AdminTextureLibraryTexturesPage key="all" mode="all" />,
 					},
 					{
 						path: adminPaths.textureLibraryDetail,
-						element: <AdminTextureLibraryTexturesPage mode="detail" />,
+						element: (
+							<AdminTextureLibraryTexturesPage key="detail" mode="detail" />
+						),
 					},
 					{
 						path: adminPaths.textureLibraryReviews,
-						element: <AdminTextureLibraryTexturesPage mode="reviews" />,
+						element: (
+							<AdminTextureLibraryTexturesPage key="reviews" mode="reviews" />
+						),
 					},
 					{
 						path: adminPaths.textureLibraryReports,

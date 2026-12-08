@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { firstAdminPathForScopes, OPERATOR_SCOPES } from "@/lib/operatorScopes";
+import { OPERATOR_SCOPES } from "@/lib/operatorScopes";
 import {
 	readStorageItem,
 	removeStorageItem,
@@ -340,9 +340,7 @@ function deriveAuthFlags(user: AuthUserInfo | null) {
 		isAdmin,
 		isOperator,
 		operatorScopes,
-		canAccessAdminShell:
-			isAdmin ||
-			(isOperator && firstAdminPathForScopes(operatorScopes) != null),
+		canAccessAdminShell: isAdmin || (isOperator && operatorScopes.length > 0),
 	};
 }
 
@@ -398,6 +396,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 				}
 
 				clearPersistedAuth();
+				authService.invalidateCaches?.();
 				set({
 					...authStateFromUser(null),
 					checking: false,
@@ -441,6 +440,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 				}
 
 				clearPersistedAuth();
+				authService.invalidateCaches?.();
 				set({
 					...authStateFromUser(null),
 					checking: false,
@@ -475,6 +475,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 		});
 		if (response.requires_activation) {
 			clearPersistedAuth();
+			authService.invalidateCaches?.();
 			set({
 				...authStateFromUser(null),
 				checking: false,
@@ -523,7 +524,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 		await syncUserAfterTokenResponse(set, response);
 	},
 	async refreshUser() {
-		const user = await authService.me();
+		const user = await authService.me({ force: true });
 		setAuthenticatedState(set, user, get().expiresAt ?? readStoredExpiresAt());
 	},
 	async updateProfile(data) {
@@ -547,7 +548,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 	async refresh() {
 		const response = await authService.refresh();
 		const expiresAt = persistSession(response);
-		const user = await authService.me();
+		const user = await authService.me({ force: true, skipAuthRefresh: true });
 		setAuthenticatedState(set, user, expiresAt);
 	},
 	async logout() {
@@ -559,6 +560,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 	},
 	clear() {
 		clearPersistedAuth();
+		authService.invalidateCaches?.();
 		set({
 			...authStateFromUser(null),
 			error: null,
