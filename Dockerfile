@@ -4,8 +4,8 @@ FROM node:24-alpine AS frontend
 RUN npm install -g bun@1.4.3
 
 WORKDIR /build/frontend-panel
-COPY frontend-panel/package.json ./
-RUN bun install
+COPY frontend-panel/package.json frontend-panel/bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY frontend-panel/ ./
 RUN bun run build
@@ -19,18 +19,20 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
+ARG CARGO_FEATURES="server"
+ARG ASTER_BUILD_VERSION="unknown"
+ENV RUSTFLAGS="-C link-arg=-s"
+
 # Pre-build dependencies as a cache layer.
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
-    cargo build --release 2>/dev/null || true && \
+RUN mkdir src && \
+    echo '' > src/lib.rs && \
+    echo 'fn main() {}' > src/main.rs && \
+    cargo build --release --features "${CARGO_FEATURES}" && \
     rm -rf src
 
 COPY src/ src/
 COPY build.rs ./
 COPY --from=frontend /build/frontend-panel/dist/ frontend-panel/dist/
-
-ARG CARGO_FEATURES="server"
-ARG ASTER_BUILD_VERSION="unknown"
-ENV RUSTFLAGS="-C link-arg=-s"
 
 RUN ASTER_BUILD_VERSION="${ASTER_BUILD_VERSION}" \
     cargo build --release --features "${CARGO_FEATURES}"

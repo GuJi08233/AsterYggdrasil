@@ -315,7 +315,7 @@ jobs:
             echo '  --signature checksums.txt.sig \'
             echo '  --certificate checksums.txt.pem \'
             echo '  --certificate-oidc-issuer https://token.actions.githubusercontent.com \'
-            echo "  --certificate-identity-regexp 'github.com/AsterCommunity/AsterYggdrasil'"
+            echo "  --certificate-identity-regexp 'github.com/${{ github.repository }}'"
             echo ""
             echo "# Verify binary integrity"
             echo "sha256sum -c checksums.txt"
