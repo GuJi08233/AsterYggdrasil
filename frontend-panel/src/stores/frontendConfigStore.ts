@@ -5,12 +5,14 @@ import {
 	DEFAULT_BRANDING,
 	resolveBranding,
 } from "@/lib/branding";
+import { logger } from "@/lib/logger";
 import {
 	readStorageItem,
 	removeStorageItem,
 	STORAGE_KEYS,
 	writeJsonStorageItem,
 } from "@/lib/storage";
+import { setCsrfCookieName } from "@/services/csrf";
 import { frontendConfigService } from "@/services/frontendConfigService";
 import type {
 	PublicBranding,
@@ -42,6 +44,8 @@ interface FrontendConfigState {
 	allowLocalLogin: boolean;
 	allowLocalRegistration: boolean;
 	allowUserRegistration: boolean;
+	/** Whether mail-only entry points (reset by mail, email change) are offered. */
+	mailLinksAvailable: boolean;
 	passkeyLoginEnabled: boolean;
 	branding: AppliedBranding;
 	captcha: PublicCaptchaConfig;
@@ -83,6 +87,12 @@ function publicAllowLocalRegistration(
 	return branding.allow_local_registration !== false;
 }
 
+/** Unknown (an older cached payload) offers the mail entry points, as before. */
+function publicMailLinksAvailable(branding: PublicBranding | null): boolean {
+	if (!branding || !isRecord(branding)) return true;
+	return branding.mail_links_available !== false;
+}
+
 function isPublicBranding(value: unknown): value is PublicBranding {
 	return (
 		isRecord(value) &&
@@ -93,6 +103,8 @@ function isPublicBranding(value: unknown): value is PublicBranding {
 			typeof value.allow_local_registration === "boolean") &&
 		(value.passkey_login_enabled === undefined ||
 			typeof value.passkey_login_enabled === "boolean") &&
+		(value.mail_links_available === undefined ||
+			typeof value.mail_links_available === "boolean") &&
 		typeof value.description === "string" &&
 		typeof value.favicon_url === "string" &&
 		isStringArray(value.site_urls) &&
@@ -150,6 +162,7 @@ function isFrontendConfig(value: unknown): value is PublicFrontendConfig {
 		isRecord(value) &&
 		typeof value.version === "number" &&
 		Number.isFinite(value.version) &&
+		typeof value.csrf_cookie_name === "string" &&
 		isPublicBranding(value.branding) &&
 		(value.captcha === undefined || isPublicCaptchaConfig(value.captcha)) &&
 		(value.texture_library === undefined ||
@@ -172,7 +185,7 @@ function normalizeFrontendConfig(
 		yggdrasil: {
 			...config.yggdrasil,
 			allow_microsoft_profile_texture_override:
-				config.yggdrasil.allow_microsoft_profile_texture_override !== false,
+				config.yggdrasil.allow_microsoft_profile_texture_override === true,
 		},
 	};
 }
@@ -214,6 +227,7 @@ function clearCachedFrontendConfig() {
 
 function applyFrontendConfig(config: PublicFrontendConfig) {
 	const normalizedConfig = normalizeFrontendConfig(config);
+	setCsrfCookieName(normalizedConfig.csrf_cookie_name);
 	const branding = resolveBranding(normalizedConfig.branding);
 	applyBranding(branding);
 	return {
@@ -222,6 +236,7 @@ function applyFrontendConfig(config: PublicFrontendConfig) {
 			normalizedConfig.branding,
 		),
 		allowUserRegistration: normalizedConfig.branding.allow_user_registration,
+		mailLinksAvailable: publicMailLinksAvailable(normalizedConfig.branding),
 		passkeyLoginEnabled: publicPasskeyLoginEnabled(normalizedConfig.branding),
 		branding,
 		captcha: normalizedConfig.captcha,
@@ -238,6 +253,7 @@ function fallbackState() {
 		allowLocalLogin: true,
 		allowLocalRegistration: true,
 		allowUserRegistration: true,
+		mailLinksAvailable: true,
 		passkeyLoginEnabled: true,
 		branding: DEFAULT_BRANDING,
 		captcha: DEFAULT_CAPTCHA_CONFIG,
@@ -258,6 +274,7 @@ function shouldSkipRevalidation(force: boolean, isLoaded: boolean) {
 
 const initialCachedPayload = readCachedFrontendConfig();
 const initialCachedConfig = initialCachedPayload?.config ?? null;
+setCsrfCookieName(initialCachedConfig?.csrf_cookie_name ?? null);
 const initialBranding = resolveBranding(initialCachedConfig?.branding ?? null);
 
 export const useFrontendConfigStore = create<FrontendConfigState>(
@@ -270,6 +287,9 @@ export const useFrontendConfigStore = create<FrontendConfigState>(
 		),
 		allowUserRegistration:
 			initialCachedConfig?.branding.allow_user_registration ?? true,
+		mailLinksAvailable: publicMailLinksAvailable(
+			initialCachedConfig?.branding ?? null,
+		),
 		passkeyLoginEnabled: publicPasskeyLoginEnabled(
 			initialCachedConfig?.branding ?? null,
 		),
@@ -280,14 +300,14 @@ export const useFrontendConfigStore = create<FrontendConfigState>(
 		textureLibrary:
 			initialCachedConfig?.texture_library ?? DEFAULT_TEXTURE_LIBRARY_CONFIG,
 		yggdrasil: initialCachedConfig?.yggdrasil ?? null,
-
-		invalidate: () => {
+		invalidate() {
 			clearCachedFrontendConfig();
 			lastRevalidationAttemptAt = 0;
 			set({
 				allowLocalLogin: true,
 				allowLocalRegistration: true,
 				allowUserRegistration: true,
+				mailLinksAvailable: true,
 				passkeyLoginEnabled: true,
 				branding: DEFAULT_BRANDING,
 				captcha: DEFAULT_CAPTCHA_CONFIG,
@@ -312,7 +332,7 @@ export const useFrontendConfigStore = create<FrontendConfigState>(
 					writeCachedFrontendConfig(config);
 					set(applyFrontendConfig(config));
 				} catch (error) {
-					console.warn(
+					logger.warn(
 						"frontend config bootstrap failed, using cached/defaults",
 						error,
 					);

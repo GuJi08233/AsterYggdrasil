@@ -83,15 +83,14 @@ const STARTUP_FORBIDDEN_PRECACHE_GLOBS = [
 	"assets/**/*Admin*",
 	"assets/**/*admin*",
 	"assets/**/*MinecraftPreview*",
+	"assets/**/*RechartsTrendPlot*",
 	"assets/**/*SkinEditor*",
 	"assets/**/*StaticSkinPreview*",
 	"assets/**/*TextureWardrobe*",
 	"assets/**/*vendor-3d*",
 	"assets/**/*vendor-skinview3d*",
 	"assets/**/*vendor-three*",
-	"assets/**/*vendor-devicons*",
 	"assets/**/*preview-data*",
-	"assets/**/*preview-xml*",
 	"assets/**/*pwaWarmup*",
 ];
 
@@ -105,11 +104,18 @@ export default defineConfig(({ command }) => {
 			react(),
 			tailwindcss(),
 			VitePWA({
-				registerType: "autoUpdate",
+				// Prompt mode keeps a new service worker in `waiting` until the user
+				// confirms the refresh in the update toast (usePwaUpdate), mirroring
+				// AsterDrive: open tabs never get their precache swapped underneath
+				// them, so lazy chunks referencing old hashed assets keep working.
+				registerType: "prompt",
 				includeAssets: ["favicon.svg"],
+				// The app owns only `/app/`; the landing page and the backend live
+				// outside this scope, so the worker never intercepts them.
+				scope: "/app/",
 				devOptions: {
 					enabled: true,
-					navigateFallbackAllowlist: [/^\/$/],
+					navigateFallbackAllowlist: [/^\/app\/?$/],
 				},
 				manifest: {
 					name: "AsterYggdrasil",
@@ -119,6 +125,8 @@ export default defineConfig(({ command }) => {
 					theme_color: "#0F172A",
 					background_color: "#ffffff",
 					display: "standalone",
+					scope: "/app/",
+					start_url: "/app/",
 					icons: [
 						{
 							src: "/favicon.svg",
@@ -139,19 +147,30 @@ export default defineConfig(({ command }) => {
 						? []
 						: ["index.html", "assets/**/*.{js,css,mjs,woff2}"],
 					globIgnores: isDevServer ? [] : STARTUP_FORBIDDEN_PRECACHE_GLOBS,
-					navigateFallback: "index.html",
-					navigateFallbackDenylist: [/^\/api\//, /^\/health\//],
+					navigateFallback: "/app/index.html",
+					navigateFallbackAllowlist: [/^\/app(\/|$)/],
+					// Missing hashed assets and PWA files must keep the server's 404
+					// instead of turning into the app shell.
+					navigateFallbackDenylist: [
+						/^\/api\//,
+						/^\/health\//,
+						/^\/app\/assets\//,
+						// Workbox matches pathname + search, so allow a query string.
+						/^\/app\/(?:sw\.js|registerSW\.js|manifest\.webmanifest|workbox-[^/?]*)(?:\?|$)/,
+					],
 					runtimeCaching: [
 						{
 							urlPattern: ({ request, url }) =>
-								url.pathname.startsWith("/assets/") &&
+								url.pathname.startsWith("/app/assets/") &&
 								(request.destination === "script" ||
 									request.destination === "style" ||
 									request.destination === "font" ||
 									request.destination === "worker"),
 							handler: "CacheFirst",
 							options: {
-								cacheName: "asset-chunks",
+								// Distinct from the legacy root worker's "asset-chunks",
+								// which the retiring `/sw.js` deletes.
+								cacheName: "app-asset-chunks",
 								expiration: {
 									maxEntries: 128,
 									maxAgeSeconds: 60 * 60 * 24 * 30,
@@ -162,7 +181,7 @@ export default defineConfig(({ command }) => {
 				},
 			}),
 		],
-		base: "/",
+		base: "/app/",
 		resolve: {
 			alias: [
 				{ find: "@", replacement: path.resolve(__dirname, "./src") },
@@ -195,6 +214,10 @@ export default defineConfig(({ command }) => {
 			target: "esnext",
 			outDir: "dist",
 			emptyOutDir: true,
+			// Startup pays for the entry + initial locale chunks only; injecting
+			// modulepreload links for every static entry dependency races the
+			// service worker's precache install on first visit (mirrors AsterDrive).
+			modulePreload: false,
 			// skinview3d carries its Three.js renderer in a lazy preview-only chunk.
 			chunkSizeWarningLimit: 560,
 			rollupOptions: {
@@ -253,17 +276,6 @@ export default defineConfig(({ command }) => {
 						if (packageName === "three" || packageName === "@types/three") {
 							return "vendor-three";
 						}
-
-						if (
-							packageName === "@devicon/react" ||
-							packageName === "react-devicons"
-						) {
-							return "vendor-devicons";
-						}
-
-						if (packageName === "xml-formatter") {
-							return "preview-xml";
-						}
 					},
 				},
 			},
@@ -280,17 +292,12 @@ export default defineConfig(({ command }) => {
 				exclude: [
 					"src/**/*.test.{ts,tsx}",
 					"src/test/**",
-					"src/types/api.generated.ts",
+					"src/services/api.generated.ts",
 					"src/types/**/*.d.ts",
 				],
 				reporter: ["text", "json-summary", "lcov", "html"],
 				reportsDirectory: "./coverage",
 				reportOnFailure: true,
-			},
-			server: {
-				deps: {
-					inline: [/^react-devicons(?:\/|$)/],
-				},
 			},
 		},
 	};

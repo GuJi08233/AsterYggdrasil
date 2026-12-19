@@ -14,10 +14,6 @@ pub(crate) fn validate_non_blank(value: &str) -> std::result::Result<(), Validat
     Ok(())
 }
 
-pub(crate) fn validate_optional_non_blank(value: &str) -> std::result::Result<(), ValidationError> {
-    validate_non_blank(value)
-}
-
 pub(crate) fn validate_unsigned_uuid(value: &str) -> std::result::Result<(), ValidationError> {
     if value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(());
@@ -27,17 +23,8 @@ pub(crate) fn validate_unsigned_uuid(value: &str) -> std::result::Result<(), Val
     ))
 }
 
-pub(crate) fn validate_yggdrasil_agent_name(
-    value: &str,
-) -> std::result::Result<(), ValidationError> {
-    if value == "Minecraft" {
-        return Ok(());
-    }
-    Err(message_validation_error("agent name must be Minecraft"))
-}
-
 pub(crate) fn validate_auth_username(value: &str) -> std::result::Result<(), ValidationError> {
-    crate::services::auth_service::validate_username(value).map_err(aster_to_validation_error)
+    crate::services::auth::local::validate_username(value).map_err(aster_to_validation_error)
 }
 
 pub(crate) fn validate_optional_auth_username(
@@ -47,23 +34,13 @@ pub(crate) fn validate_optional_auth_username(
 }
 
 pub(crate) fn validate_auth_email(value: &str) -> std::result::Result<(), ValidationError> {
-    crate::services::auth_service::validate_email(value).map_err(aster_to_validation_error)
-}
-
-pub(crate) fn validate_auth_password(value: &str) -> std::result::Result<(), ValidationError> {
-    crate::services::auth_service::validate_password(value).map_err(aster_to_validation_error)
-}
-
-pub(crate) fn validate_optional_auth_password(
-    value: &str,
-) -> std::result::Result<(), ValidationError> {
-    validate_auth_password(value)
+    crate::services::auth::local::validate_email(value).map_err(aster_to_validation_error)
 }
 
 pub(crate) fn validate_minecraft_profile_name(
     value: &str,
 ) -> std::result::Result<(), ValidationError> {
-    crate::services::yggdrasil_service::validate_profile_name(value)
+    crate::services::yggdrasil::session_flow::validate_profile_name(value)
         .map_err(aster_to_validation_error)
 }
 

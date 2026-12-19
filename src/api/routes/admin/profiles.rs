@@ -2,47 +2,31 @@
 
 use crate::api::dto::RenameMinecraftProfileReq;
 use crate::api::dto::{AdminMinecraftProfileListQuery, validation::validate_request};
-use crate::api::error_code::AsterErrorCode;
 use crate::api::response::ApiResponse;
-use crate::db::repository::minecraft_profile_repo;
 use crate::errors::{AsterError, Result};
 use crate::runtime::AppState;
-use crate::services::auth_service::AuthUserInfo;
-use crate::services::{audit_service, texture_service, yggdrasil_service};
+use crate::services::auth::local::AuthUserInfo;
+use crate::services::user::ResourceWriter;
+use crate::services::user::admin as user_admin;
+use crate::services::user::profile::{
+    MinecraftProfileFilters, find_any_profile, list_profiles, list_profiles_for_user,
+    validate_profile_uuid,
+};
+use crate::services::{ops::audit, texture, yggdrasil::session_flow};
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
-use aster_forge_api::{CursorPage, IdCursor, LimitQuery, parse_id_cursor};
+#[cfg(all(debug_assertions, feature = "openapi"))]
+use aster_forge_api::IdCursor;
+use aster_forge_api::{CursorPage, LimitQuery, parse_id_cursor};
+use aster_forge_auth::AccountId;
 
 #[cfg(all(debug_assertions, feature = "openapi"))]
-use crate::api::dto::yggdrasil::YggdrasilProfile;
+use aster_yggdrasil_protocol::YggdrasilProfile;
 
 fn current_admin_user_id(req: &HttpRequest) -> Result<i64> {
     req.extensions()
         .get::<AuthUserInfo>()
         .map(|user| user.id)
         .ok_or_else(|| AsterError::internal_error("missing authenticated user in request context"))
-}
-
-fn validate_profile_uuid(uuid: &str) -> Result<()> {
-    crate::api::dto::validation::validate_unsigned_uuid(uuid).map_err(|error| {
-        AsterError::validation_error_code(
-            AsterErrorCode::MinecraftProfileUuidInvalid,
-            error.message.unwrap_or_default(),
-        )
-    })
-}
-
-async fn find_profile_by_uuid(
-    state: &AppState,
-    uuid: &str,
-) -> Result<aster_yggdrasil_model::entities::minecraft_profile::Model> {
-    minecraft_profile_repo::find_by_uuid(state.reader_db(), uuid)
-        .await?
-        .ok_or_else(|| {
-            AsterError::record_not_found_code(
-                AsterErrorCode::MinecraftProfileNotFound,
-                format!("minecraft profile '{uuid}'"),
-            )
-        })
 }
 
 #[aster_forge_api_docs_macros::path(
@@ -52,12 +36,14 @@ async fn find_profile_by_uuid(
     operation_id = "admin_list_minecraft_profiles",
     params(LimitQuery, AdminMinecraftProfileListQuery),
     responses(
-        (status = 200, description = "Minecraft profiles", body = inline(ApiResponse<CursorPage<yggdrasil_service::MinecraftProfileInfo, IdCursor>>)),
+        (status = 200, description = "Minecraft profiles", body = inline(ApiResponse<CursorPage<session_flow::MinecraftProfileInfo, IdCursor>>)),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
     ),
     security(("bearer" = [])),
 )]
+/// Lists Minecraft profiles platform-wide with user/name/uuid/keyword
+/// filters and ID-cursor pagination.
 pub async fn list_minecraft_profiles(
     state: web::Data<AppState>,
     page: web::Query<LimitQuery>,
@@ -67,7 +53,7 @@ pub async fn list_minecraft_profiles(
     let after_id = parse_id_cursor(query.after_id, "minecraft profile")?;
     let limit = page.limit_or(50, 100);
     tracing::debug!(
-        limit,
+        limit = limit.get(),
         has_cursor = after_id.is_some(),
         user_id = query.user_id,
         has_name = query.name.is_some(),
@@ -75,39 +61,29 @@ pub async fn list_minecraft_profiles(
         has_query = query.query.is_some(),
         "admin listing minecraft profiles"
     );
-    let filters = minecraft_profile_repo::MinecraftProfileFilters {
+    let filters = MinecraftProfileFilters {
         user_id: query.user_id,
         name: query.name.clone(),
         uuid: query.uuid.clone(),
         query: query.query.clone(),
     };
-    let slice =
-        minecraft_profile_repo::list_cursor(state.get_ref().reader_db(), filters, limit, after_id)
-            .await?;
-    let next_cursor = if slice.has_more {
-        slice
-            .items
-            .last()
-            .map(|profile| IdCursor { id: profile.id })
-    } else {
-        None
-    };
+    let slice = list_profiles(state.get_ref(), filters, limit, after_id).await?;
     let items = slice
         .items
         .iter()
-        .map(yggdrasil_service::profile_info)
+        .map(session_flow::profile_info)
         .collect::<Vec<_>>();
     tracing::debug!(
         returned = items.len(),
         total = slice.total,
-        has_next_cursor = next_cursor.is_some(),
+        has_next_cursor = slice.next_cursor.is_some(),
         "admin listed minecraft profiles cursor page"
     );
     Ok(HttpResponse::Ok().json(ApiResponse::ok(CursorPage::new(
         items,
         slice.total,
-        limit,
-        next_cursor,
+        slice.limit,
+        slice.next_cursor,
     ))))
 }
 
@@ -125,6 +101,8 @@ pub async fn list_minecraft_profiles(
     ),
     security(("bearer" = [])),
 )]
+/// Lists the Minecraft profiles owned by a specific user in Yggdrasil profile
+/// summary form, with cursor pagination.
 pub async fn list_user_minecraft_profiles(
     state: web::Data<AppState>,
     path: web::Path<i64>,
@@ -137,47 +115,30 @@ pub async fn list_user_minecraft_profiles(
     let limit = page.limit_or(50, 100);
     tracing::debug!(
         user_id,
-        limit,
+        limit = limit.get(),
         has_cursor = after_id.is_some(),
         "admin listing user minecraft profiles"
     );
-    crate::db::repository::user_repo::find_by_id(state.get_ref().reader_db(), user_id).await?;
-    let slice = minecraft_profile_repo::list_cursor(
-        state.get_ref().reader_db(),
-        minecraft_profile_repo::MinecraftProfileFilters {
-            user_id: Some(user_id),
-            ..Default::default()
-        },
-        limit,
-        after_id,
-    )
-    .await?;
-    let next_cursor = if slice.has_more {
-        slice
-            .items
-            .last()
-            .map(|profile| IdCursor { id: profile.id })
-    } else {
-        None
-    };
+    user_admin::ensure_user_exists(state.get_ref(), user_id).await?;
+    let slice = list_profiles_for_user(state.get_ref(), user_id, None, limit, after_id).await?;
     let profiles = slice
         .items
         .iter()
-        .map(yggdrasil_service::project_profile_summary)
+        .map(session_flow::profile_summary)
         .collect::<Vec<_>>();
     tracing::debug!(
         user_id,
         returned = profiles.len(),
         total = slice.total,
-        has_next_cursor = next_cursor.is_some(),
+        has_next_cursor = slice.next_cursor.is_some(),
         "admin listed user minecraft profiles"
     );
 
     Ok(HttpResponse::Ok().json(ApiResponse::ok(CursorPage::new(
         profiles,
         slice.total,
-        limit,
-        next_cursor,
+        slice.limit,
+        slice.next_cursor,
     ))))
 }
 
@@ -188,7 +149,7 @@ pub async fn list_user_minecraft_profiles(
     operation_id = "admin_get_minecraft_profile",
     params(("uuid" = String, Path, description = "Unsigned Minecraft profile UUID")),
     responses(
-        (status = 200, description = "Minecraft profile", body = inline(ApiResponse<yggdrasil_service::MinecraftProfileInfo>)),
+        (status = 200, description = "Minecraft profile", body = inline(ApiResponse<session_flow::MinecraftProfileInfo>)),
         (status = 400, description = "Invalid profile UUID"),
         (status = 404, description = "Profile not found"),
         (status = 401, description = "Unauthorized"),
@@ -196,6 +157,8 @@ pub async fn list_user_minecraft_profiles(
     ),
     security(("bearer" = [])),
 )]
+/// Returns a single Minecraft profile by its unsigned UUID, including owner
+/// and texture metadata.
 pub async fn get_minecraft_profile(
     state: web::Data<AppState>,
     path: web::Path<String>,
@@ -203,14 +166,14 @@ pub async fn get_minecraft_profile(
     let uuid = path.into_inner();
     tracing::debug!(profile_uuid = %uuid, "admin loading minecraft profile");
     validate_profile_uuid(&uuid)?;
-    let profile = find_profile_by_uuid(state.get_ref(), &uuid).await?;
+    let profile = find_any_profile(state.get_ref(), &uuid).await?;
     tracing::debug!(
         profile_id = profile.id,
         profile_uuid = %profile.uuid,
         user_id = profile.user_id,
         "admin loaded minecraft profile"
     );
-    Ok(HttpResponse::Ok().json(ApiResponse::ok(yggdrasil_service::profile_info(&profile))))
+    Ok(HttpResponse::Ok().json(ApiResponse::ok(session_flow::profile_info(&profile))))
 }
 
 #[aster_forge_api_docs_macros::path(
@@ -221,7 +184,7 @@ pub async fn get_minecraft_profile(
     request_body = RenameMinecraftProfileReq,
     params(("uuid" = String, Path, description = "Unsigned Minecraft profile UUID")),
     responses(
-        (status = 200, description = "Renamed Minecraft profile", body = inline(ApiResponse<yggdrasil_service::MinecraftProfileInfo>)),
+        (status = 200, description = "Renamed Minecraft profile", body = inline(ApiResponse<session_flow::MinecraftProfileInfo>)),
         (status = 400, description = "Invalid profile UUID/name or duplicate profile"),
         (status = 404, description = "Profile not found"),
         (status = 401, description = "Unauthorized"),
@@ -229,6 +192,9 @@ pub async fn get_minecraft_profile(
     ),
     security(("bearer" = [])),
 )]
+/// Renames a Minecraft profile, temporarily invalidating Yggdrasil tokens
+/// bound to it so launchers pick up the new name via refresh, and records the
+/// rename in the audit log.
 pub async fn rename_minecraft_profile(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -243,10 +209,17 @@ pub async fn rename_minecraft_profile(
     );
     validate_request(&*body)?;
     validate_profile_uuid(&uuid)?;
-    let profile = find_profile_by_uuid(state.get_ref(), &uuid).await?;
-    let renamed = yggdrasil_service::rename_profile(state.get_ref(), profile, &body.name).await?;
+    let staff = current_admin_user_id(&req)?;
+    let profile = find_any_profile(state.get_ref(), &uuid).await?;
+    let renamed = session_flow::rename_profile(
+        state.get_ref(),
+        ResourceWriter::Staff(AccountId::new(staff)),
+        profile,
+        &body.name,
+    )
+    .await?;
 
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    let ctx = audit::AuditContext::from_request(&req, staff);
     crate::api::routes::profiles::log_profile_rename_audit(state.get_ref(), &ctx, &renamed).await;
 
     tracing::debug!(
@@ -257,7 +230,7 @@ pub async fn rename_minecraft_profile(
         "admin renamed minecraft profile"
     );
     Ok(
-        HttpResponse::Ok().json(ApiResponse::ok(yggdrasil_service::profile_info(
+        HttpResponse::Ok().json(ApiResponse::ok(session_flow::profile_info(
             &renamed.profile,
         ))),
     )
@@ -270,7 +243,7 @@ pub async fn rename_minecraft_profile(
     operation_id = "admin_list_minecraft_profile_textures",
     params(("uuid" = String, Path, description = "Unsigned Minecraft profile UUID")),
     responses(
-        (status = 200, description = "Minecraft profile textures", body = inline(ApiResponse<Vec<texture_service::MinecraftTextureMetadata>>)),
+        (status = 200, description = "Minecraft profile textures", body = inline(ApiResponse<Vec<texture::MinecraftTextureMetadata>>)),
         (status = 400, description = "Invalid profile UUID"),
         (status = 404, description = "Profile not found"),
         (status = 401, description = "Unauthorized"),
@@ -278,6 +251,8 @@ pub async fn rename_minecraft_profile(
     ),
     security(("bearer" = [])),
 )]
+/// Lists the texture bindings attached to a Minecraft profile, with texture
+/// metadata per entry.
 pub async fn list_minecraft_profile_textures(
     state: web::Data<AppState>,
     path: web::Path<String>,
@@ -288,8 +263,8 @@ pub async fn list_minecraft_profile_textures(
         "admin listing minecraft profile textures"
     );
     validate_profile_uuid(&uuid)?;
-    let profile = find_profile_by_uuid(state.get_ref(), &uuid).await?;
-    let textures = texture_service::texture_metadata_for_profile(state.get_ref(), &profile).await?;
+    let profile = find_any_profile(state.get_ref(), &uuid).await?;
+    let textures = texture::texture_metadata_for_profile(state.get_ref(), &profile).await?;
     tracing::debug!(
         profile_id = profile.id,
         profile_uuid = %profile.uuid,
@@ -314,6 +289,8 @@ pub async fn list_minecraft_profile_textures(
     ),
     security(("bearer" = [])),
 )]
+/// Deletes a Minecraft profile together with its textures and revoked
+/// Yggdrasil tokens, recording the deletion in the audit log.
 pub async fn delete_minecraft_profile(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -325,12 +302,13 @@ pub async fn delete_minecraft_profile(
         "admin deleting minecraft profile"
     );
     validate_profile_uuid(&uuid)?;
-    let profile = find_profile_by_uuid(state.get_ref(), &uuid).await?;
-    let Some(deleted) = yggdrasil_service::delete_profile_for_admin(
+    let staff = current_admin_user_id(&req)?;
+    let profile = find_any_profile(state.get_ref(), &uuid).await?;
+    let Some(deleted) = session_flow::delete_profile_as_admin(
         state.get_ref(),
+        AccountId::new(staff),
         profile.user_id,
         &profile.uuid,
-        false,
     )
     .await?
     else {
@@ -339,7 +317,7 @@ pub async fn delete_minecraft_profile(
         )));
     };
 
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    let ctx = audit::AuditContext::from_request(&req, staff);
     crate::api::routes::profiles::log_profile_delete_audit(state.get_ref(), &ctx, &deleted).await;
 
     tracing::debug!(
@@ -371,6 +349,8 @@ pub async fn delete_minecraft_profile(
     ),
     security(("bearer" = [])),
 )]
+/// Removes one texture type (skin or cape) from a Minecraft profile;
+/// succeeds with 204 even when the profile has no such texture.
 pub async fn delete_minecraft_profile_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -383,7 +363,7 @@ pub async fn delete_minecraft_profile_texture(
         "admin deleting minecraft profile texture"
     );
     validate_profile_uuid(&uuid)?;
-    let texture_type = match texture_service::parse_texture_type(&texture_type_raw) {
+    let texture_type = match texture::parse_texture_type(&texture_type_raw) {
         Ok(texture_type) => texture_type,
         Err(error) => {
             tracing::debug!(
@@ -394,14 +374,16 @@ pub async fn delete_minecraft_profile_texture(
             return Err(AsterError::validation_error(error.protocol_message()));
         }
     };
-    let profile = find_profile_by_uuid(state.get_ref(), &uuid).await?;
-    let Some(deleted) = texture_service::delete_texture_for_profile_unchecked(
+    let staff = current_admin_user_id(&req)?;
+    let profile = find_any_profile(state.get_ref(), &uuid).await?;
+    let Some(deleted) = texture::delete_texture_for_profile_unchecked(
         state.get_ref(),
+        AccountId::new(staff),
         &profile,
         texture_type,
     )
     .await
-    .map_err(|error| AsterError::internal_error(error.protocol_message()))?
+    .map_err(staff_texture_error)?
     else {
         tracing::debug!(
             profile_id = profile.id,
@@ -411,16 +393,16 @@ pub async fn delete_minecraft_profile_texture(
         return Ok(HttpResponse::NoContent().finish());
     };
 
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
-    audit_service::log_with_details(
+    let ctx = audit::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::MinecraftTextureDelete,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureDelete,
+        audit::AuditEntityType::MinecraftTexture,
         Some(deleted.texture.binding.id),
         Some(&deleted.profile.name),
         || {
-            audit_service::details(audit_service::MinecraftTextureAuditDetails {
+            audit::details(audit::MinecraftTextureAuditDetails {
                 profile_uuid: &deleted.profile.uuid,
                 profile_name: &deleted.profile.name,
                 texture_type,
@@ -459,6 +441,8 @@ pub async fn delete_minecraft_profile_texture(
     ),
     security(("bearer" = [])),
 )]
+/// Deletes every profile texture binding that references the given content
+/// hash, writing one audit entry per removed binding.
 pub async fn delete_minecraft_textures_by_hash(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -466,21 +450,23 @@ pub async fn delete_minecraft_textures_by_hash(
 ) -> Result<HttpResponse> {
     let hash = path.into_inner();
     tracing::debug!(hash, "admin deleting minecraft textures by hash");
-    let deleted = texture_service::delete_textures_by_hash(state.get_ref(), &hash)
+    let staff = current_admin_user_id(&req)?;
+    let deleted = texture::delete_textures_by_hash(state.get_ref(), AccountId::new(staff), &hash)
         .await
-        .map_err(|error| AsterError::internal_error(error.protocol_message()))?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+        .inspect_err(|error| tracing::warn!(?error, hash, "admin hash texture delete failed"))
+        .map_err(staff_texture_error)?;
+    let ctx = audit::AuditContext::from_request(&req, staff);
     let deleted_count = deleted.len();
     for item in deleted {
-        audit_service::log_with_details(
+        audit::log_with_details(
             state.get_ref(),
             &ctx,
-            audit_service::AuditAction::MinecraftTextureDelete,
-            audit_service::AuditEntityType::MinecraftTexture,
+            audit::AuditAction::MinecraftTextureDelete,
+            audit::AuditEntityType::MinecraftTexture,
             Some(item.texture.binding.id),
             Some(&item.profile.name),
             || {
-                audit_service::details(audit_service::MinecraftTextureAuditDetails {
+                audit::details(audit::MinecraftTextureAuditDetails {
                     profile_uuid: &item.profile.uuid,
                     profile_name: &item.profile.name,
                     texture_type: item.texture.binding.texture_type,
@@ -502,4 +488,13 @@ pub async fn delete_minecraft_textures_by_hash(
         "admin deleted minecraft textures by hash"
     );
     Ok(HttpResponse::NoContent().finish())
+}
+
+/// A texture deletion's error as the admin API answers it: `403` when the owner is not the
+/// signed-in staff's to manage, a generic `500` otherwise.
+fn staff_texture_error(error: texture::TextureError) -> AsterError {
+    match error.kind() {
+        texture::TextureErrorKind::ForbiddenProfile => error.into_internal_error(),
+        _ => AsterError::internal_error(error.protocol_message()),
+    }
 }

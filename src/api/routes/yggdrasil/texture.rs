@@ -4,8 +4,8 @@ use futures::StreamExt;
 
 use crate::api::cache::{not_modified_response, request_etag_matches, weak_etag_for_sha256_hash};
 use crate::runtime::AppState;
-use crate::services::yggdrasil_service::{YggdrasilError, YggdrasilErrorKind};
-use crate::services::{audit_service, texture_service, yggdrasil_service};
+use crate::services::yggdrasil::session_flow::{YggdrasilError, YggdrasilErrorKind};
+use crate::services::{ops::audit, texture, yggdrasil::session_flow};
 use aster_yggdrasil_model::types::yggdrasil::MinecraftTextureType;
 
 use super::yggdrasil_error_response;
@@ -26,12 +26,16 @@ use super::yggdrasil_error_response;
     ),
     responses(
         (status = 204, description = "Texture uploaded"),
-        (status = 400, description = "Invalid upload or texture", body = crate::api::dto::yggdrasil::YggdrasilErrorBody),
-        (status = 401, description = "Invalid token", body = crate::api::dto::yggdrasil::YggdrasilErrorBody),
-        (status = 403, description = "Forbidden profile", body = crate::api::dto::yggdrasil::YggdrasilErrorBody),
+        (status = 400, description = "Invalid upload or texture", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
+        (status = 401, description = "Invalid token", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
+        (status = 403, description = "Forbidden profile", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
+        (status = 429, description = "Per-IP api rate limit", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
     ),
     security(("bearer" = [])),
 )]
+/// Stores an uploaded skin or cape for the profile named by the bearer token
+/// (`api/user/profile/{uuid}/{texture_type}`), answering 401 for a missing
+/// token as authlib-injector requires.
 pub async fn upload_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -54,33 +58,30 @@ pub async fn upload_texture(
             error.message.unwrap_or_default(),
         ));
     }
-    let texture_type = match texture_service::parse_texture_type(&texture_type_raw) {
+    let texture_type = match texture::parse_texture_type(&texture_type_raw) {
         Ok(texture_type) => texture_type,
         Err(error) => return texture_error_response(error),
     };
     // authlib-injector explicitly requires 401 for missing Authorization on
     // texture upload/delete, even though other Yggdrasil invalid-token cases
     // in this codebase still use 403.
-    let Some(access_token) = crate::api::request_auth::bearer_token(&req) else {
+    let Some(access_token) = crate::services::auth::request::bearer_token(&req) else {
         tracing::debug!(
             profile_uuid = %uuid,
             texture_type = ?texture_type,
             "yggdrasil texture upload rejected missing bearer token"
         );
-        return texture_error_response(texture_service::TextureError::new(
-            texture_service::TextureErrorKind::InvalidToken,
+        return texture_error_response(texture::TextureError::new(
+            texture::TextureErrorKind::InvalidToken,
         ));
     };
     let (token, profile) =
-        match texture_service::authenticate_texture_access(state.get_ref(), &access_token, &uuid)
-            .await
-        {
+        match texture::authenticate_texture_access(state.get_ref(), &access_token, &uuid).await {
             Ok(value) => value,
             Err(error) => return texture_error_response(error),
         };
     tracing::debug!(
-        user_id = token.user_id,
-        token_id = token.id,
+        user_id = token.user_id(),
         profile_id = profile.id,
         texture_type = ?texture_type,
         "yggdrasil texture upload authenticated"
@@ -90,7 +91,7 @@ pub async fn upload_texture(
         Ok(upload) => upload,
         Err(error) => return texture_error_response(error),
     };
-    let stored = match texture_service::store_texture(
+    let stored = match texture::store_texture(
         state.get_ref(),
         &profile,
         texture_type,
@@ -107,16 +108,16 @@ pub async fn upload_texture(
     };
     cleanup_upload_file(&upload.file_path).await;
 
-    let ctx = audit_service::AuditContext::from_request(&req, token.user_id);
-    audit_service::log_with_details(
+    let ctx = audit::AuditContext::from_request(&req, token.user_id());
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::MinecraftTextureUpload,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureUpload,
+        audit::AuditEntityType::MinecraftTexture,
         Some(stored.texture.binding.id),
         Some(&stored.profile.name),
         || {
-            audit_service::details(audit_service::MinecraftTextureAuditDetails {
+            audit::details(audit::MinecraftTextureAuditDetails {
                 profile_uuid: &stored.profile.uuid,
                 profile_name: &stored.profile.name,
                 texture_type,
@@ -133,7 +134,7 @@ pub async fn upload_texture(
     .await;
 
     tracing::debug!(
-        user_id = token.user_id,
+        user_id = token.user_id(),
         profile_id = stored.profile.id,
         profile_texture_id = stored.texture.binding.id,
         texture_id = stored.texture.texture.id,
@@ -155,12 +156,15 @@ pub async fn upload_texture(
     ),
     responses(
         (status = 204, description = "Texture deleted or already absent"),
-        (status = 400, description = "Invalid request", body = crate::api::dto::yggdrasil::YggdrasilErrorBody),
-        (status = 401, description = "Invalid token", body = crate::api::dto::yggdrasil::YggdrasilErrorBody),
-        (status = 403, description = "Forbidden profile", body = crate::api::dto::yggdrasil::YggdrasilErrorBody),
+        (status = 400, description = "Invalid request", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
+        (status = 401, description = "Invalid token", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
+        (status = 403, description = "Forbidden profile", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
+        (status = 429, description = "Per-IP api rate limit", body = aster_yggdrasil_protocol::YggdrasilErrorBody),
     ),
     security(("bearer" = [])),
 )]
+/// Removes the skin or cape bound to the token-authenticated profile,
+/// succeeding idempotently when no texture is present.
 pub async fn delete_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -182,52 +186,48 @@ pub async fn delete_texture(
             error.message.unwrap_or_default(),
         ));
     }
-    let texture_type = match texture_service::parse_texture_type(&texture_type_raw) {
+    let texture_type = match texture::parse_texture_type(&texture_type_raw) {
         Ok(texture_type) => texture_type,
         Err(error) => return texture_error_response(error),
     };
     // See upload_texture above: authlib-injector expects 401 here for missing
     // Authorization or invalid accessToken.
-    let Some(access_token) = crate::api::request_auth::bearer_token(&req) else {
+    let Some(access_token) = crate::services::auth::request::bearer_token(&req) else {
         tracing::debug!(
             profile_uuid = %uuid,
             texture_type = ?texture_type,
             "yggdrasil texture delete rejected missing bearer token"
         );
-        return texture_error_response(texture_service::TextureError::new(
-            texture_service::TextureErrorKind::InvalidToken,
+        return texture_error_response(texture::TextureError::new(
+            texture::TextureErrorKind::InvalidToken,
         ));
     };
     let (token, profile) =
-        match texture_service::authenticate_texture_access(state.get_ref(), &access_token, &uuid)
-            .await
-        {
+        match texture::authenticate_texture_access(state.get_ref(), &access_token, &uuid).await {
             Ok(value) => value,
             Err(error) => return texture_error_response(error),
         };
     tracing::debug!(
-        user_id = token.user_id,
-        token_id = token.id,
+        user_id = token.user_id(),
         profile_id = profile.id,
         texture_type = ?texture_type,
         "yggdrasil texture delete authenticated"
     );
-    let deleted =
-        match texture_service::delete_texture(state.get_ref(), &profile, texture_type).await {
-            Ok(deleted) => deleted,
-            Err(error) => return texture_error_response(error),
-        };
+    let deleted = match texture::delete_texture(state.get_ref(), &profile, texture_type).await {
+        Ok(deleted) => deleted,
+        Err(error) => return texture_error_response(error),
+    };
 
-    let ctx = audit_service::AuditContext::from_request(&req, token.user_id);
-    audit_service::log_with_details(
+    let ctx = audit::AuditContext::from_request(&req, token.user_id());
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::MinecraftTextureDelete,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureDelete,
+        audit::AuditEntityType::MinecraftTexture,
         deleted.as_ref().map(|texture| texture.binding.id),
         Some(&profile.name),
         || {
-            audit_service::details(audit_service::MinecraftTextureAuditDetails {
+            audit::details(audit::MinecraftTextureAuditDetails {
                 profile_uuid: &profile.uuid,
                 profile_name: &profile.name,
                 texture_type,
@@ -248,7 +248,7 @@ pub async fn delete_texture(
     .await;
 
     tracing::debug!(
-        user_id = token.user_id,
+        user_id = token.user_id(),
         profile_id = profile.id,
         texture_type = ?texture_type,
         deleted = deleted.is_some(),
@@ -269,6 +269,8 @@ pub async fn delete_texture(
         (status = 404, description = "Texture not found"),
     ),
 )]
+/// Serves a stored texture PNG by its SHA-256 hash with ETag-based conditional
+/// requests, falling back to the embedded default skin when the hash matches it.
 pub async fn texture_by_hash(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -277,13 +279,13 @@ pub async fn texture_by_hash(
     let hash = path.into_inner();
     tracing::debug!(hash, "received yggdrasil texture by hash request");
     let etag = weak_etag_for_sha256_hash(&hash);
-    let Some(texture) = (match texture_service::texture_blob_by_hash(state.get_ref(), &hash).await {
+    let Some(texture) = (match texture::texture_blob_by_hash(state.get_ref(), &hash).await {
         Ok(texture) => texture,
         Err(error) => return error.error_response(),
     }) else {
-        if let Some(default_skin) = texture_service::embedded_default_skin_by_hash(&hash) {
+        if let Some(default_skin) = texture::embedded_default_skin_by_hash(&hash) {
             if request_etag_matches(&req, &etag) {
-                return not_modified_response(etag, texture_service::TEXTURE_CACHE_CONTROL);
+                return not_modified_response(etag, texture::TEXTURE_CACHE_CONTROL);
             }
             tracing::debug!(
                 hash,
@@ -294,7 +296,7 @@ pub async fn texture_by_hash(
                 .content_type("image/png")
                 .insert_header((
                     actix_web::http::header::CACHE_CONTROL,
-                    texture_service::TEXTURE_CACHE_CONTROL,
+                    texture::TEXTURE_CACHE_CONTROL,
                 ))
                 .insert_header((actix_web::http::header::ETAG, etag))
                 .insert_header((
@@ -307,30 +309,30 @@ pub async fn texture_by_hash(
         return HttpResponse::NotFound().finish();
     };
     if request_etag_matches(&req, &etag) {
-        return not_modified_response(etag, texture_service::TEXTURE_CACHE_CONTROL);
+        return not_modified_response(etag, texture::TEXTURE_CACHE_CONTROL);
     }
-    let download = match texture_service::download_texture_blob(state.get_ref(), &texture).await {
-        Ok(download) => download,
+    let blob = match texture::read_texture_blob_bytes(state.get_ref(), &hash, &texture).await {
+        Ok(blob) => blob,
         Err(error) => return error.error_response(),
     };
     tracing::debug!(
         hash,
-        content_type = %download.content_type,
-        size = download.size,
-        "yggdrasil texture by hash opened download"
+        content_type = %blob.content_type,
+        size = blob.bytes.len(),
+        "yggdrasil texture by hash served"
     );
     HttpResponse::Ok()
-        .content_type(download.content_type)
+        .insert_header((actix_web::http::header::CONTENT_TYPE, blob.content_type))
         .insert_header((
             actix_web::http::header::CACHE_CONTROL,
-            download.cache_control,
+            texture::TEXTURE_CACHE_CONTROL,
         ))
         .insert_header((actix_web::http::header::ETAG, etag))
         .insert_header((
             actix_web::http::header::CONTENT_LENGTH,
-            download.size.to_string(),
+            blob.bytes.len().to_string(),
         ))
-        .streaming(download.stream)
+        .body(blob.bytes)
 }
 
 #[aster_forge_api_docs_macros::path(
@@ -349,6 +351,8 @@ pub async fn texture_by_hash(
         (status = 502, description = "Forwarded texture upstream failed"),
     ),
 )]
+/// Validates a signed forwarded-texture ticket and proxies the PNG bytes from
+/// the upstream server, mapping failures to 404 or 502.
 pub async fn forwarded_texture_by_hash(
     state: web::Data<AppState>,
     path: web::Path<(i64, String, String)>,
@@ -359,7 +363,7 @@ pub async fn forwarded_texture_by_hash(
         texture_hash = %texture_hash,
         "received forwarded yggdrasil texture request by hash"
     );
-    let Some(url) = (match yggdrasil_service::forwarded_texture_url(
+    let Some(url) = (match session_flow::forwarded_texture_url(
         state.get_ref(),
         upstream_id,
         &texture_hash,
@@ -434,48 +438,18 @@ async fn proxy_forwarded_texture_url(
         );
         return HttpResponse::BadGateway().finish();
     }
-    let max_bytes = crate::config::yggdrasil::RuntimeYggdrasilPolicy::from_runtime_config(
-        state.runtime_config(),
-    )
-    .max_texture_upload_bytes;
-    if response
-        .content_length()
-        .is_some_and(|length| length > max_bytes)
-    {
-        tracing::warn!(
-            content_length = ?response.content_length(),
-            max_bytes,
-            texture_ref,
-            "forwarded yggdrasil texture upstream exceeded maximum allowed size"
-        );
-        return HttpResponse::BadGateway().finish();
-    }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                tracing::warn!(error = %error, texture_ref, "failed to read forwarded yggdrasil texture body");
-                return HttpResponse::BadGateway().finish();
-            }
-        };
-        let next_len = bytes.len().saturating_add(chunk.len());
-        if u64::try_from(next_len).unwrap_or(u64::MAX) > max_bytes {
-            tracing::warn!(
-                max_bytes,
-                texture_ref,
-                "forwarded yggdrasil texture upstream stream exceeded maximum allowed size"
-            );
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(error = %error, texture_ref, "failed to read forwarded yggdrasil texture body");
             return HttpResponse::BadGateway().finish();
         }
-        bytes.extend_from_slice(&chunk);
-    }
+    };
     HttpResponse::Ok()
         .content_type("image/png")
         .insert_header((
             actix_web::http::header::CACHE_CONTROL,
-            texture_service::TEXTURE_CACHE_CONTROL,
+            texture::TEXTURE_CACHE_CONTROL,
         ))
         .insert_header((
             actix_web::http::header::CONTENT_LENGTH,
@@ -489,18 +463,14 @@ struct ReceivedTextureUpload {
     file_path: std::path::PathBuf,
 }
 
-const MAX_IGNORED_MULTIPART_FIELD_BYTES: usize = 64 * 1024;
-
 async fn receive_texture_upload(
     state: &AppState,
     mut payload: Multipart,
     texture_type: MinecraftTextureType,
-) -> std::result::Result<ReceivedTextureUpload, texture_service::TextureError> {
-    let policy = crate::config::yggdrasil::RuntimeYggdrasilPolicy::from_runtime_config(
-        state.runtime_config(),
-    );
+) -> std::result::Result<ReceivedTextureUpload, texture::TextureError> {
+    let policy = state.runtime_config().yggdrasil();
     let mut texture_model = aster_yggdrasil_model::types::yggdrasil::MinecraftTextureModel::Default;
-    let mut file_path: Option<std::path::PathBuf> = None;
+    let mut file_path = None;
     let mut field_count = 0_u64;
     tracing::debug!(
         texture_type = ?texture_type,
@@ -508,72 +478,59 @@ async fn receive_texture_upload(
         "receiving yggdrasil texture upload multipart payload"
     );
 
-    let result: std::result::Result<(), texture_service::TextureError> = async {
-        while let Some(field) = payload.next().await {
-            field_count += 1;
-            let mut field = field.map_err(|error| {
-                texture_service::TextureError::with_detail(
-                    texture_service::TextureErrorKind::InvalidPng,
-                    format!("Invalid multipart payload: {error}"),
+    while let Some(field) = payload.next().await {
+        field_count = field_count.saturating_add(1);
+        let mut field = field.map_err(|error| {
+            texture::TextureError::with_detail(
+                texture::TextureErrorKind::InvalidPng,
+                format!("Invalid multipart payload: {error}"),
+            )
+        })?;
+        match field.name() {
+            Some("model") => {
+                tracing::debug!(
+                    field_count,
+                    "reading yggdrasil texture model multipart field"
+                );
+                let text = read_small_text_field(&mut field).await?;
+                texture_model = texture::parse_skin_model(Some(&text))?;
+                tracing::debug!(
+                    field_count,
+                    texture_model = ?texture_model,
+                    "parsed yggdrasil texture model multipart field"
+                );
+            }
+            Some("file") => {
+                if !is_png_field(&field) {
+                    tracing::debug!(
+                        field_count,
+                        "yggdrasil texture upload rejected non-png file field"
+                    );
+                    return Err(texture::TextureError::new(
+                        texture::TextureErrorKind::InvalidContentType,
+                    ));
+                }
+                let path = texture_upload_temp_path(state);
+                tracing::debug!(
+                    field_count,
+                    "writing yggdrasil texture file multipart field"
+                );
+                texture::write_multipart_texture_field_to_file(
+                    &mut field,
+                    &path,
+                    policy.max_texture_upload_bytes,
                 )
-            })?;
-            match field.name() {
-                Some("model") => {
-                    tracing::debug!(
-                        field_count,
-                        "reading yggdrasil texture model multipart field"
-                    );
-                    let text = read_small_text_field(&mut field).await?;
-                    texture_model = texture_service::parse_skin_model(Some(&text))?;
-                    tracing::debug!(
-                        field_count,
-                        texture_model = ?texture_model,
-                        "parsed yggdrasil texture model multipart field"
-                    );
-                }
-                Some("file") => {
-                    if !is_png_field(&field) {
-                        tracing::debug!(
-                            field_count,
-                            "yggdrasil texture upload rejected non-png file field"
-                        );
-                        return Err(texture_service::TextureError::new(
-                            texture_service::TextureErrorKind::InvalidContentType,
-                        ));
-                    }
-                    let path = texture_upload_temp_path(state);
-                    tracing::debug!(
-                        field_count,
-                        "writing yggdrasil texture file multipart field"
-                    );
-                    texture_service::write_multipart_texture_field_to_file(
-                        &mut field,
-                        &path,
-                        policy.max_texture_upload_bytes,
-                    )
-                    .await?;
-                    if let Some(previous_path) = file_path.replace(path) {
-                        cleanup_upload_file(&previous_path).await;
-                    }
-                }
-                _ => {
-                    tracing::debug!(
-                        field_count,
-                        "draining ignored yggdrasil texture multipart field"
-                    );
-                    drain_field(&mut field).await?
-                }
+                .await?;
+                file_path = Some(path);
+            }
+            _ => {
+                tracing::debug!(
+                    field_count,
+                    "draining ignored yggdrasil texture multipart field"
+                );
+                drain_field(&mut field).await?
             }
         }
-        Ok(())
-    }
-    .await;
-
-    if let Err(error) = result {
-        if let Some(path) = file_path.as_deref() {
-            cleanup_upload_file(path).await;
-        }
-        return Err(error);
     }
 
     if texture_type == MinecraftTextureType::Cape {
@@ -585,8 +542,8 @@ async fn receive_texture_upload(
             field_count,
             "yggdrasil texture upload rejected because file field is missing"
         );
-        return Err(texture_service::TextureError::new(
-            texture_service::TextureErrorKind::MissingFile,
+        return Err(texture::TextureError::new(
+            texture::TextureErrorKind::MissingFile,
         ));
     };
     tracing::debug!(
@@ -603,22 +560,22 @@ async fn receive_texture_upload(
 
 async fn read_small_text_field(
     field: &mut actix_multipart::Field,
-) -> std::result::Result<String, texture_service::TextureError> {
+) -> std::result::Result<String, texture::TextureError> {
     let bytes = field.bytes(128).await.map_err(|_| {
-        texture_service::TextureError::with_detail(
-            texture_service::TextureErrorKind::InvalidDimensions,
+        texture::TextureError::with_detail(
+            texture::TextureErrorKind::InvalidDimensions,
             "Multipart text field is too large.",
         )
     })?;
     let bytes = bytes.map_err(|error| {
-        texture_service::TextureError::with_detail(
-            texture_service::TextureErrorKind::InvalidPng,
+        texture::TextureError::with_detail(
+            texture::TextureErrorKind::InvalidPng,
             format!("Invalid multipart text field: {error}"),
         )
     })?;
     let text = String::from_utf8(bytes.to_vec()).map_err(|error| {
-        texture_service::TextureError::with_detail(
-            texture_service::TextureErrorKind::InvalidDimensions,
+        texture::TextureError::with_detail(
+            texture::TextureErrorKind::InvalidDimensions,
             format!("Multipart text field is not UTF-8: {error}"),
         )
     })?;
@@ -631,24 +588,16 @@ async fn read_small_text_field(
 
 async fn drain_field(
     field: &mut actix_multipart::Field,
-) -> std::result::Result<(), texture_service::TextureError> {
+) -> std::result::Result<(), texture::TextureError> {
     let mut chunk_count = 0_u64;
-    let mut total_bytes = 0_usize;
     while let Some(chunk) = field.next().await {
-        let chunk = chunk.map_err(|error| {
-            texture_service::TextureError::with_detail(
-                texture_service::TextureErrorKind::InvalidPng,
+        chunk.map_err(|error| {
+            texture::TextureError::with_detail(
+                texture::TextureErrorKind::InvalidPng,
                 format!("Invalid multipart field: {error}"),
             )
         })?;
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MAX_IGNORED_MULTIPART_FIELD_BYTES {
-            return Err(texture_service::TextureError::with_detail(
-                texture_service::TextureErrorKind::InvalidDimensions,
-                "Ignored multipart field is too large.",
-            ));
-        }
-        chunk_count += 1;
+        chunk_count = chunk_count.saturating_add(1);
     }
     tracing::debug!(chunk_count, "drained yggdrasil texture multipart field");
     Ok(())
@@ -672,7 +621,7 @@ fn is_png_field(field: &actix_multipart::Field) -> bool {
         .unwrap_or(false)
 }
 
-fn texture_error_response(error: texture_service::TextureError) -> HttpResponse {
+fn texture_error_response(error: texture::TextureError) -> HttpResponse {
     let status = error.status_code();
     if status.is_server_error() {
         tracing::error!(
@@ -687,7 +636,7 @@ fn texture_error_response(error: texture_service::TextureError) -> HttpResponse 
             "texture request failed"
         );
     }
-    HttpResponse::build(status).json(crate::api::dto::yggdrasil::YggdrasilErrorBody {
+    HttpResponse::build(status).json(aster_yggdrasil_protocol::YggdrasilErrorBody {
         error: error.protocol_error_name(),
         error_message: error.protocol_message(),
         cause: None,

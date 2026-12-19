@@ -1,5 +1,10 @@
 //! Remember each profile's last local wardrobe texture selection.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "historical fork migration whose DDL is frozen as shipped"
+)]
+
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]

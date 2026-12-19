@@ -1,198 +1,236 @@
 //! Product boundary for API rate limiting.
 //!
-//! Forge owns the trusted-proxy-aware IP extraction mechanics. This module
-//! keeps Yggdrasil's API response envelope for `429 Too Many Requests` and maps
-//! deployment config into the Actix governor middleware.
+//! Forge owns the client address (resolved once per request from the trusted
+//! proxies by `ClientAddressMiddleware`), the GCRA limiter and the Actix
+//! middleware. This module names Yggdrasil's tiers (each with its own
+//! reverse-DNS id and outage fallback), keeps Yggdrasil's response bodies for
+//! `429 Too Many Requests`, and builds the process's one [`GcraLimiter`].
+//!
+//! [`IpRateLimits`] is built once per process (it lives in `AppState`) and
+//! handed to route registration, so every Actix worker wraps the same quota
+//! state. On a Redis cache every tier enforces one limit across all instances;
+//! on the memory cache (or a Redis configuration that fell back to memory at
+//! startup) each instance keeps its own buckets.
 
-use actix_governor::{
-    GovernorConfig, GovernorConfigBuilder, KeyExtractor, SimpleKeyExtractionError,
-};
-use actix_web::dev::ServiceRequest;
+use std::sync::Arc;
+
+use actix_web::middleware::Condition;
 use actix_web::{HttpResponse, HttpResponseBuilder};
-use governor::NotUntil;
-use governor::clock::QuantaInstant;
-use governor::middleware::NoOpMiddleware;
-use std::net::IpAddr;
+use aster_forge_cache::{CacheBackend, GcraFallback, GcraLimiter};
+use aster_forge_metrics::SharedMetricsRecorder;
+use aster_forge_middleware::rate_limit::actix::{
+    ClientAddressKeyExtractor, RateLimit, RateLimiterConfig,
+    build_ip_rate_limit_config_with_rejection_response,
+};
+use aster_forge_middleware::rate_limit::{
+    RateLimitClientMetrics, RateLimitMetrics, RateLimitRejection, RateLimitTier,
+};
+use aster_forge_utils::reverse_dns::ReverseDns;
+use aster_forge_utils::time::TimeSource;
 
 use crate::api::error_code::AsterErrorCode;
 use crate::api::response::ApiResponse;
-use crate::config::RateLimitTier;
+use crate::config::RateLimitConfig;
+use crate::errors::{AsterError, Result};
 
-#[derive(Debug, Clone)]
-pub struct AsterIpKeyExtractor {
-    inner: aster_forge_middleware::actix::rate_limit::TrustedProxyIpKeyExtractor,
+const AUTH_TIER: ReverseDns = ReverseDns::new("com.astercosm.yggdrasil.rate-limit.auth");
+const YGGDRASIL_AUTH_TIER: ReverseDns =
+    ReverseDns::new("com.astercosm.yggdrasil.rate-limit.yggdrasil-auth");
+const PUBLIC_TIER: ReverseDns = ReverseDns::new("com.astercosm.yggdrasil.rate-limit.public");
+const API_TIER: ReverseDns = ReverseDns::new("com.astercosm.yggdrasil.rate-limit.api");
+const YGGDRASIL_API_TIER: ReverseDns =
+    ReverseDns::new("com.astercosm.yggdrasil.rate-limit.yggdrasil-api");
+
+/// The per-request middleware an [`IpRateLimits`] tier installs; a no-op
+/// when `rate_limit.enabled` is off.
+pub type IpRateLimitMiddleware = Condition<RateLimit<ClientAddressKeyExtractor>>;
+
+/// Process-wide per-IP limiters, keyed by the request's `ClientAddress`.
+///
+/// Each tier is one bucket per client IP shared by every route it wraps, so a
+/// client cannot multiply its budget by spreading attempts across endpoints:
+///
+/// - [`Self::auth`]: the site's credential and auth-flow endpoints, answered
+///   with the API envelope (`rate_limited`).
+/// - [`Self::yggdrasil_auth`]: the Yggdrasil endpoints that take a password
+///   (`authenticate`, `signout`), answered with the protocol body
+///   (`TooManyRequestsException`), on their own `rate_limit.yggdrasil_auth`
+///   thresholds: players behind one address add accounts in their launchers
+///   together, which the site's tighter `auth` burst would refuse. A player
+///   signing in to the site and the launcher from one address draws from two
+///   buckets.
+/// - [`Self::public`]: anonymous site reads (texture library browsing,
+///   bootstrap reads such as the frontend config, session check, captcha and
+///   external-auth provider discovery).
+/// - [`Self::api`]: the session-authenticated site API (account, profiles,
+///   wardrobe, profile and session management, library copy and report) and
+///   the administrator API. One admin page loads several lists at once, so the
+///   admin API takes this tier's burst rather than a tighter one of its own.
+/// - [`Self::yggdrasil_api`]: the token-authenticated Yggdrasil texture
+///   upload and delete, answered with the protocol body. Same `rate_limit.api`
+///   thresholds, separate bucket, for the same reason as `yggdrasil_auth`.
+///
+/// Every tier, the credential tiers (`auth`, `yggdrasil_auth`) included, falls
+/// back to per-instance buckets while a shared Redis store is unavailable.
+/// For the credential tiers this is an accepted trade-off (decided by the
+/// maintainer, 2026-12-12): a Redis outage is rare and staying available comes
+/// first, so for its duration the limit applies per instance rather than
+/// cluster-wide instead of refusing every sign-in.
+///
+/// Every route carries at most one tier. Launcher and game-server protocol
+/// traffic (session join/hasJoined, profile lookups, token refresh and
+/// validation, texture bytes) carries none; see `routes::yggdrasil`.
+#[derive(Clone)]
+pub struct IpRateLimits {
+    enabled: bool,
+    auth: RateLimiterConfig<ClientAddressKeyExtractor>,
+    yggdrasil_auth: RateLimiterConfig<ClientAddressKeyExtractor>,
+    public: RateLimiterConfig<ClientAddressKeyExtractor>,
+    api: RateLimiterConfig<ClientAddressKeyExtractor>,
+    yggdrasil_api: RateLimiterConfig<ClientAddressKeyExtractor>,
 }
 
-impl AsterIpKeyExtractor {
-    pub fn new(trusted_proxies: &[String]) -> Self {
+impl IpRateLimits {
+    /// Builds every tier on the process's `limiter` from the static
+    /// rate-limit config. Each tier keys by the `ClientAddress` the app's
+    /// `ClientAddressMiddleware` stored. Limits were validated when the
+    /// configuration loaded, so this cannot fail.
+    pub fn new(
+        limiter: &GcraLimiter,
+        rate_limit: &RateLimitConfig,
+        metrics: &RateLimitMetrics,
+    ) -> Self {
+        let site = |id, limit, fallback| {
+            build_ip_rate_limit_config_with_rejection_response(
+                limiter,
+                RateLimitTier::new(id, limit, fallback, metrics.clone()),
+                rate_limit_response,
+            )
+        };
+        let protocol = |id, limit, fallback| {
+            build_ip_rate_limit_config_with_rejection_response(
+                limiter,
+                RateLimitTier::new(id, limit, fallback, metrics.clone()),
+                crate::api::middleware::yggdrasil_rate_limit::ip_rate_limit_response,
+            )
+        };
         Self {
-            inner: aster_forge_middleware::actix::rate_limit::TrustedProxyIpKeyExtractor::new(
-                trusted_proxies,
+            enabled: rate_limit.enabled,
+            auth: site(AUTH_TIER, rate_limit.auth, GcraFallback::Local),
+            yggdrasil_auth: protocol(
+                YGGDRASIL_AUTH_TIER,
+                rate_limit.yggdrasil_auth,
+                GcraFallback::Local,
             ),
+            public: site(PUBLIC_TIER, rate_limit.public, GcraFallback::Local),
+            api: site(API_TIER, rate_limit.api, GcraFallback::Local),
+            yggdrasil_api: protocol(YGGDRASIL_API_TIER, rate_limit.api, GcraFallback::Local),
         }
     }
 
-    #[cfg(test)]
-    fn is_trusted(&self, ip: IpAddr) -> bool {
-        self.inner.is_trusted(ip)
-    }
-}
-
-impl KeyExtractor for AsterIpKeyExtractor {
-    type Key = IpAddr;
-    type KeyExtractionError = SimpleKeyExtractionError<&'static str>;
-
-    fn extract(&self, req: &ServiceRequest) -> Result<Self::Key, Self::KeyExtractionError> {
-        self.inner.extract(req)
+    /// Middleware for the site's credential and auth-flow endpoints.
+    pub fn auth(&self) -> IpRateLimitMiddleware {
+        self.middleware(&self.auth)
     }
 
-    fn exceed_rate_limit_response(
+    /// Middleware for the password-taking Yggdrasil `authserver` endpoints.
+    pub fn yggdrasil_auth(&self) -> IpRateLimitMiddleware {
+        self.middleware(&self.yggdrasil_auth)
+    }
+
+    /// Middleware for anonymous site reads.
+    pub fn public(&self) -> IpRateLimitMiddleware {
+        self.middleware(&self.public)
+    }
+
+    /// Middleware for the session-authenticated site API, `/admin` included.
+    pub fn api(&self) -> IpRateLimitMiddleware {
+        self.middleware(&self.api)
+    }
+
+    /// Middleware for the token-authenticated Yggdrasil texture upload and
+    /// delete endpoints.
+    pub fn yggdrasil_api(&self) -> IpRateLimitMiddleware {
+        self.middleware(&self.yggdrasil_api)
+    }
+
+    fn middleware(
         &self,
-        negative: &NotUntil<QuantaInstant>,
-        _response: HttpResponseBuilder,
-    ) -> HttpResponse {
-        let wait_time = aster_forge_middleware::actix::rate_limit::retry_after_seconds(negative);
-        let msg = format!("Too Many Requests, retry after {wait_time}s");
-        HttpResponse::TooManyRequests()
-            .insert_header(("Retry-After", wait_time.to_string()))
-            .json(ApiResponse::<()>::error_body(
-                AsterErrorCode::RateLimited,
-                &msg,
-                Some(true),
-            ))
+        config: &RateLimiterConfig<ClientAddressKeyExtractor>,
+    ) -> IpRateLimitMiddleware {
+        Condition::new(self.enabled, RateLimit::new(config))
     }
 }
 
-/// Builds an Actix governor config from Yggdrasil's rate-limit tier.
-#[expect(
-    clippy::expect_used,
-    reason = "actix-governor exposes fallible finish() for zero values; RateLimitTier stores both inputs as NonZero"
-)]
-pub fn build_governor(
-    tier: &RateLimitTier,
-    trusted_proxies: &[String],
-) -> GovernorConfig<AsterIpKeyExtractor, NoOpMiddleware> {
-    GovernorConfigBuilder::default()
-        .key_extractor(AsterIpKeyExtractor::new(trusted_proxies))
-        .seconds_per_request(tier.seconds_per_request.get())
-        .burst_size(tier.burst_size.get())
-        .finish()
-        .expect("non-zero rate limit tier should always build")
+/// Builds the process's one limiter on `cache`, running its GCRA startup
+/// checks once: on Redis, the server version and the eviction setting
+/// `rate_limit.redis_eviction` accepts. The checks run even with
+/// `rate_limit.enabled = false`, because the cache is shared.
+///
+/// # Errors
+///
+/// A configuration error when a check fails: the server refuses to start.
+pub async fn start_rate_limiter(
+    cache: Arc<dyn CacheBackend>,
+    rate_limit: &RateLimitConfig,
+    time_source: Arc<dyn TimeSource>,
+) -> Result<GcraLimiter> {
+    let limiter = GcraLimiter::new(cache, rate_limit.redis_eviction, time_source)
+        .await
+        .map_err(|error| {
+            AsterError::config_error(format!(
+                "the shared rate limiter cannot start (its checks run even with \
+                 [rate_limit] enabled = false): {error}"
+            ))
+        })?;
+    tracing::info!(
+        scope = limiter.scope().as_str(),
+        backend = limiter.backend_name(),
+        "rate limiting started"
+    );
+    Ok(limiter)
+}
+
+/// The rate-limit decision metrics on `recorder`'s provider, or none without
+/// one.
+///
+/// # Errors
+///
+/// The provider refused the instruments (registered twice).
+pub fn rate_limit_metrics(recorder: &SharedMetricsRecorder) -> Result<RateLimitMetrics> {
+    Ok(match recorder.provider() {
+        Some(provider) => RateLimitMetrics::new(Arc::new(
+            RateLimitClientMetrics::new(&provider)
+                .map_err(|error| AsterError::config_error(error.to_string()))?,
+        )),
+        None => RateLimitMetrics::disabled(),
+    })
+}
+
+fn rate_limit_response(
+    rejection: RateLimitRejection,
+    mut response: HttpResponseBuilder,
+) -> HttpResponse {
+    // Forge already set Retry-After; keep the envelope fields product-owned.
+    response.json(rate_limited_body(rejection.retry_after_seconds()))
+}
+
+/// A `429` in the same shape as the IP limiter's rejection, for admission
+/// checks enforced inside handlers (the per-account login backoff), so a
+/// client cannot tell which limit it hit.
+pub fn too_many_requests_response(wait_time: u64) -> HttpResponse {
+    HttpResponse::TooManyRequests()
+        .insert_header(("Retry-After", wait_time.to_string()))
+        .json(rate_limited_body(wait_time))
+}
+
+fn rate_limited_body(wait_time: u64) -> ApiResponse<()> {
+    ApiResponse::<()>::error_body(
+        AsterErrorCode::RateLimited,
+        format!("Too Many Requests, retry after {wait_time}s"),
+        Some(true),
+    )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{AsterIpKeyExtractor, build_governor};
-    use crate::api::error_code::AsterErrorCode;
-    use crate::config::RateLimitTier;
-    use actix_governor::{Governor, KeyExtractor};
-    use actix_web::{App, HttpResponse, test as actix_test, web};
-    use std::net::IpAddr;
-    use std::num::{NonZeroU32, NonZeroU64};
-
-    #[test]
-    fn empty_trusted_always_uses_peer() {
-        let ext = AsterIpKeyExtractor::new(&[]);
-        let peer: IpAddr = "1.2.3.4".parse().unwrap();
-        assert!(!ext.is_trusted(peer));
-    }
-
-    #[test]
-    fn cidr_match_trusts_proxy_and_reads_xff() {
-        let ext = AsterIpKeyExtractor::new(&["10.0.0.0/8".to_string()]);
-        assert!(ext.is_trusted("10.0.0.1".parse().unwrap()));
-        assert!(!ext.is_trusted("11.0.0.1".parse().unwrap()));
-    }
-
-    #[test]
-    fn single_ip_trusted_proxy() {
-        let ext = AsterIpKeyExtractor::new(&["192.168.1.1".to_string()]);
-        assert!(ext.is_trusted("192.168.1.1".parse().unwrap()));
-        assert!(!ext.is_trusted("192.168.1.2".parse().unwrap()));
-    }
-
-    #[actix_web::test]
-    async fn extract_uses_peer_when_request_has_no_trusted_proxy() {
-        let ext = AsterIpKeyExtractor::new(&[]);
-        let req = actix_test::TestRequest::default()
-            .peer_addr("198.51.100.10:12345".parse().unwrap())
-            .insert_header(("X-Forwarded-For", "203.0.113.10"))
-            .to_srv_request();
-
-        assert_eq!(
-            ext.extract(&req).unwrap(),
-            "198.51.100.10".parse::<IpAddr>().unwrap()
-        );
-    }
-
-    #[actix_web::test]
-    async fn extract_uses_last_untrusted_forwarded_ip_from_trusted_peer() {
-        // Forge walks X-Forwarded-For right to left and skips trusted hops, so the
-        // last untrusted hop is used as the client key instead of the spoofable
-        // leftmost entry.
-        let ext = AsterIpKeyExtractor::new(&["10.0.0.0/8".to_string()]);
-        let req = actix_test::TestRequest::default()
-            .peer_addr("10.0.0.5:12345".parse().unwrap())
-            .insert_header(("X-Forwarded-For", "203.0.113.10, 198.51.100.2"))
-            .to_srv_request();
-
-        assert_eq!(
-            ext.extract(&req).unwrap(),
-            "198.51.100.2".parse::<IpAddr>().unwrap()
-        );
-    }
-
-    #[actix_web::test]
-    async fn extract_falls_back_to_peer_for_invalid_forwarded_ip_or_missing_peer() {
-        let ext = AsterIpKeyExtractor::new(&["10.0.0.0/8".to_string()]);
-        let invalid_forwarded = actix_test::TestRequest::default()
-            .peer_addr("10.0.0.5:12345".parse().unwrap())
-            .insert_header(("X-Forwarded-For", "not-an-ip"))
-            .to_srv_request();
-        assert_eq!(
-            ext.extract(&invalid_forwarded).unwrap(),
-            "10.0.0.5".parse::<IpAddr>().unwrap()
-        );
-
-        let missing_peer = actix_test::TestRequest::default().to_srv_request();
-        assert_eq!(
-            ext.extract(&missing_peer).unwrap(),
-            "127.0.0.1".parse::<IpAddr>().unwrap()
-        );
-    }
-
-    #[actix_web::test]
-    async fn governor_uses_api_response_for_rate_limited_requests() {
-        let tier = RateLimitTier {
-            seconds_per_request: NonZeroU64::new(60).unwrap(),
-            burst_size: NonZeroU32::new(1).unwrap(),
-        };
-        let config = build_governor(&tier, &[]);
-        let app = actix_test::init_service(
-            App::new()
-                .wrap(Governor::new(&config))
-                .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
-        )
-        .await;
-
-        let first = actix_test::TestRequest::get()
-            .uri("/")
-            .peer_addr("198.51.100.20:12345".parse().unwrap())
-            .to_request();
-        assert_eq!(actix_test::call_service(&app, first).await.status(), 200);
-
-        let second = actix_test::TestRequest::get()
-            .uri("/")
-            .peer_addr("198.51.100.20:12345".parse().unwrap())
-            .to_request();
-        let response = actix_test::call_service(&app, second).await;
-        assert_eq!(response.status(), 429);
-        assert!(response.headers().contains_key("Retry-After"));
-
-        let body: serde_json::Value = actix_test::read_body_json(response).await;
-        assert_eq!(body["code"], AsterErrorCode::RateLimited.as_str());
-        assert_eq!(body["error"]["code"], AsterErrorCode::RateLimited.as_str());
-        assert_eq!(body["error"]["retryable"], true);
-        assert!(body["data"].is_null());
-    }
-}
+mod tests;

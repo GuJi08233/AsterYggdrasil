@@ -1,66 +1,20 @@
-export const DEFAULT_CSRF_COOKIE_NAME = "aster_yggdrasil_csrf";
-export const DEFAULT_CSRF_HEADER_NAME = "x-aster-yggdrasil-csrf";
-const CSRF_COOKIE_META_NAME = "asteryggdrasil-csrf-cookie-name";
-const CSRF_HEADER_META_NAME = "asteryggdrasil-csrf-header-name";
+export const CSRF_HEADER_NAME = "X-CSRF-Token";
 
-type RuntimeCsrfConfig = {
-	cookieName?: unknown;
-	headerName?: unknown;
-};
+/**
+ * The CSRF cookie's name as the server names it for this origin (the public
+ * frontend config's `csrf_cookie_name`: `__Host-` over HTTPS). Until the config
+ * is known no header is sent, and the server refuses cookie-authenticated
+ * unsafe requests.
+ */
+let csrfCookieName: string | null = null;
 
-declare global {
-	interface Window {
-		__ASTER_YGGDRASIL_CSRF__?: RuntimeCsrfConfig;
-	}
+export function setCsrfCookieName(name: string | null) {
+	csrfCookieName = name;
 }
 
-function configuredValue(value: unknown): string | null {
-	if (typeof value !== "string") {
-		return null;
-	}
-
-	const trimmed = value.trim();
-	if (
-		trimmed.length === 0 ||
-		(trimmed.startsWith("%") && trimmed.endsWith("%"))
-	) {
-		return null;
-	}
-	return trimmed;
-}
-
-function configuredMetaContent(name: string): string | null {
-	if (typeof document === "undefined") {
-		return null;
-	}
-
-	const element = document.querySelector<HTMLMetaElement>(
-		`meta[name="${name}"]`,
-	);
-	return configuredValue(element?.content);
-}
-
-function runtimeCsrfConfig(): RuntimeCsrfConfig {
-	if (typeof window === "undefined") {
-		return {};
-	}
-	return window.__ASTER_YGGDRASIL_CSRF__ ?? {};
-}
-
-export function getCsrfCookieName(): string {
-	return (
-		configuredMetaContent(CSRF_COOKIE_META_NAME) ??
-		configuredValue(runtimeCsrfConfig().cookieName) ??
-		DEFAULT_CSRF_COOKIE_NAME
-	);
-}
-
-export function getCsrfHeaderName(): string {
-	return (
-		configuredMetaContent(CSRF_HEADER_META_NAME) ??
-		configuredValue(runtimeCsrfConfig().headerName) ??
-		DEFAULT_CSRF_HEADER_NAME
-	);
+/** Whether the server has named the CSRF cookie yet (the frontend config is known). */
+export function hasCsrfCookieName(): boolean {
+	return csrfCookieName !== null;
 }
 
 export function readCookie(name: string): string | null {
@@ -83,5 +37,5 @@ export function readCookie(name: string): string | null {
 }
 
 export function getCsrfToken(): string | null {
-	return readCookie(getCsrfCookieName());
+	return csrfCookieName === null ? null : readCookie(csrfCookieName);
 }

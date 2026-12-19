@@ -6,22 +6,18 @@ import {
 	AuthFormFieldError,
 	AuthIconTextField,
 	AuthPasswordField,
-	authInputClassName,
 	authPrimaryButtonClassName,
 	authSecondaryButtonClassName,
 } from "@/components/auth/AuthFormPrimitives";
 import { CaptchaField } from "@/components/auth/CaptchaField";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
 	externalAuthKindIconPath,
 	normalizeExternalAuthIconUrl,
 } from "@/lib/externalAuthProviders";
 import { cn } from "@/lib/utils";
-import { publicPaths } from "@/routes/routePaths";
+import { publicPaths } from "@/router/routePaths";
 import type { ExternalAuthPublicProvider } from "@/types/api";
 import { PasswordStrengthMeter } from "./PasswordStrengthMeter";
 
@@ -34,23 +30,6 @@ type LoginFormField =
 	| "acceptedTerms";
 
 type LoginFormErrors = Partial<Record<LoginFormField, string>>;
-
-export type ExternalAuthRecoveryMode = "password" | "email";
-
-export type ExternalAuthRecoveryState = {
-	email: string;
-	emailError: string;
-	emailSubmitting: boolean;
-	flowToken: string;
-	mode: ExternalAuthRecoveryMode;
-	password: string;
-	passwordError: string;
-	passwordIdentifier: string;
-	passwordIdentifierError: string;
-	passwordSubmitting: boolean;
-	returnPath: string;
-	sent: boolean;
-};
 
 export type LoginFormCardProps = {
 	isRegister: boolean;
@@ -71,14 +50,15 @@ export type LoginFormCardProps = {
 	passkeySubmitting: boolean;
 	passkeySupported: boolean;
 	showPasskeyLogin: boolean;
-	showLocalForm: boolean;
-	externalAuthRecovery: ExternalAuthRecoveryState | null;
+	/** Offer "forgot password" (a reset link by mail). */
+	showPasswordReset: boolean;
 	submitDisabled: boolean;
 	submitLabel: string;
 	passwordScore: number;
 	passwordStrengthLabel: string;
-	allowLocalRegistration: boolean;
+	allowLocalRegistration?: boolean;
 	allowUserRegistration: boolean;
+	showLocalForm?: boolean;
 	captchaAnswer: string;
 	captchaImageBase64: string | null;
 	captchaLoadError: string | null;
@@ -96,17 +76,12 @@ export type LoginFormCardProps = {
 	onAcceptedTermsChange: (value: boolean) => void;
 	onPasskeyLogin: () => void;
 	onExternalLogin: (provider: ExternalAuthPublicProvider) => void;
-	onExternalAuthRecoveryBack: () => void;
-	onExternalAuthRecoveryEmailChange: (value: string) => void;
-	onExternalAuthRecoveryIdentifierChange: (value: string) => void;
-	onExternalAuthRecoveryModeChange: (value: ExternalAuthRecoveryMode) => void;
-	onExternalAuthRecoveryPasswordChange: (value: string) => void;
 	onResetAccountOptions: () => void;
 };
 
 export function LoginFormCard(props: LoginFormCardProps) {
 	const {
-		allowLocalRegistration,
+		allowLocalRegistration = true,
 		allowUserRegistration,
 		cardDescription,
 		cardTitle,
@@ -114,7 +89,7 @@ export function LoginFormCard(props: LoginFormCardProps) {
 		loading,
 		onResetAccountOptions,
 		onSubmit,
-		showLocalForm,
+		showLocalForm = true,
 		submitDisabled,
 		submitLabel,
 		usesAccountCreationForm,
@@ -126,48 +101,38 @@ export function LoginFormCard(props: LoginFormCardProps) {
 			description={cardDescription}
 		>
 			<form className="mt-7 grid gap-4" onSubmit={onSubmit} noValidate>
-				{props.externalAuthRecovery ? (
-					<ExternalAuthRecoveryPanel {...props} />
-				) : (
+				{showLocalForm ? (
 					<>
-						{showLocalForm ? (
-							<>
-								{usesAccountCreationForm ? (
-									<AccountCreationFields {...props} />
-								) : (
-									<IdentifierField {...props} />
-								)}
-								<LoginPasswordField {...props} />
-								{usesAccountCreationForm ? (
-									<RegistrationFields {...props} />
-								) : null}
-								<CaptchaPanel {...props} />
-								<Button
-									type="submit"
-									disabled={submitDisabled}
-									className={authPrimaryButtonClassName}
-								>
-									<Icon
-										name={loading ? "Spinner" : "SignIn"}
-										className={loading ? "size-4 animate-spin" : "size-4"}
-									/>
-									{submitLabel}
-								</Button>
-							</>
+						{usesAccountCreationForm ? (
+							<AccountCreationFields {...props} />
 						) : (
-							<ExternalAuthOnlyPanel {...props} />
+							<IdentifierField {...props} />
 						)}
-						<AuthAlternatives {...props} />
-						{showLocalForm &&
-						allowUserRegistration &&
-						allowLocalRegistration ? (
-							<AccountModeLink
-								isRegister={isRegister}
-								onResetAccountOptions={onResetAccountOptions}
+						<LoginPasswordField {...props} />
+						{usesAccountCreationForm ? <RegistrationFields {...props} /> : null}
+						<CaptchaPanel {...props} />
+						<Button
+							type="submit"
+							disabled={submitDisabled}
+							className={authPrimaryButtonClassName}
+						>
+							<Icon
+								name={loading ? "Spinner" : "SignIn"}
+								className={loading ? "size-4 animate-spin" : "size-4"}
 							/>
-						) : null}
+							{submitLabel}
+						</Button>
 					</>
+				) : (
+					<ExternalAuthOnlyPanel {...props} />
 				)}
+				<AuthAlternatives {...props} showLocalForm={showLocalForm} />
+				{showLocalForm && allowUserRegistration && allowLocalRegistration ? (
+					<AccountModeLink
+						isRegister={isRegister}
+						onResetAccountOptions={onResetAccountOptions}
+					/>
+				) : null}
 			</form>
 		</AuthFormCard>
 	);
@@ -260,6 +225,7 @@ function LoginPasswordField({
 	onToggleShowPassword,
 	password,
 	showPassword,
+	showPasswordReset,
 	usesAccountCreationForm,
 }: LoginFormCardProps) {
 	const { t } = useTranslation();
@@ -276,7 +242,7 @@ function LoginPasswordField({
 			maxLength={usesAccountCreationForm ? 128 : undefined}
 			showPassword={showPassword}
 			aside={
-				usesAccountCreationForm ? null : (
+				usesAccountCreationForm || !showPasswordReset ? null : (
 					<Link
 						to={publicPaths.resetPassword}
 						className="text-xs font-semibold text-emerald-700 underline-offset-4 hover:text-emerald-600 hover:underline dark:text-emerald-300 dark:hover:text-emerald-200"
@@ -408,20 +374,18 @@ function ExternalAuthOnlyPanel({
 
 function AuthAlternatives({
 	externalLoadingKey,
-	externalAuthRecovery,
 	isRegister,
 	loading,
 	onExternalLogin,
 	onPasskeyLogin,
 	passkeySubmitting,
 	passkeySupported,
+	showLocalForm = true,
 	showPasskeyLogin,
-	showLocalForm,
 	visibleProviders,
 }: LoginFormCardProps) {
 	const { t } = useTranslation();
 	if (
-		externalAuthRecovery ||
 		isRegister ||
 		!showLocalForm ||
 		(!showPasskeyLogin && visibleProviders.length === 0)
@@ -471,211 +435,6 @@ function AuthAlternatives({
 					</Button>
 				))}
 			</div>
-		</div>
-	);
-}
-
-function ExternalAuthRecoveryPanel({
-	externalAuthRecovery,
-	onExternalAuthRecoveryBack,
-	onExternalAuthRecoveryEmailChange,
-	onExternalAuthRecoveryIdentifierChange,
-	onExternalAuthRecoveryModeChange,
-	onExternalAuthRecoveryPasswordChange,
-}: LoginFormCardProps) {
-	const { t } = useTranslation();
-	if (!externalAuthRecovery) return null;
-	const busy =
-		externalAuthRecovery.emailSubmitting ||
-		externalAuthRecovery.passwordSubmitting;
-	const emailDisabled =
-		busy ||
-		!externalAuthRecovery.email.trim() ||
-		Boolean(externalAuthRecovery.emailError);
-	const passwordDisabled =
-		busy ||
-		!externalAuthRecovery.passwordIdentifier.trim() ||
-		!externalAuthRecovery.password;
-
-	return (
-		<div className="grid gap-4">
-			<div className="rounded-lg border border-emerald-900/10 bg-emerald-50/70 p-4 text-sm text-slate-700 dark:border-emerald-300/16 dark:bg-emerald-400/8 dark:text-white/78">
-				<div className="flex items-start gap-3">
-					<div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-emerald-600/12 text-emerald-700 dark:text-emerald-300">
-						<Icon
-							name={externalAuthRecovery.sent ? "Check" : "Link"}
-							className="size-4"
-						/>
-					</div>
-					<div className="min-w-0">
-						<p className="font-semibold text-slate-900 dark:text-white">
-							{externalAuthRecovery.sent
-								? t("login.externalAuthEmailSentTitle")
-								: t("login.externalAuthRecoveryTitle")}
-						</p>
-						<p className="mt-1 leading-6">
-							{externalAuthRecovery.sent
-								? t("login.externalAuthEmailSentHint")
-								: t("login.externalAuthRecoveryDescription")}
-						</p>
-					</div>
-				</div>
-			</div>
-
-			{externalAuthRecovery.sent ? null : (
-				<Tabs
-					value={externalAuthRecovery.mode}
-					onValueChange={(value) =>
-						onExternalAuthRecoveryModeChange(
-							value === "email" ? "email" : "password",
-						)
-					}
-				>
-					<TabsList className="grid h-10 grid-cols-2">
-						<TabsTrigger value="password">
-							<Icon name="Lock" className="size-4" />
-							{t("login.externalAuthPasswordTab")}
-						</TabsTrigger>
-						<TabsTrigger value="email">
-							<Icon name="EnvelopeSimple" className="size-4" />
-							{t("login.externalAuthEmailTab")}
-						</TabsTrigger>
-					</TabsList>
-
-					{externalAuthRecovery.mode === "password" ? (
-						<div className="mt-4 grid gap-4">
-							<div className="grid gap-2">
-								<Label
-									htmlFor="external-auth-password-identifier"
-									className="text-slate-700 dark:text-white/88"
-								>
-									{t("login.identifier")}
-								</Label>
-								<Input
-									id="external-auth-password-identifier"
-									value={externalAuthRecovery.passwordIdentifier}
-									onChange={(event) =>
-										onExternalAuthRecoveryIdentifierChange(
-											event.currentTarget.value,
-										)
-									}
-									autoComplete="username"
-									placeholder={t("login.identifierPlaceholder")}
-									className={authInputClassName}
-									aria-invalid={Boolean(
-										externalAuthRecovery.passwordIdentifierError,
-									)}
-								/>
-								<AuthFormFieldError
-									id="external-auth-password-identifier-error"
-									message={externalAuthRecovery.passwordIdentifierError}
-								/>
-							</div>
-							<div className="grid gap-2">
-								<Label
-									htmlFor="external-auth-password"
-									className="text-slate-700 dark:text-white/88"
-								>
-									{t("login.password")}
-								</Label>
-								<Input
-									id="external-auth-password"
-									type="password"
-									value={externalAuthRecovery.password}
-									onChange={(event) =>
-										onExternalAuthRecoveryPasswordChange(
-											event.currentTarget.value,
-										)
-									}
-									autoComplete="current-password"
-									placeholder={t("login.passwordPlaceholder")}
-									className={authInputClassName}
-									aria-invalid={Boolean(externalAuthRecovery.passwordError)}
-								/>
-								<AuthFormFieldError
-									id="external-auth-password-error"
-									message={externalAuthRecovery.passwordError}
-								/>
-							</div>
-							<Button
-								type="submit"
-								disabled={passwordDisabled}
-								className={authPrimaryButtonClassName}
-							>
-								<Icon
-									name={
-										externalAuthRecovery.passwordSubmitting ? "Spinner" : "Link"
-									}
-									className={cn(
-										"size-4",
-										externalAuthRecovery.passwordSubmitting && "animate-spin",
-									)}
-								/>
-								{externalAuthRecovery.passwordSubmitting
-									? t("login.externalAuthPasswordLinking")
-									: t("login.externalAuthPasswordSubmit")}
-							</Button>
-						</div>
-					) : (
-						<div className="mt-4 grid gap-4">
-							<div className="grid gap-2">
-								<Label
-									htmlFor="external-auth-email"
-									className="text-slate-700 dark:text-white/88"
-								>
-									{t("login.email")}
-								</Label>
-								<Input
-									id="external-auth-email"
-									type="email"
-									value={externalAuthRecovery.email}
-									onChange={(event) =>
-										onExternalAuthRecoveryEmailChange(event.currentTarget.value)
-									}
-									autoComplete="email"
-									placeholder={t("login.emailPlaceholder")}
-									className={authInputClassName}
-									aria-invalid={Boolean(externalAuthRecovery.emailError)}
-								/>
-								<AuthFormFieldError
-									id="external-auth-email-error"
-									message={externalAuthRecovery.emailError}
-								/>
-							</div>
-							<Button
-								type="submit"
-								disabled={emailDisabled}
-								className={authPrimaryButtonClassName}
-							>
-								<Icon
-									name={
-										externalAuthRecovery.emailSubmitting
-											? "Spinner"
-											: "EnvelopeSimple"
-									}
-									className={cn(
-										"size-4",
-										externalAuthRecovery.emailSubmitting && "animate-spin",
-									)}
-								/>
-								{externalAuthRecovery.emailSubmitting
-									? t("login.externalAuthEmailSending")
-									: t("login.externalAuthEmailSubmit")}
-							</Button>
-						</div>
-					)}
-				</Tabs>
-			)}
-
-			<Button
-				type="button"
-				variant="outline"
-				className={authSecondaryButtonClassName}
-				onClick={onExternalAuthRecoveryBack}
-			>
-				<Icon name="ArrowLeft" className="size-4" />
-				{t("login.backToLogin")}
-			</Button>
 		</div>
 	);
 }

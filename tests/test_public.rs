@@ -1,19 +1,25 @@
 //! Integration tests for public frontend bootstrap routes.
+#![expect(
+    clippy::indexing_slicing,
+    reason = "Test-only code: assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
 
 #[macro_use]
 mod common;
 
 use actix_web::{http::header, test};
-use aster_yggdrasil::config::{
-    definitions::{
-        AUTH_ALLOW_USER_REGISTRATION_KEY, BRANDING_DESCRIPTION_KEY, BRANDING_FAVICON_URL_KEY,
-        BRANDING_TITLE_KEY, BRANDING_WORDMARK_DARK_URL_KEY, PUBLIC_SITE_URL_KEY,
-        YGGDRASIL_ALLOW_CAPE_UPLOAD_KEY, YGGDRASIL_ALLOW_MICROSOFT_PROFILE_TEXTURE_OVERRIDE_KEY,
-        YGGDRASIL_ALLOW_PROFILE_NAME_LOGIN_KEY, YGGDRASIL_ALLOW_SKIN_UPLOAD_KEY,
-        YGGDRASIL_MAX_TEXTURE_PIXELS_KEY, YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES_KEY,
-        YGGDRASIL_PUBLIC_BASE_URL_KEY, YGGDRASIL_SERVER_NAME_KEY, YGGDRASIL_SKIN_DOMAINS_KEY,
-    },
-    yggdrasil::{DEFAULT_YGGDRASIL_MAX_TEXTURE_PIXELS, DEFAULT_YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES},
+use aster_yggdrasil::config::auth_runtime::AUTH_ALLOW_USER_REGISTRATION;
+use aster_yggdrasil::config::branding::{
+    BRANDING_DESCRIPTION, BRANDING_FAVICON_URL, BRANDING_TITLE, BRANDING_WORDMARK_DARK_URL,
+};
+use aster_yggdrasil::config::site_url::PUBLIC_SITE_URL;
+use aster_yggdrasil::config::yggdrasil::{
+    DEFAULT_YGGDRASIL_MAX_TEXTURE_PIXELS, DEFAULT_YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES,
+};
+use aster_yggdrasil::config::yggdrasil::{
+    YGGDRASIL_ALLOW_CAPE_UPLOAD, YGGDRASIL_ALLOW_PROFILE_NAME_LOGIN, YGGDRASIL_ALLOW_SKIN_UPLOAD,
+    YGGDRASIL_MAX_TEXTURE_PIXELS, YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES, YGGDRASIL_PUBLIC_BASE_URL,
+    YGGDRASIL_SERVER_NAME, YGGDRASIL_SKIN_DOMAINS,
 };
 use serde_json::Value;
 
@@ -22,7 +28,7 @@ async fn public_frontend_config_returns_default_bootstrap_config() {
     let state = common::setup().await;
     let app = create_test_app!(state);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/public/frontend-config")
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -61,10 +67,6 @@ async fn public_frontend_config_returns_default_bootstrap_config() {
     assert_eq!(body["data"]["yggdrasil"]["allow_skin_upload"], true);
     assert_eq!(body["data"]["yggdrasil"]["allow_cape_upload"], true);
     assert_eq!(
-        body["data"]["yggdrasil"]["allow_microsoft_profile_texture_override"],
-        true
-    );
-    assert_eq!(
         body["data"]["yggdrasil"]["max_texture_upload_bytes"],
         DEFAULT_YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES
     );
@@ -77,69 +79,47 @@ async fn public_frontend_config_returns_default_bootstrap_config() {
 #[actix_web::test]
 async fn public_frontend_config_uses_runtime_overrides() {
     let state = common::setup().await;
-    state.runtime_config.apply(common::system_config_model(
-        BRANDING_TITLE_KEY,
-        "Block Forge",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        BRANDING_DESCRIPTION_KEY,
+    crate::common::apply_setting(&state, BRANDING_TITLE.key(), "Block Forge");
+    crate::common::apply_setting(
+        &state,
+        BRANDING_DESCRIPTION.key(),
         "Private Minecraft identity service",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        BRANDING_FAVICON_URL_KEY,
+    );
+    crate::common::apply_setting(
+        &state,
+        BRANDING_FAVICON_URL.key(),
         "https://cdn.example.test/favicon.svg",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        BRANDING_WORDMARK_DARK_URL_KEY,
+    );
+    crate::common::apply_setting(
+        &state,
+        BRANDING_WORDMARK_DARK_URL.key(),
         "/brand/wordmark-dark.svg",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        PUBLIC_SITE_URL_KEY,
+    );
+    crate::common::apply_setting(
+        &state,
+        PUBLIC_SITE_URL.key(),
         r#"["https://panel.example.test","https://login.example.test"]"#,
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        AUTH_ALLOW_USER_REGISTRATION_KEY,
-        "false",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_SERVER_NAME_KEY,
-        "Block Forge Auth",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_SKIN_DOMAINS_KEY,
+    );
+    crate::common::apply_setting(&state, AUTH_ALLOW_USER_REGISTRATION.key(), "false");
+    crate::common::apply_setting(&state, YGGDRASIL_SERVER_NAME.key(), "Block Forge Auth");
+    crate::common::apply_setting(
+        &state,
+        YGGDRASIL_SKIN_DOMAINS.key(),
         r#"[".minecraft.net","skins.example.test"]"#,
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_PUBLIC_BASE_URL_KEY,
+    );
+    crate::common::apply_setting(
+        &state,
+        YGGDRASIL_PUBLIC_BASE_URL.key(),
         r#"["https://skins.example.test/api"]"#,
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_ALLOW_PROFILE_NAME_LOGIN_KEY,
-        "false",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_ALLOW_SKIN_UPLOAD_KEY,
-        "false",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_ALLOW_CAPE_UPLOAD_KEY,
-        "false",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_ALLOW_MICROSOFT_PROFILE_TEXTURE_OVERRIDE_KEY,
-        "false",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES_KEY,
-        "1234567",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_MAX_TEXTURE_PIXELS_KEY,
-        "4096",
-    ));
+    );
+    crate::common::apply_setting(&state, YGGDRASIL_ALLOW_PROFILE_NAME_LOGIN.key(), "false");
+    crate::common::apply_setting(&state, YGGDRASIL_ALLOW_SKIN_UPLOAD.key(), "false");
+    crate::common::apply_setting(&state, YGGDRASIL_ALLOW_CAPE_UPLOAD.key(), "false");
+    crate::common::apply_setting(&state, YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES.key(), "1234567");
+    crate::common::apply_setting(&state, YGGDRASIL_MAX_TEXTURE_PIXELS.key(), "4096");
     let app = create_test_app!(state);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/public/frontend-config")
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -177,10 +157,6 @@ async fn public_frontend_config_uses_runtime_overrides() {
     assert_eq!(body["data"]["yggdrasil"]["allow_skin_upload"], false);
     assert_eq!(body["data"]["yggdrasil"]["allow_cape_upload"], false);
     assert_eq!(
-        body["data"]["yggdrasil"]["allow_microsoft_profile_texture_override"],
-        false
-    );
-    assert_eq!(
         body["data"]["yggdrasil"]["max_texture_upload_bytes"],
         1_234_567
     );
@@ -190,17 +166,11 @@ async fn public_frontend_config_uses_runtime_overrides() {
 #[actix_web::test]
 async fn public_frontend_config_exposes_minimum_positive_texture_limits() {
     let state = common::setup().await;
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES_KEY,
-        "1",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_MAX_TEXTURE_PIXELS_KEY,
-        "1",
-    ));
+    crate::common::apply_setting(&state, YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES.key(), "1");
+    crate::common::apply_setting(&state, YGGDRASIL_MAX_TEXTURE_PIXELS.key(), "1");
     let app = create_test_app!(state);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/public/frontend-config")
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -214,17 +184,11 @@ async fn public_frontend_config_exposes_minimum_positive_texture_limits() {
 #[actix_web::test]
 async fn public_frontend_config_falls_back_for_invalid_texture_limits() {
     let state = common::setup().await;
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES_KEY,
-        "0",
-    ));
-    state.runtime_config.apply(common::system_config_model(
-        YGGDRASIL_MAX_TEXTURE_PIXELS_KEY,
-        "not-a-number",
-    ));
+    crate::common::apply_setting(&state, YGGDRASIL_MAX_TEXTURE_UPLOAD_BYTES.key(), "0");
+    crate::common::apply_setting(&state, YGGDRASIL_MAX_TEXTURE_PIXELS.key(), "not-a-number");
     let app = create_test_app!(state);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/public/frontend-config")
         .to_request();
     let resp = test::call_service(&app, req).await;

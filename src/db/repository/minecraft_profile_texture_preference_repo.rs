@@ -7,18 +7,23 @@ use crate::errors::{AsterError, MapAsterErr, Result};
 use crate::types::yggdrasil::MinecraftTextureType;
 use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
 
+/// Input for upserting a profile's saved local texture preset for one slot.
 #[derive(Debug, Clone)]
 pub struct UpsertMinecraftProfileTexturePreference {
+    /// Target Minecraft profile id.
     pub profile_id: i64,
+    /// Texture slot type (`skin` or `cape`).
     pub texture_type: MinecraftTextureType,
+    /// Saved local texture id.
     pub texture_id: i64,
 }
 
+/// Inserts or updates a profile's local texture preference for `input.texture_type`.
 pub async fn upsert<C: ConnectionTrait>(
     db: &C,
     input: UpsertMinecraftProfileTexturePreference,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<minecraft_profile_texture_preference::Model> {
-    let now = chrono::Utc::now();
     let preference = if let Some(existing) =
         find_by_profile_and_type(db, input.profile_id, input.texture_type).await?
     {
@@ -45,6 +50,7 @@ pub async fn upsert<C: ConnectionTrait>(
     Ok(preference)
 }
 
+/// Finds a profile's saved local texture preference for `texture_type`, if any.
 pub async fn find_by_profile_and_type<C: ConnectionTrait>(
     db: &C,
     profile_id: i64,

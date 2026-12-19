@@ -5,7 +5,7 @@ import {
 	waitFor,
 	within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import PublicTextureDetailPage from "@/pages/PublicTextureDetailPage";
 import { ApiError } from "@/services/http";
@@ -165,6 +165,11 @@ function copiedTexture(
 	};
 }
 
+function LoginProbe() {
+	const location = useLocation();
+	return <div data-testid="login-probe">{location.search}</div>;
+}
+
 async function renderPage(path = "/textures/21") {
 	render(
 		<MemoryRouter initialEntries={[path]}>
@@ -173,6 +178,7 @@ async function renderPage(path = "/textures/21") {
 					path="/textures/:textureId"
 					element={<PublicTextureDetailPage />}
 				/>
+				<Route path="/app/login" element={<LoginProbe />} />
 			</Routes>
 		</MemoryRouter>,
 	);
@@ -309,8 +315,9 @@ describe("PublicTextureDetailPage", () => {
 		).toHaveValue("Shared Slim");
 	});
 
-	it("requires sign-in before reporting a texture", async () => {
-		await renderPage();
+	it("requires sign-in before reporting a texture and comes back after it", async () => {
+		await renderPage("/textures/21?from=card");
+		await screen.findByRole("heading", { name: "Shared Slim" });
 
 		fireEvent.click(
 			screen.getByRole("button", { name: "library.reportAction" }),
@@ -320,6 +327,9 @@ describe("PublicTextureDetailPage", () => {
 		expect(
 			screen.queryByText("library.reportDialogTitle"),
 		).not.toBeInTheDocument();
+		expect(await screen.findByTestId("login-probe")).toHaveTextContent(
+			`?next=${encodeURIComponent("/textures/21?from=card")}`,
+		);
 	});
 
 	it("submits a texture report for signed-in users", async () => {
@@ -327,10 +337,10 @@ describe("PublicTextureDetailPage", () => {
 			id: 7,
 			username: "alex",
 			email: "alex@example.com",
-			email_verified: true,
+			email_change_pending: false,
+			email_standing: "proven",
 			must_change_password: false,
 			operator_scopes: [],
-			pending_email: null,
 			profile: {
 				display_name: null,
 				avatar: {

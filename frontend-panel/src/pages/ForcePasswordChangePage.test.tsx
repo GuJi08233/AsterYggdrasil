@@ -28,10 +28,10 @@ vi.mock("sonner", () => ({
 
 const forcedUser: AuthUserInfo = {
 	email: "alex@example.com",
-	email_verified: true,
+	email_change_pending: false,
+	email_standing: "proven",
 	id: 7,
 	must_change_password: true,
-	pending_email: null,
 	profile: {
 		avatar: { source: "none", url_1024: null, url_512: null, version: 0 },
 		display_name: "Alex",
@@ -41,17 +41,17 @@ const forcedUser: AuthUserInfo = {
 	username: "alex",
 };
 
-function renderPage(initialEntry = "/force-password-change") {
+function renderPage(initialEntry = "/app/force-password-change") {
 	return render(
 		<MemoryRouter initialEntries={[initialEntry]}>
 			<LocationProbe />
 			<Routes>
 				<Route
-					path="/force-password-change"
+					path="/app/force-password-change"
 					element={<ForcePasswordChangePage />}
 				/>
-				<Route path="/login" element={<div>login route</div>} />
-				<Route path="/account" element={<div>account route</div>} />
+				<Route path="/app/login" element={<div>login route</div>} />
+				<Route path="/app/account" element={<div>account route</div>} />
 			</Routes>
 		</MemoryRouter>,
 	);
@@ -129,7 +129,9 @@ describe("ForcePasswordChangePage", () => {
 			target: { value: "short" },
 		});
 		expect(
-			screen.getByText("Password must be 8-128 characters."),
+			screen.getByText(
+				"Password must be 8-128 printable ASCII characters (letters, digits, spaces and symbols).",
+			),
 		).toBeInTheDocument();
 		expect(submit).toBeDisabled();
 
@@ -173,7 +175,7 @@ describe("ForcePasswordChangePage", () => {
 	it("shows and clears external auth redirect toast on the forced password change page", async () => {
 		setAuthState(forcedUser);
 		renderPage(
-			"/force-password-change?auth_redirect=external_auth_linked&kept=1#required",
+			"/app/force-password-change?auth_redirect=external_auth_linked&kept=1#required",
 		);
 
 		expect(await screen.findByText("Change password")).toBeInTheDocument();
@@ -181,7 +183,7 @@ describe("ForcePasswordChangePage", () => {
 			expect(toastMock.success).toHaveBeenCalledWith("External account linked"),
 		);
 		expect(screen.getByTestId("location")).toHaveTextContent(
-			"/force-password-change?kept=1#required",
+			"/app/force-password-change?kept=1#required",
 		);
 	});
 
@@ -209,6 +211,28 @@ describe("ForcePasswordChangePage", () => {
 		expect(authServiceMock.me).toHaveBeenCalled();
 		expect(toastMock.success).toHaveBeenCalledWith("Password changed");
 		expect(await screen.findByText("account route")).toBeInTheDocument();
+	});
+
+	it("changes the password with the current password alone, never asking to confirm it's you", async () => {
+		setAuthState(forcedUser);
+		renderPage();
+
+		fireEvent.change(await screen.findByLabelText("Current password"), {
+			target: { value: "old-password" },
+		});
+		fireEvent.change(screen.getByLabelText("New password"), {
+			target: { value: "new-password" },
+		});
+		fireEvent.change(screen.getByLabelText("Confirm password"), {
+			target: { value: "new-password" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+
+		expect(await screen.findByText("account route")).toBeInTheDocument();
+		expect(authServiceMock.changePassword).toHaveBeenCalledTimes(1);
+		expect(
+			screen.queryByRole("dialog", { name: "Confirm it's you" }),
+		).not.toBeInTheDocument();
 	});
 
 	it("logs out from the forced password change page", async () => {

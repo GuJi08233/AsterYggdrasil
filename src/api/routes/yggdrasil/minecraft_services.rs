@@ -1,8 +1,7 @@
 use actix_web::{HttpRequest, HttpResponse, web};
 
-use crate::config::yggdrasil::RuntimeYggdrasilPolicy;
 use crate::runtime::AppState;
-use crate::services::yggdrasil_service::{self, YggdrasilError, YggdrasilErrorKind};
+use crate::services::yggdrasil::session_flow::{self, YggdrasilError, YggdrasilErrorKind};
 
 use super::yggdrasil_error_response;
 
@@ -12,16 +11,16 @@ use super::yggdrasil_error_response;
     tag = "yggdrasil",
     operation_id = "minecraft_services_player_certificates",
     responses(
-        (status = 200, description = "Minecraft services profile key certificate", body = crate::api::dto::yggdrasil::MinecraftServicesCertificateResp),
-        (status = 401, description = "Missing or invalid bearer token", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
-        (status = 404, description = "Profile key support is disabled", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
+        (status = 200, description = "Minecraft services profile key certificate", body = aster_yggdrasil_protocol::MinecraftServicesCertificateResp),
+        (status = 401, description = "Missing or invalid bearer token", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
+        (status = 404, description = "Profile key support is disabled", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
     ),
     security(("bearer" = [])),
 )]
 pub async fn player_certificates(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
     const PATH: &str = "/player/certificates";
     tracing::debug!("received minecraft services player certificates request");
-    let policy = RuntimeYggdrasilPolicy::from_runtime_config(state.runtime_config());
+    let policy = state.runtime_config().yggdrasil();
     if !policy.enable_profile_key {
         tracing::debug!(
             "minecraft services player certificates rejected because profile key is disabled"
@@ -29,12 +28,12 @@ pub async fn player_certificates(state: web::Data<AppState>, req: HttpRequest) -
         return minecraft_services_not_found(PATH);
     }
 
-    let Some(access_token) = crate::api::request_auth::bearer_token(&req) else {
+    let Some(access_token) = crate::services::auth::request::bearer_token(&req) else {
         tracing::debug!("minecraft services player certificates rejected missing bearer token");
         return minecraft_services_unauthorized(PATH);
     };
 
-    match yggdrasil_service::profile_key_certificate(state.get_ref(), &access_token).await {
+    match session_flow::profile_key_certificate(state.get_ref(), &access_token).await {
         Ok(response) => {
             tracing::debug!("minecraft services player certificates request completed");
             HttpResponse::Ok().json(response)
@@ -49,9 +48,9 @@ pub async fn player_certificates(state: web::Data<AppState>, req: HttpRequest) -
     tag = "yggdrasil",
     operation_id = "minecraft_services_privileges",
     responses(
-        (status = 200, description = "Minecraft services privileges policy", body = crate::api::dto::yggdrasil::MinecraftServicesPrivilegesResp),
-        (status = 401, description = "Missing or invalid bearer token", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
-        (status = 404, description = "Minecraft services anti-feature policy support is disabled", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
+        (status = 200, description = "Minecraft services privileges policy", body = aster_yggdrasil_protocol::MinecraftServicesPrivilegesResp),
+        (status = 401, description = "Missing or invalid bearer token", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
+        (status = 404, description = "Minecraft services anti-feature policy support is disabled", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
     ),
     security(("bearer" = [])),
 )]
@@ -65,7 +64,7 @@ pub async fn privileges(state: web::Data<AppState>, req: HttpRequest) -> HttpRes
         return minecraft_services_unauthorized(PATH);
     };
 
-    match yggdrasil_service::minecraft_services_privileges(state.get_ref(), &access_token).await {
+    match session_flow::minecraft_services_privileges(state.get_ref(), &access_token).await {
         Ok(response) => HttpResponse::Ok().json(response),
         Err(error) => minecraft_services_error_response(error, PATH),
     }
@@ -77,9 +76,9 @@ pub async fn privileges(state: web::Data<AppState>, req: HttpRequest) -> HttpRes
     tag = "yggdrasil",
     operation_id = "minecraft_services_player_attributes",
     responses(
-        (status = 200, description = "Minecraft services player attributes policy", body = crate::api::dto::yggdrasil::MinecraftServicesPlayerAttributesResp),
-        (status = 401, description = "Missing or invalid bearer token", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
-        (status = 404, description = "Minecraft services anti-feature policy support is disabled", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
+        (status = 200, description = "Minecraft services player attributes policy", body = aster_yggdrasil_protocol::MinecraftServicesPlayerAttributesResp),
+        (status = 401, description = "Missing or invalid bearer token", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
+        (status = 404, description = "Minecraft services anti-feature policy support is disabled", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
     ),
     security(("bearer" = [])),
 )]
@@ -94,9 +93,7 @@ pub async fn player_attributes(state: web::Data<AppState>, req: HttpRequest) -> 
         return minecraft_services_unauthorized(PATH);
     };
 
-    match yggdrasil_service::minecraft_services_player_attributes(state.get_ref(), &access_token)
-        .await
-    {
+    match session_flow::minecraft_services_player_attributes(state.get_ref(), &access_token).await {
         Ok(response) => HttpResponse::Ok().json(response),
         Err(error) => minecraft_services_error_response(error, PATH),
     }
@@ -108,9 +105,9 @@ pub async fn player_attributes(state: web::Data<AppState>, req: HttpRequest) -> 
     tag = "yggdrasil",
     operation_id = "minecraft_services_privacy_blocklist",
     responses(
-        (status = 200, description = "Minecraft services privacy blocklist", body = crate::api::dto::yggdrasil::MinecraftServicesPrivacyBlocklistResp),
-        (status = 401, description = "Missing or invalid bearer token", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
-        (status = 404, description = "Minecraft services anti-feature policy support is disabled", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
+        (status = 200, description = "Minecraft services privacy blocklist", body = aster_yggdrasil_protocol::MinecraftServicesPrivacyBlocklistResp),
+        (status = 401, description = "Missing or invalid bearer token", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
+        (status = 404, description = "Minecraft services anti-feature policy support is disabled", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
     ),
     security(("bearer" = [])),
 )]
@@ -125,9 +122,7 @@ pub async fn privacy_blocklist(state: web::Data<AppState>, req: HttpRequest) -> 
         return minecraft_services_unauthorized(PATH);
     };
 
-    match yggdrasil_service::minecraft_services_privacy_blocklist(state.get_ref(), &access_token)
-        .await
-    {
+    match session_flow::minecraft_services_privacy_blocklist(state.get_ref(), &access_token).await {
         Ok(response) => HttpResponse::Ok().json(response),
         Err(error) => minecraft_services_error_response(error, PATH),
     }
@@ -139,7 +134,7 @@ pub async fn privacy_blocklist(state: web::Data<AppState>, req: HttpRequest) -> 
     tag = "yggdrasil",
     operation_id = "minecraft_services_blocked_servers",
     responses(
-        (status = 404, description = "Empty blocked server list or disabled anti-feature policy support", body = crate::api::dto::yggdrasil::MinecraftServicesPathError),
+        (status = 404, description = "Empty blocked server list or disabled anti-feature policy support", body = aster_yggdrasil_protocol::MinecraftServicesPathError),
     ),
 )]
 pub async fn blocked_servers() -> HttpResponse {
@@ -147,11 +142,14 @@ pub async fn blocked_servers() -> HttpResponse {
 }
 
 fn anti_features_enabled(state: &AppState) -> bool {
-    RuntimeYggdrasilPolicy::from_runtime_config(state.runtime_config()).enable_mojang_anti_features
+    state
+        .runtime_config()
+        .yggdrasil()
+        .enable_mojang_anti_features
 }
 
 fn bearer_token_or_unauthorized(req: &HttpRequest, context: &str) -> Option<String> {
-    let Some(access_token) = crate::api::request_auth::bearer_token(req) else {
+    let Some(access_token) = crate::services::auth::request::bearer_token(req) else {
         tracing::debug!("{context} rejected missing bearer token");
         return None;
     };
@@ -171,7 +169,7 @@ fn minecraft_services_error_response(error: YggdrasilError, path: &'static str) 
 }
 
 fn minecraft_services_unauthorized(path: &'static str) -> HttpResponse {
-    HttpResponse::Unauthorized().json(crate::api::dto::yggdrasil::MinecraftServicesPathError {
+    HttpResponse::Unauthorized().json(aster_yggdrasil_protocol::MinecraftServicesPathError {
         path: path.to_string(),
     })
 }
@@ -179,7 +177,7 @@ fn minecraft_services_unauthorized(path: &'static str) -> HttpResponse {
 pub fn minecraft_services_not_found(path: &str) -> HttpResponse {
     HttpResponse::NotFound()
         .insert_header(("Cache-Control", "no-store"))
-        .json(crate::api::dto::yggdrasil::MinecraftServicesPathError {
+        .json(aster_yggdrasil_protocol::MinecraftServicesPathError {
             path: path.to_string(),
         })
 }

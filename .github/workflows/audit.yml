@@ -1,46 +1,46 @@
 name: Security Audit
 
 on:
-  schedule:
-    # 每天 09:17 UTC（北京时间 17:17）
-    - cron: '17 9 * * *'
   push:
+    branches:
+      - master
     paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/audit.toml'
-      - 'frontend-panel/package.json'
-      - 'frontend-panel/bun.lock'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'deny.toml'
       - '.github/workflows/audit.yml'
-    branches: [master]
   pull_request:
     paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/audit.toml'
-      - 'frontend-panel/package.json'
-      - 'frontend-panel/bun.lock'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'deny.toml'
       - '.github/workflows/audit.yml'
-    branches: [master, develop]
+  schedule:
+    # 每周一 09:17 UTC（北京时间 17:17）
+    - cron: '17 9 * * 1'
   workflow_dispatch: # 支持手动触发
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
-  rust-audit:
-    name: Rust dependency audit
+  rust-deny:
+    name: Rust dependency check (cargo-deny)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.0
 
-      - name: Run cargo audit
-        # 已确认不可达或上游无修复的传递依赖记录在 .cargo/audit.toml 的 ignore 中
-        run: cargo audit
+      - name: Run cargo deny
+        run: cargo deny check
 
   frontend-audit:
     name: Frontend dependency audit
@@ -57,6 +57,4 @@ jobs:
 
       - name: Run audit
         working-directory: frontend-panel
-        # GHSA-vfj7-8cjw-p6xm: braces 3.0.3 是上游最新版，无可用修复；
-        # 只存在于 shadcn CLI 的 fast-glob > micromatch 传递链，不进生产 bundle。
-        run: bun audit --audit-level=high --ignore=GHSA-vfj7-8cjw-p6xm
+        run: bun audit --audit-level=high

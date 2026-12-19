@@ -1,15 +1,17 @@
 //! Repository helpers for passkey credentials.
 
 use crate::errors::{AsterError, Result};
-use aster_forge_api::CursorSlice;
+
+use aster_forge_api::{CursorPage, DateTimeIdCursor, PageLimit};
 use aster_yggdrasil_model::entities::passkey::{self, Entity as Passkey};
 use aster_yggdrasil_model::types::passkey::StoredPasskeyCredential;
 use chrono::Utc;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, sea_query::Expr,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, sea_query::Expr,
 };
 
+/// Lists all passkeys registered by a user, most recently used first, then newest created.
 pub async fn list_for_user(db: &DatabaseConnection, user_id: i64) -> Result<Vec<passkey::Model>> {
     Passkey::find()
         .filter(passkey::Column::UserId.eq(user_id))
@@ -20,13 +22,17 @@ pub async fn list_for_user(db: &DatabaseConnection, user_id: i64) -> Result<Vec<
         .map_err(AsterError::from)
 }
 
+/// Paginates a user's passkeys using a keyset cursor over `(created_at, id)`, newest first.
+///
+/// `limit` is the page size; `after` is the cursor of the last item of the previous page.
+/// The returned [`CursorPage`] carries the user's total passkey count and the next page's cursor,
+/// which is absent on the last page.
 pub async fn list_for_user_cursor(
     db: &DatabaseConnection,
     user_id: i64,
-    limit: u64,
+    limit: PageLimit,
     after: Option<(chrono::DateTime<Utc>, i64)>,
-) -> Result<CursorSlice<passkey::Model>> {
-    let limit = limit.clamp(1, 100);
+) -> Result<CursorPage<passkey::Model, DateTimeIdCursor>> {
     let mut query = Passkey::find().filter(passkey::Column::UserId.eq(user_id));
     let total = query.clone().count(db).await.map_err(AsterError::from)?;
     if let Some((created_at, id)) = after {
@@ -43,15 +49,31 @@ pub async fn list_for_user_cursor(
     let items = query
         .order_by_desc(passkey::Column::CreatedAt)
         .order_by_desc(passkey::Column::Id)
-        .limit(limit.saturating_add(1))
+        .limit(limit.overfetch())
         .all(db)
         .await
         .map_err(AsterError::from)?;
-    Ok(CursorSlice::from_overfetch(items, total, limit)?)
+    Ok(CursorPage::from_overfetch(items, total, limit, |last| {
+        DateTimeIdCursor {
+            value: last.created_at,
+            id: last.id,
+        }
+    }))
 }
 
-pub async fn find_by_id_for_user(
-    db: &DatabaseConnection,
+/// Loads a passkey by id; `None` once it was removed.
+pub async fn find_by_id<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<passkey::Model>> {
+    Passkey::find_by_id(id)
+        .one(db)
+        .await
+        .map_err(AsterError::from)
+}
+
+/// Loads a passkey by id, scoped to its owner.
+///
+/// Returns `None` when the passkey does not exist or belongs to a different user.
+pub async fn find_by_id_for_user<C: ConnectionTrait>(
+    db: &C,
     id: i64,
     user_id: i64,
 ) -> Result<Option<passkey::Model>> {
@@ -63,8 +85,11 @@ pub async fn find_by_id_for_user(
         .map_err(AsterError::from)
 }
 
-pub async fn find_by_credential_id(
-    db: &DatabaseConnection,
+/// Loads a passkey by its WebAuthn credential id during authentication.
+///
+/// Returns `None` when no credential with that id is registered.
+pub async fn find_by_credential_id<C: ConnectionTrait>(
+    db: &C,
     credential_id: &str,
 ) -> Result<Option<passkey::Model>> {
     Passkey::find()
@@ -74,6 +99,10 @@ pub async fn find_by_credential_id(
         .map_err(AsterError::from)
 }
 
+/// Loads a passkey matching both the WebAuthn user handle and credential id.
+///
+/// Returns `None` on any mismatch; used to detect credentials registered to a different
+/// account than the one being asserted.
 pub async fn find_by_user_handle_and_credential_id(
     db: &DatabaseConnection,
     user_handle: &str,
@@ -87,6 +116,7 @@ pub async fn find_by_user_handle_and_credential_id(
         .map_err(AsterError::from)
 }
 
+/// Reports whether any passkey is registered under the WebAuthn user handle.
 pub async fn user_handle_exists(db: &DatabaseConnection, user_handle: &str) -> Result<bool> {
     let found = Passkey::find()
         .select_only()
@@ -99,15 +129,19 @@ pub async fn user_handle_exists(db: &DatabaseConnection, user_handle: &str) -> R
     Ok(found.is_some())
 }
 
+/// Renames a passkey owned by `user_id`, stamping `updated_at`.
+///
+/// Returns `false` when the passkey does not exist or belongs to a different user.
 pub async fn update_name_for_user(
     db: &DatabaseConnection,
     id: i64,
     user_id: i64,
     name: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
     let result = Passkey::update_many()
         .col_expr(passkey::Column::Name, Expr::value(name.to_string()))
-        .col_expr(passkey::Column::UpdatedAt, Expr::value(Utc::now()))
+        .col_expr(passkey::Column::UpdatedAt, Expr::value(now))
         .filter(passkey::Column::Id.eq(id))
         .filter(passkey::Column::UserId.eq(user_id))
         .exec(db)
@@ -116,6 +150,11 @@ pub async fn update_name_for_user(
     Ok(result.rows_affected == 1)
 }
 
+/// Persists the authenticator state observed after a successful WebAuthn assertion.
+///
+/// Stores the returned credential bytes, backup flags, and monotonic sign count, and stamps
+/// `last_used_at`. Rejects a negative sign count as a validation error. Returns `false` when
+/// the passkey row no longer exists.
 pub async fn update_credential_after_auth(
     db: &DatabaseConnection,
     id: i64,
@@ -148,6 +187,9 @@ pub async fn update_credential_after_auth(
     Ok(result.rows_affected == 1)
 }
 
+/// Stamps `last_used_at` on a passkey without touching credential state.
+///
+/// Returns `false` when the passkey row no longer exists.
 pub async fn touch_last_used(
     db: &DatabaseConnection,
     id: i64,
@@ -163,6 +205,9 @@ pub async fn touch_last_used(
     Ok(result.rows_affected == 1)
 }
 
+/// Deletes a passkey owned by `user_id`.
+///
+/// Returns `false` when the passkey does not exist or belongs to a different user.
 pub async fn delete_for_user(db: &DatabaseConnection, id: i64, user_id: i64) -> Result<bool> {
     let result = Passkey::delete_many()
         .filter(passkey::Column::Id.eq(id))
@@ -171,4 +216,19 @@ pub async fn delete_for_user(db: &DatabaseConnection, id: i64, user_id: i64) -> 
         .await
         .map_err(AsterError::from)?;
     Ok(result.rows_affected == 1)
+}
+
+/// Deletes every passkey of `user_id`, in the account's transaction (after Forge's lock of the
+/// account): a reset of an unproven account removes what signs in without a password. Returns
+/// how many were deleted.
+pub async fn delete_all_for_user_in<T: aster_forge_db::transaction::InTransaction>(
+    txn: &T,
+    user_id: i64,
+) -> Result<u64> {
+    let result = Passkey::delete_many()
+        .filter(passkey::Column::UserId.eq(user_id))
+        .exec(txn)
+        .await
+        .map_err(AsterError::from)?;
+    Ok(result.rows_affected)
 }

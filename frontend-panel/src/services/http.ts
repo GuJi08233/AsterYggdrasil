@@ -6,12 +6,9 @@ import type {
 } from "axios";
 import axios, { AxiosHeaders } from "axios";
 import { config } from "@/config/app";
-import {
-	isCrossTabRefreshAuthFailure,
-	runWithCrossTabRefreshLock,
-} from "@/lib/crossTabRefresh";
-import type { ApiErrorInfo, ApiResponse, AsterErrorCode } from "@/types/api";
-import { getCsrfHeaderName, getCsrfToken } from "./csrf";
+import { skipTokenRefreshApiPaths } from "@/router/routePaths";
+import type { ApiResponse, AsterErrorCode } from "@/types/api";
+import { CSRF_HEADER_NAME, getCsrfToken, hasCsrfCookieName } from "./csrf";
 
 type FrontendTransportErrorCode = "network_error" | "request_timeout";
 export type ApiClientErrorCode = AsterErrorCode | FrontendTransportErrorCode;
@@ -33,27 +30,27 @@ const rootClient: AxiosInstance = axios.create({
 export type ApiRequestConfig = Pick<
 	AxiosRequestConfig,
 	"data" | "headers" | "params" | "signal"
-> & {
-	skipAuthRefresh?: boolean;
-};
+>;
 
 type RetriableRequestConfig = InternalAxiosRequestConfig & {
 	_retry?: boolean;
-	skipAuthRefresh?: boolean;
 };
 
 export class ApiError extends Error {
 	code: ApiClientErrorCode;
 	retryable?: boolean;
+	/** Seconds the server asked to wait (`Retry-After`), when it named any. */
+	retryAfterSeconds?: number;
 
 	constructor(
 		code: ApiClientErrorCode,
 		message: string,
-		details: Pick<ApiErrorInfo, "retryable"> = {},
+		details: { retryable?: boolean; retryAfterSeconds?: number } = {},
 	) {
 		super(message);
 		this.code = code;
 		this.retryable = details.retryable ?? undefined;
+		this.retryAfterSeconds = details.retryAfterSeconds ?? undefined;
 	}
 }
 
@@ -62,9 +59,7 @@ function isApiEnvelope(value: unknown): value is ApiResponse<unknown> {
 	return "code" in value && "msg" in value;
 }
 
-function normalizeApiErrorInfo(
-	value: unknown,
-): Pick<ApiErrorInfo, "retryable"> {
+function normalizeApiErrorInfo(value: unknown): { retryable?: boolean } {
 	if (typeof value !== "object" || value === null) return {};
 	const retryable = "retryable" in value ? value.retryable : undefined;
 	return typeof retryable === "boolean" ? { retryable } : {};
@@ -100,14 +95,65 @@ function extractApiError(error: unknown): ApiError | null {
 	return new ApiError(
 		data.code as AsterErrorCode,
 		data.msg || "API request failed",
-		normalizeApiErrorInfo(data.error),
+		{
+			...normalizeApiErrorInfo(data.error),
+			retryAfterSeconds: retryAfterSeconds(response),
+		},
 	);
+}
+
+/** The whole seconds of a response's `Retry-After`; an HTTP date is not read. */
+function retryAfterSeconds(response: object | null): number | undefined {
+	const headers = response && "headers" in response ? response.headers : null;
+	if (typeof headers !== "object" || headers === null) return undefined;
+	const value = (headers as Record<string, unknown>)["retry-after"];
+	if (typeof value !== "string" || !/^\d+$/.test(value.trim())) {
+		return undefined;
+	}
+	const seconds = Number.parseInt(value, 10);
+	return seconds > 0 ? seconds : undefined;
 }
 
 export function isApiConnectionError(error: unknown): boolean {
 	return (
 		error instanceof ApiError &&
 		(error.code === "network_error" || error.code === "request_timeout")
+	);
+}
+
+/**
+ * The single transport-level classification of raw (non-ApiError) failures.
+ * Both the ApiError extraction in this module and the user-facing message
+ * chain in useApiError.ts consume this; there must be no second copy of the
+ * timeout/network heuristics.
+ */
+export function transportErrorKind(
+	error: unknown,
+): FrontendTransportErrorCode | null {
+	if (typeof error !== "object" || error === null) {
+		return null;
+	}
+	if (isRequestCanceled(error)) {
+		return null;
+	}
+	if (isRequestTimeout(error)) {
+		return "request_timeout";
+	}
+	if (isNetworkError(error)) {
+		return "network_error";
+	}
+	return null;
+}
+
+/**
+ * A failure worth retrying with the same credentials: the server was not
+ * reached, or it answered with a retryable error (rate limited, temporarily
+ * unavailable). Anything else is a definitive answer.
+ */
+export function isTransientApiFailure(error: unknown) {
+	return (
+		isApiConnectionError(error) ||
+		(error instanceof ApiError && error.retryable === true)
 	);
 }
 
@@ -170,26 +216,26 @@ function isNetworkError(error: object): boolean {
 	);
 }
 
-const SKIP_REFRESH_PATHS = [
-	"/auth/refresh",
-	"/auth/login",
-	"/auth/register",
-	"/auth/logout",
-	"/auth/check",
-	"/auth/setup",
-	"/auth/passkeys/login/start",
-	"/auth/passkeys/login/finish",
-	"/auth/external-auth/providers",
-];
-
 function shouldSkipRefresh(url: string) {
-	const pathname = url.split("?")[0] ?? url;
-	return SKIP_REFRESH_PATHS.some((path) => pathname.endsWith(path));
+	return skipTokenRefreshApiPaths.some((path) => url.endsWith(path));
 }
 
 function isUnsafeMethod(method?: string) {
 	return !["get", "head", "options", "trace"].includes(
 		(method ?? "get").toLowerCase(),
+	);
+}
+
+function hasHeader(
+	headers: InternalAxiosRequestConfig["headers"],
+	name: string,
+): boolean {
+	if (!headers) return false;
+	if ("get" in headers && typeof headers.get === "function") {
+		return headers.get(name) != null;
+	}
+	return Object.keys(headers).some(
+		(key) => key.toLowerCase() === name.toLowerCase(),
 	);
 }
 
@@ -291,11 +337,23 @@ function createApi(axiosClient: AxiosInstance) {
 	};
 }
 
-function attachCsrfHeader(request: InternalAxiosRequestConfig) {
+async function attachCsrfHeader(request: InternalAxiosRequestConfig) {
+	if (!isUnsafeMethod(request.method)) return request;
+	// The CSRF cookie's name comes only from the frontend config, which loads
+	// next to the session bootstrap: an unsafe request (a refresh included)
+	// waits for it instead of going out without the header and being refused.
+	if (!hasCsrfCookieName()) {
+		const { useFrontendConfigStore } = await import(
+			"@/stores/frontendConfigStore"
+		);
+		await useFrontendConfigStore.getState().load();
+	}
 	const csrfToken = getCsrfToken();
-	if (!csrfToken || !isUnsafeMethod(request.method)) return request;
-	const csrfHeaderName = getCsrfHeaderName();
-	setHeader(request, csrfHeaderName, csrfToken);
+	if (!csrfToken) return request;
+	const csrfHeaderName = CSRF_HEADER_NAME;
+	if (!hasHeader(request.headers, csrfHeaderName)) {
+		setHeader(request, csrfHeaderName, csrfToken);
+	}
 	return request;
 }
 
@@ -312,14 +370,6 @@ rootClient.interceptors.request.use(prepareRequest);
 let isRefreshing = false;
 let refreshPromise: Promise<void> | null = null;
 
-function isTransientPeerRefreshError(error: unknown): boolean {
-	return (
-		error instanceof Error &&
-		(error.name === "PeerRefreshFailedError" ||
-			error.name === "PeerRefreshTimedOutError")
-	);
-}
-
 client.interceptors.response.use(
 	(response) => response,
 	async (error) => {
@@ -334,7 +384,6 @@ client.interceptors.response.use(
 			error.response?.status === 401 &&
 			original &&
 			!original._retry &&
-			!original.skipAuthRefresh &&
 			!shouldSkipRefresh(url) &&
 			isTokenAuthError(apiError)
 		) {
@@ -342,18 +391,8 @@ client.interceptors.response.use(
 			if (!isRefreshing) {
 				isRefreshing = true;
 				refreshPromise = (async () => {
-					await runWithCrossTabRefreshLock(
-						async () => {
-							const { useAuthStore } = await import("@/stores/authStore");
-							await useAuthStore.getState().refresh();
-						},
-						{
-							classifyError: (refreshErr) =>
-								isApiConnectionError(extractApiError(refreshErr) ?? refreshErr)
-									? "transient"
-									: "auth",
-						},
-					);
+					const { useAuthStore } = await import("@/stores/authStore");
+					await useAuthStore.getState().refresh();
 				})().finally(() => {
 					isRefreshing = false;
 					refreshPromise = null;
@@ -364,11 +403,10 @@ client.interceptors.response.use(
 				return client(original);
 			} catch (refreshError) {
 				const apiRefreshError = extractApiError(refreshError) ?? refreshError;
-				if (
-					isCrossTabRefreshAuthFailure(apiRefreshError) ||
-					(!isApiConnectionError(apiRefreshError) &&
-						!isTransientPeerRefreshError(apiRefreshError))
-				) {
+				// Only a refresh the server rejected ends the session. A transient
+				// failure (offline, timeout, rate limited, temporarily unavailable)
+				// keeps the still-valid refresh cookie for the next attempt.
+				if (!isTransientApiFailure(apiRefreshError)) {
 					const { useAuthStore } = await import("@/stores/authStore");
 					useAuthStore.getState().clear();
 				}
@@ -381,6 +419,53 @@ client.interceptors.response.use(
 );
 
 const versionedApi = createApi(client);
+
+/** The file name a `Content-Disposition` header gives, if it gives one. */
+function filenameFromContentDisposition(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const encoded = value.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+	if (encoded) {
+		try {
+			return decodeURIComponent(encoded.replace(/^"|"$/g, ""));
+		} catch {
+			return undefined;
+		}
+	}
+	return (
+		value.match(/filename="([^"]+)"/i)?.[1] ??
+		value.match(/filename=([^;]+)/i)?.[1]?.trim()
+	);
+}
+
+/**
+ * Downloads `url` (under the API base) and saves it as a file, named as the
+ * response's `Content-Disposition` names it, else `fallbackFilename`. No
+ * timeout: a streamed export takes as long as it takes.
+ */
+export async function downloadFile(
+	url: string,
+	fallbackFilename: string,
+): Promise<void> {
+	const response = await client.get<Blob>(url, {
+		responseType: "blob",
+		timeout: 0,
+	});
+	const filename =
+		filenameFromContentDisposition(response.headers["content-disposition"]) ??
+		fallbackFilename;
+	const objectUrl = URL.createObjectURL(response.data);
+	try {
+		const link = document.createElement("a");
+		link.href = objectUrl;
+		link.download = filename;
+		link.rel = "noopener";
+		document.body.appendChild(link);
+		link.click();
+		link.remove();
+	} finally {
+		URL.revokeObjectURL(objectUrl);
+	}
+}
 
 export const api = {
 	...versionedApi,

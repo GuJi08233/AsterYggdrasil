@@ -1,11 +1,248 @@
 # Changelog
 
-All notable changes to AsterYggdrasil will be documented in this file.
+All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v0.1.0-beta.3] - 2026-12-19
+
+### Release Highlights
+
+**beta.3 is the first release running on the Forge account kernel.** Accounts, sessions, mailed links, invitations, audit, sealed secrets and background tasks now live on AsterForge's shared tables. Read the upgrade guide (Deployment → Upgrading to Forge beta.1) before upgrading: it is a maintenance-window upgrade, and everyone signs in again.
+
+- **Forge account kernel adoption** — registration, activation, password reset and email change run on Forge's account flows, external sign-in on Forge's external flows, invitations are mailed through Forge's outbox, and panel and launcher sessions are Forge's sessions. External sign-in, invitations and the kernel's account primitives are in place (the kernel's lock order already reserves the MFA stage; the panel does not use it yet).
+- **Admin prove/unprove of the email standing** — the user detail page can assert or withdraw an address's proof; unproving ends the sessions and the outstanding links, and the initial administrator's proof can be asserted but never withdrawn (#132)
+- **Mails greet recipients by their profile display name** — greeting mails and the envelope's To name resolve the display name first and fall back to the username (#131)
+- **Strict email-change binding** — a pending email change is tied to the confirmed address it was asked from; an administrator's address move drops the change and its link stops working (#138)
+- **Workspace lint floor** — `arithmetic_side_effects`, `indexing_slicing` and `string_slice` are denied workspace-wide, and meeting the floor caught and fixed two real 2D-render defects
+
+### Added
+
+- **Admin user list filters by email standing** — `GET /api/v1/admin/users` accepts `standing` (`awaiting_activation` | `unchecked` | `assumed` | `proven`; `proven` is the verified address), combinable with the role and status filters, and the listing's `total` counts the filtered page. The admin users page gains a fourth filter select next to role and status. (#132)
+
+- **User detail shows when the address was proven** — The admin user detail sidebar shows the verification time (`email_verified_at`) under the standing badge whenever the address is proven. The field was already in the admin user payloads. (#132)
+
+- **Admin override of the email standing** — The admin user detail page gains two explicit actions on the address's standing, `prove` and `unprove`, next to the standing badge: proving asserts the address is owner-controlled from any standing (an account awaiting activation leaves its wait and may sign in at once; nothing else changes), unproving withdraws the proof — the account falls back to `unchecked`, `email_verified_at` is cleared, every session and every outstanding reset and email-change link ends, and sign-in stays open (locking the account out is a disable, not an unprove). The standing and the address (or an activation) are decided in separate requests. Unproving the initial administrator (the instance's first account, its recovery anchor) is refused with `403 auth.initial_admin_email_standing_blocked`; its proof may be asserted. The reset of an unproven address follows the owner's re-verification path: the credentials that need no sign-in go first and the mailed link proves the address again. Audited as `admin_prove_email` / `admin_unprove_email`. The `PATCH /api/v1/admin/users/{id}` request accepts `email_standing: "prove" | "unprove"`. (#132)
+
+- **Audit log CSV export** — `GET /api/v1/admin/audit-logs/export` streams every audit entry matching the listing's filters as CSV, newest first, page by page without loading the log into memory; it needs the same permission as the listing. The rows, the paging and the cell encoding (RFC 4180 quoting, formula neutralization) are AsterForge's; the columns add the actor's username and the details payload. The admin audit page gains an Export CSV button. (#93)
+
+- **Texture search** — The public texture library, the wardrobe and the admin library listing accept `q`: one case-insensitive substring matched against the display name, tag names and the uploader's username and display name (never e-mail). Results are ranked display name, then tag, then uploader, then newest; the cursor gains `rank`, sent back as `after_rank` (required with `q` when paginating, rejected without it). Blank `q` keeps the existing listing; `keyword` stays as a filter. Migration `m20261201_000001_texture_search_indexes` adds database-maintained indexes (SQLite FTS5 trigram tables with triggers, PostgreSQL `pg_trgm` GIN indexes — it installs the `pg_trgm` extension, MySQL ngram `FULLTEXT` indexes created without stopwords); it is reversible. Visibility and moderation filters stay in the query, so public library search never shows private, unpublished, rejected or withdrawn textures (owners still find their own, and the admin listing all). Startup refuses a schema with missing search indexes or triggers, or SQLite without FTS5 trigram support. Chinese text is searchable on every backend; accents are significant on SQLite and PostgreSQL and follow the column collation on MySQL. The library page's search box uses `q`. (#115)
+
+- **Configurable frontend roots** — A static `[frontend]` section replaces the hard-coded `./frontend-override` directory: `app_dir` replaces the embedded app, `landing_mode = "builtin" | "dir" | "disabled" | "redirect"` with `landing_dir` / `landing_redirect_url` controls the landing page, and `landing_csp` sets the landing page's CSP. A configured directory replaces its side wholesale instead of being filled in per file from the embedded build; lookups are confined to the canonical root (symlinked roots allowed, escaping symlinks and dot-files refused). See the new Custom Frontend guide. `./frontend-override` is still honoured for this release with a deprecation warning and will be removed in the next one; builds placed there must be rebuilt for the `/app/` base.
+
+- **Offline database migration** — `database-migrate` copies all instance tables between SQLite, PostgreSQL, and MySQL 8.0.19+, with read-only preview/verification, explicit write confirmation, exclusive target apply, atomic batch checkpoints/resume, sequence reset, and row-count/unique/foreign-key checks. Like Drive, apply creates its CLI-private checkpoint table on demand outside product migrations. Sources must have current product schemas and stable primary keys; SQLite endpoints must be persistent files, and PostgreSQL targets require direct connections or session pooling. SQLite read-only inspection may create WAL sidecars. Lossy conversions, unsupported schema semantics, and incomplete finalization block migration or cutover readiness. Reports distinguish skipped constraint checks from zero conflicts and direct superseded migrations to a fresh empty target rather than an impossible resume. URLs support environment input and are redacted in reports, errors, and checkpoints. Texture objects are not moved; storage keys are preserved. (#69)
+
+- **Backend-owned permission labels** — Permission label translations now live next to the descriptors in the model crate and are served by `GET /api/v1/permissions/localizations?locale=` for any signed-in account. Locales resolve exact, then parent tag (`zh-CN` → `zh`), then `en`; responses report `requested_locale` / `resolved_locale` and carry a strong ETag with `304 Not Modified` and `Cache-Control: private, no-cache`. A missing or drifting translation fails startup instead of reaching users. The panel installs the bundle per language and falls back to its static keys, then to the descriptor's English `label`. Descriptor `label` values now come from the same table, so some English labels change (for example `Overview` → `Admin overview`). (#47)
+
+- **Build identity** — `aster_yggdrasil version [--json]` reports the package version, Git revision and working-tree state when known, target, profile, compiled features, and build time without loading instance configuration. Like AsterDrive, Cargo watches `src/`, `crates/`, known Git files and Git metadata; commits and explicit revision overrides refresh the identity, while `target/` artifacts and newly created root-level scratch files do not trigger it. (#68)
+
+- **Confirm it's you** — An operation that needs a recent sign-in (adding a passkey, linking an external account, asking for a new email address) no longer needs a new sign-in: `POST /api/v1/auth/reverify` with `{password}`, or `POST /api/v1/auth/reverify/passkey/start` and `/finish` with one of the account's passkeys, confirms the signed-in session, which then counts as just signed in; the client repeats the operation. No session ends and no cookie or token changes. A wrong password counts toward the sign-in's failure backoff; a session that has ended answers `401 auth.sign_in_again`. Recorded in the audit log as `user_reverify`. `GET /api/v1/auth/me` adds `recent_until` (until when the session counts as recently signed in, `null` once it no longer does) and `now` (the server's time, to compare it with), so a client can ask for the confirmation before it opens such a form. Changing the password no longer needs a recent sign-in: the current password proves who asks.
+
+- **Verify the current email** — An address nobody proved yet (the first administrator's, or one an administrator created) can be verified from the settings page: it mails a link to the current address, and opening it while signed in proves it: the address stays as it is and no change notice goes out, and the audit log records `user_email_proven`. It asks for no recent sign-in. The settings page shows the address's standing, and offers resend and cancel only while a change is pending.
+
+### Breaking Changes
+
+- **The unused `auth.mfa_secret_key` is removed** — The key was generated on every first start, written to `config.toml` and meant to be kept and backed up, but no release ever read it: Yggdrasil has no MFA (panel MFA stays deferred to its own work). The first start removes the key from `config.toml` (the previous file is kept as `config.toml.bak-*`), and an environment variable that still sets it, `ASTER__AUTH__MFA_SECRET_KEY`, refuses the startup until it is unset. When MFA returns, it declares its own key with a clear purpose rather than reusing this one. (#172)
+
+- **Operators administer ordinary users only** — An operator with the users permission manages ordinary users: it can change, disable, delete, sign out and ban them, and create and invite ordinary users. It can't change an administrator, another operator or its own account through the admin API (its own account is changed in its personal settings), can't change anyone's role or permissions, and can't create an administrator or an operator: those answer `403`. The same rule covers what an account owns: an operator with the profiles or texture library permission renames and deletes the Minecraft profiles, removes the profile textures, and deletes the textures (by hash or from the texture library) of ordinary users only; for the resources of an administrator or an operator these routes answer `403`. Administrators manage each other, their password, email address and username included; only the last active administrator can't be disabled, demoted or deleted. Operators no longer receive the settings scope: the settings (`/api/v1/admin/config`) and the session forward servers (`/api/v1/admin/yggdrasil/session-forward-servers`) are for administrators only, the permission is gone from the operator permissions, and the upgrade removes it from the operators that held it (their other permissions stay). The admin panel offers only the account actions the signed-in staff may take and hides the settings and session forwarding from operators.
+
+- **Startup refuses the sample secrets shipped in config.example.toml** — `auth.jwt_secret` and `secrets.master_key` are refused when they keep a value an example configuration shipped, whether from `config.toml` or from `ASTER__AUTH__JWT_SECRET` or `ASTER__SECRETS__MASTER_KEY`, compared without surrounding whitespace or quotes and in any letter case. The error names every such secret with its variable and never the value: remove it from `config.toml` or unset the variable, and the next start generates a random one and writes it back (every instance sharing the database needs the same value). `config.example.toml` no longer ships values for these secrets, and `database-migrate` refuses such a value for `--master-key` (`ASTER_CLI_MASTER_KEY`). A deployment that kept the example's `jwt_secret` is refused until the line is removed; the generated secret ends the old sessions, and this release signs everyone in again anyway.
+
+- **Player names are unique ignoring case; case-only duplicates refuse the upgrade** — Two Minecraft profiles whose names differ only in letter case (`Steve` and `steve`) refuse the upgrade: the error lists every group with the profiles' ids and stored names, together with the usernames that differ only in case, and nothing is changed or renamed. Rename all but one profile of each group before upgrading, in the previous release's admin panel, or with `UPDATE minecraft_profiles SET name = '<new name>' WHERE id = <id>;` in a database client, also after a refusal. The rows to fix are printed to stderr, not to the log. The upgrade guide lists the step. (#174)
+
+- **One external-login callback URL for every provider** — Every external sign-in provider now comes back to `GET /api/v1/auth/external-auth/callback`; the per-provider `/api/v1/auth/external-auth/{kind}/{provider}/callback` is removed (it answers 404), with no redirect from it. The provider is the one the sign-in started with, read from the login flow the callback consumes, and the code is exchanged with the redirect URI that flow stored. Before upgrading, add `https://<public origin>/api/v1/auth/external-auth/callback` to the redirect URIs of every OIDC/OAuth2 client registered at the identity providers, and remove the old per-provider URIs afterwards; sign-ins started before the upgrade restart. The admin provider API answers the URL as `callback_url` (`null` while no public site URL is configured), and the admin panel shows and copies it instead of building one in the browser. The generated SDK's operation `auth_external_auth_finish_login` takes no path parameters any more. (#194)
+
+- **AsterForge comes from a git commit until its beta.1 is published** — This release depends on AsterForge through one git commit, pinned in `Cargo.toml` for every `aster_forge_*` crate, because AsterForge 0.1.0-beta.1 is not on crates.io yet. `Cargo.lock` resolves the crates from that commit, and `deny.toml` allows exactly the AsterForge repository as a git source. Building from source therefore needs access to GitHub as well as crates.io. Once AsterForge 0.1.0-beta.1 is published, the dependency switches back to crates.io.
+
+- **MySQL 8.0.19 or newer; MariaDB and TiDB are refused** — The service checks the database server when it connects, before any migration runs: MySQL older than 8.0.19, MariaDB (even behind a `mysql://` URL), TiDB, and a server whose version cannot be read refuse to start with an error naming the reason. AsterForge needs `CHECK` constraints (enforced from MySQL 8.0.16) and row constructors in derived tables (8.0.19); MariaDB and TiDB number their versions differently and their expression indexes and these features are not compatible. `database-migrate` asks for the same 8.0.19 on both MySQL endpoints (it accepted 8.0.13 before). PostgreSQL and SQLite are unchanged. See the supported databases table in the deployment overview.
+
+- **The admin API takes the `api` tier; the `write` tier is gone** — An admin page loads several lists at once, and the admin API's own `[rate_limit.write]` tier (burst 10, then one request per 2s per client IP) answered `429` during normal use. The admin API (`/api/v1/admin/*`) now draws from the `rate_limit.api` bucket with the rest of the signed-in API (burst 120, then one per second by default), reads and writes alike. `[rate_limit.write]` is removed: the first start deletes it from `config.toml` (backup `config.toml.bak-*`), and an `ASTER__RATE_LIMIT__WRITE__*` environment variable refuses startup. Sites that relied on the tighter admin limit can lower `rate_limit.api`, which applies to the whole signed-in API.
+
+- **`/auth/me` names the address's standing and a pending change** — The signed-in user (`GET /api/v1/auth/me`, and the invitation acceptance answer) drops `email_verified` for `email_standing` (`awaiting_activation`, `unchecked`, `assumed` or `proven`, the values the admin user list already shows, under the schema now named `UserEmailStanding`) and `email_change_pending`. The first administrator's address is `assumed` (setup mails nothing), which the settings page used to show as unverified. Resending an email change with none pending answers `404 auth.email_change_not_pending` instead of the generic `not_found`, and cancelling one answers `{ "cancelled": bool }` (whether one was pending) instead of a fixed message. Confirming an email change (`POST /api/v1/auth/email/change/confirm`) may now answer `proven` (the link was for the current address) besides `changed` and `choose_another`. Clients that read `email_verified` read `email_standing == "proven"` instead.
+
+- **Accounts, sessions and their flows move onto AsterForge beta.1** — Read the new upgrade guide (Deployment → Upgrading to Forge beta.1) first. Stop every instance before upgrading (no rolling deploy) and plan a maintenance window; back up the database and the object store (the migrations are irreversible).
+  - Everyone signs in again, in the panel and in launchers. Activation, password reset and email change links mailed before the upgrade are void, their unsent mails are dropped, and pending email changes are dropped: request new ones. Unaccepted invitations are voided on upgrade and their unsent mails dropped; admins re-send them. External sign-ins in progress restart. Mails stuck in `processing` are dropped.
+  - Usernames become lowercase. An upgrade with usernames that differ only in case is refused, listing them; rename by hand first.
+  - The first account is no longer special: administrators manage each other, and only the last active administrator cannot be disabled, demoted or deleted.
+  - An administrator's `PATCH /api/v1/admin/users/{id}` with `must_change_password: false` clears a required password change (with a temporary password in the same request, that password signs in without the change).
+  - A sign-in older than ten minutes answers `403 auth.recent_sign_in_required` to adding a passkey, linking an external account (was `401`) and asking for a new email address (was `401 auth.sign_in_again`); confirm with `POST /api/v1/auth/reverify` and repeat. Resending, confirming and cancelling an email change still answer `401 auth.sign_in_again` for an ended session.
+  - Registration with activation on answers a taken address like a free one ("check your mail"; the address's owner gets a notice). Activation takes the link and the account's password (`POST /api/v1/auth/register/activate`) and signs in; `GET /api/v1/auth/contact-verification/confirm` is removed. A password reset signs in for an access review; resetting an account whose address was never confirmed also removes its passkeys, linked sign-ins and launcher sessions (`GET /api/v1/auth/password/reset/preview` tells the page). Changing your own password keeps the current session and ends every other one. The email change gains `DELETE /api/v1/auth/email/change` (cancel) and `POST /api/v1/auth/email/change/confirm` (in a signed-in session).
+  - The access review after a reset is finished with `POST /api/v1/auth/access-review/finish`; when no review is due it answers `409 auth.access_review_not_due` and changes no cookie, and clients just continue.
+  - Invitations are mailed only: an invitation's link goes to the invited address and nowhere else. The create answer no longer carries `invitation_url` or `mail_queued`, the admin panel no longer offers to copy the link, and inviting is refused while a link cannot go out: `503 mail.not_configured` without mail delivery, `503 config.public_site_url_required` without `public_site_url`. The invitation list's items name `ended_at` instead of `accepted_at`, `revoked_at` and `updated_at`, and an accepted invitation keeps no address (the account has it).
+  - An account created by accepting an invitation starts with a proven address: only the mail to that address carried the link.
+  - The invitation codes `auth.invitation_invalid`, `auth.invitation_expired`, `auth.invitation_accepted` and `auth.invitation_revoked` are merged into `auth.link_not_valid`, the answer of every link that does not work any more.
+  - Mailed links carry their secret in the URL's fragment (`/app/activate#token=…`, `/app/reset-password#token=…`, `/app/confirm-email#token=…`, `/app/invite#token=…`) and point at the public site URL the request names.
+  - Deleting a user ends their sessions, launcher sessions, passkeys and linked sign-ins at once and frees the name; a background task (the account purge, `com.astercosm.forge.auth.account_purge`, in the task list) removes their profiles, textures and avatar. Administrative changes and deletions are audited in the same transaction, with the administrator as actor.
+  - Settings that only work through mail need mail delivery: turning on `auth_register_activation_enabled` or `auth_email_code_login_enabled` is refused until `mail_smtp_host` and `mail_from_address` are set, and clearing either mail setting is refused while one of those switches is on. The upgrade turns such a switch off once if it is stored on without mail delivery, with a warning in the server log naming it. Accounts already awaiting activation are recovered with **Activate account** on the admin user page (`PATCH /api/v1/admin/users/{id}` with `activate: true`).
+  - Mailed links point at `public_site_url`. While it is not configured, a request that would mail one (a registration awaiting activation, a reset, an email change, an activation resend) answers `500 config.public_site_url_required`, as before, and the panel hides the reset and email change entry points (the public `mail_delivery_configured` flag becomes `mail_links_available`: mail delivery and `public_site_url` both configured). The settings page refuses to turn `auth_register_activation_enabled` on while `public_site_url` is empty, and to clear `public_site_url` while it is on. A site that stores that combination still starts, with an ERROR in the server log naming the setting: set the public site URL after upgrading; until then, registration activation, password reset and the like return a config error.
+  - Mail sent and delivery failed audit entries carry `details.correlation_id`, the same key as the request-side entry that queued the mail.
+  - A mail the SMTP server refuses permanently (a 5xx reply other than an authentication failure), or one with an unparsable recipient, fails on its first attempt instead of being retried until its attempts run out.
+  - The admin overview's active launcher token count includes tokens that are temporarily invalid after a profile rename: they are still live sessions.
+  - Sign-in refusals answer one `auth.credentials_failed`; disabled and pending accounts no longer have distinct codes, whether or not the password is correct. Legacy password hashes are upgraded on the next sign-in.
+  - Setting bounds: access and refresh token lifetimes ≤ 365 days; link lifetimes ≤ 30 days; cooldowns ≤ 1 day; CAPTCHA lifetime ≤ 1 hour; audit retention ≤ 36500 days (`0` keeps forever); task retention in whole days (`0` keeps forever); maintenance interval 60 seconds to 1 day. **The activation link lifetime (`auth_register_activation_ttl_secs`) is at least 10 minutes; a change applies to the next registration.** An out-of-range stored value refuses startup, naming the key, except the maintenance settings the upgrade converts first (see the maintenance-settings entry).
+  - Invalid `trusted_proxies` entries and rate-limit tiers that cannot be represented refuse startup; the Redis eviction policy is checked. Master keys with leading or trailing whitespace are refused. `config.toml` is rewritten on the first start (backup `config.toml.bak-*`); `ASTER__CONFIG_SYNC__TOPIC` is refused. Database errors no longer expose driver text.
+  - External sign-in: no automatic linking by email address (a taken address answers "sign in and link"); `auto_provision_enabled` becomes the account creation mode and `auto_link_verified_email_enabled` is removed; a trusted Microsoft tenant is stored as its tenant UUID (enable the `xms_edov` optional claim); provider routes are admin-only, so operators lose the external-auth provider scope; provider secrets are stored encrypted. `require_email_verified` is removed too (whether a provider vouches for an address follows its verified claim, its new authoritative domains and its kind). Provider client secrets are stored encrypted with the new `[secrets] master_key`, generated on the first start: every instance of a database needs the same key, and `database-migrate` takes it as `--master-key`. Linked identities are removed with their provider.
+  - An external sign-in provider whose stored options are corrupt refuses sign-in (`external_auth.provider_misconfigured`) until an administrator fixes it; the admin provider list marks it (`options_unreadable`), and saving its options repairs it.
+  - The SMTP password and the Yggdrasil signing key are stored encrypted with `[secrets] master_key` too; the first start encrypts the existing values. The admin API never returns them and reports only whether each is set (`sealed`); the SMTP password is replaced or cleared from the settings page, the signing key only by its rotate action, and the signing public key is no longer written directly. Losing the master key means entering the SMTP password again and rotating the signing key.
+  - External sign-in pages: the password link on the login page is gone. When an account here already has the address, its owner signs in and links the external account on the new link page (`/app/external-auth/link`); an address the provider can't vouch for is confirmed by mail on `/app/external-auth/confirm-email`, in the browser that started the sign-in. API: `POST /api/v1/auth/external-auth/password-link` is removed; `email-verification/start` takes `{pending, email}` and `email-verification/confirm` is a `POST` with `{pending, token}`; new `GET`/`POST /api/v1/auth/external-auth/link` (its description names the reported address as `address: {kind, email}`, `kind` one of `none`, `no_other_account`, `another_account`) and `POST /api/v1/auth/external-auth/link/decline`. The mail step's link carries its secret in the URL fragment (`#token=…&pending=…`). The external sign-in's cookies are set and cleared by AsterForge (`__Host-` over HTTPS).
+  - The external sign-in steps a page starts (`POST /api/v1/auth/external-auth/{kind}/{provider}/start`, `email-verification/start`, `email-verification/confirm` and `link/decline`) require a request from a page of this site: a request whose `Origin`, `Referer` or `Sec-Fetch-Site` does not name a trusted source, or that names none, answers `403 forbidden`. Browsers send these headers on their own; a non-browser client that calls these steps directly receives `403`.
+- **Panel sessions are AsterForge's browser sessions** — Clients and operators must adapt:
+  - `POST /api/v1/auth/refresh` reads only the refresh cookie; a `refresh_token` in the request body is no longer accepted.
+  - The session cookies are named `ygg-access`, `ygg-refresh` and `ygg-csrf`, with the `__Host-` prefix over HTTPS; `GET /api/v1/public/frontend-config` gains `csrf_cookie_name`, the CSRF cookie the panel reads. Everyone signs in again after the upgrade.
+  - The `auth_cookie_secure` setting and `[auth].bootstrap_insecure_cookies` are removed: each request's scheme decides the cookie attributes.
+  - A new password is 8 to 128 printable ASCII characters; existing passwords keep signing in.
+  - During a due access review, sign-in answers `409 auth.access_review_pending`, and the launcher's `authenticate` answers `ForbiddenOperationException` with the same reason.
+  - The `auth-session-cleanup`, `yggdrasil-token-cleanup` and `contact-verification-token-cleanup` tasks are gone: AsterForge's `com.astercosm.forge.auth.upkeep` removes ended sessions, launcher tokens and expired links on the maintenance interval.
+  - `auth_register_activation_ttl_secs` applies to the next registration without a restart.
+
+- **Maintenance settings follow AsterForge's upkeep** — Audit log and mail outbox cleanup run as AsterForge's upkeep tasks on the maintenance interval; the product's own audit cleanup task is gone. The irreversible migration `m20261210_000006_legacy_maintenance_settings` keeps what earlier releases ran for stored values and logs each value it changes or adds at INFO.
+  - `audit_log_retention_days`: `0` now keeps audit records forever, and negative or non-integer values are refused when written. Earlier releases ran 90 days for a stored `0`, negative, non-integer or unreadable value, so the upgrade stores `90` for those; positive values are kept (at most 36,500).
+  - `maintenance_cleanup_interval_secs` accepts 60 to 86,400 seconds. The upgrade clamps a stored value into that range (below 60 becomes 60, above 86,400 becomes 86,400) and stores `3600`, the interval earlier releases ran, for a zero, negative, non-integer or unreadable value. Values outside the range are refused when written.
+  - New setting `mail_outbox_retention_days` (`0` keeps forever): delivered, failed or superseded mail outbox rows older than this many days are removed. Existing sites keep every outbox row, as before: the upgrade stores `0` for them. To start cleaning up, set it to a number of days. New installations start with 30 days.
+  - Admin overview: the system health comes from the scheduled checks' last runs. `system_health.components` holds one entry per check (`system_health_check`, `yggdrasil_storage_consistency`); `system_health.task_id` and the components' `details` are removed.
+
+- **Background tasks run on AsterForge's task queue** — Yggdrasil's own task table and dispatcher are gone; texture previews run as a task kind on AsterForge's queue, under the same name and with the same three attempts. The irreversible migration `m20261210_000007_import_background_tasks` moves every task into AsterForge's table, keeping ids, statuses, attempts, results and times, and drops `background_tasks`. The scheduled maintenance run history (`system_runtime` tasks) is not moved; the scheduled tasks' own run status replaces it. Stop every instance before upgrading.
+  - `task_retention_hours` becomes `task_retention_days` (`0` keeps finished tasks forever). The upgrade rounds a stored value up to whole days (`ceil(hours / 24)`, so 1 to 24 hours become 1 day and 25 become 2), and stores 1 day, the 24 hours earlier releases ran, for a zero, negative, non-integer or unreadable value. Without a stored value the default is 1 day. Each converted value is logged at INFO.
+  - `background_task_max_attempts` is removed: each task kind sets its own attempts. Startup deletes the stored key.
+  - Admin task API: the list is ordered newest first and pages by `after_id` alone (`after_updated_at` is removed); each item carries `entry`: `"task"` with the task's fields, or `"undecodable"` with only its `id` for a stored task this version cannot read. Status `canceling` is new. `expires_at` is removed. The `system_runtime` kind, its payload and result, and its presentation codes are removed. New `POST /api/v1/admin/tasks/{id}/cancel` requests the cancellation of a queued or running task (audit action `task_cancel`).
+
+- **Site split into a landing page and an `/app` app; old panel URLs no longer work** — The player and admin panel now lives under `/app/*`; every other path belongs to the landing side, which by default is the existing public entry page served at `/`. Routing is decided by the first path segment only: unknown `/app/*` routes return to `/app`; on the landing side, unmatched extensionless paths return to `/` in the default `builtin` mode (missing files such as `/missing.png` answer 404, and API and health paths are never part of the landing side), while `landing_mode = "disabled"` sends them to `/app`. Old panel URLs have no compatibility redirects to their new addresses, so bookmarks and links to `/account`, `/account/*`, `/admin/*`, `/login`, `/settings/security` and the like land on `/` (or `/app` when the landing page is disabled); their new homes are the same paths under `/app` (`/app/account`, `/app/admin/*`, `/app/login`, `/app/settings/security`, and so on); `/` itself still shows the public entry page. The public texture library stays where earlier releases published it, at `/textures` and `/textures/{id}`, now on the landing side: the default `builtin` landing serves it, and with another landing mode those paths belong to that landing (a custom landing page builds its library on the public texture library API). Links the server generates (password reset and invitation emails, contact verification, external-login returns and errors, Yggdrasil `meta.links.register`) now point at `/app/...`. Reset and invitation emails sent before upgrading still contain the old paths; request a new email after upgrading. API and Yggdrasil protocol URLs are unchanged (the external-login callback moves to one URL for every provider, see above), and `/` keeps answering `X-Authlib-Injector-API-Location` (now also for `HEAD`). The service worker that older releases registered at `/` is retired automatically by a self-unregistering `/sw.js`.
+
+- **Texture schema and review addressing** — The consolidated, irreversible `m20261129_000001_texture_assets_and_blobs` migration moves object metadata into `minecraft_texture_blobs`, collection membership into `wardrobe_items`, and moderation history into `texture_library_rounds`, removing the absorbed texture columns. Startup upgrades retain the existing Forge migration lock; SQLite upgrades use a single writer connection, validate foreign keys before commit, and restore the original enforcement mode on success or failure. Back up the database and object store before upgrading; rollback requires restoring that backup. Review endpoints now address `/admin/texture-library/rounds/{round_id}/approve|reject|unpublish`; rebuild the panel and update clients. New uploads use immutable `{shard}/{hash}/{generation}.png` object keys; existing object keys remain readable.
+
+- **Login and wardrobe API responses** — Clients must handle these status changes:
+  - `POST /api/v1/auth/login`: a disabled or pending-activation account answers `401 auth.credentials_failed`, like an unknown account; there are no distinct codes for them (see the AsterForge beta.1 entry above).
+  - `POST /api/v1/auth/login` and Yggdrasil `POST /authserver/authenticate` can now return `429` with a `Retry-After` header while an identifier is in login failure backoff (`rate_limited` envelope on the web API, `TooManyRequestsException` on Yggdrasil).
+  - Changing a wardrobe texture's model onto a texture/model combination the owner already collects returns `400 wardrobe.texture_duplicate`. (#91, #96)
+
+- **Per-IP limit on credential and auth-flow endpoints** — The `rate_limit.auth` tier (burst 5, then one request per 2s per client IP by default) now actually guards web login, setup, registration and its resend, contact verification, password reset and change, invitations, email change and its resend, passkey login, the external-auth flow endpoints, and Yggdrasil `authenticate` and `signout`; it previously applied to no route. Over the limit these return `429` with `Retry-After` (`rate_limited` envelope on the web API, `TooManyRequestsException` on Yggdrasil). Yggdrasil `refresh`, `validate` and `invalidate` stay exempt, so launchers (HMCL, PCL) refreshing and validating tokens are never limited; the site session refresh is off this tier and carries the looser `api` tier (#122). The client IP honors `X-Forwarded-For` only from `network_trust.trusted_proxies`; deployments behind a reverse proxy must list it there, or every player shares the proxy's bucket. The limit runs before the captcha and the login failure backoff and follows `rate_limit.enabled`. Limiter state is now shared by all HTTP workers. A `[rate_limit.*]` section that sets only one field now keeps that tier's default for the other (previously a missing `burst_size` became 60 and a missing `seconds_per_request` became 1 for every tier). Players behind one shared address (NAT, school, LAN event) share a bucket; raise `rate_limit.auth.burst_size` for such sites. (#119)
+
+- **Login backoff counts per identifier and client source** — Login backoff now counts per submitted identifier and client source (IPv6 /64), so failures from one source no longer delay sign-ins from others. Every password attempt (panel sign-in, Yggdrasil `authenticate` and `signout`) also takes from one bucket per identifier across sources, at the `rate_limit.auth` tier; Yggdrasil's own per-username buckets for `authenticate` and `signout` are gone (they now share the identifier's budget). The per-IP `rate_limit.auth` tier and the web login captcha are unchanged.
+
+- **Per-IP `public` and `api` tiers are applied** — `rate_limit.public` (burst 30, then one request per second by default) now guards anonymous site reads: texture library browsing (`texture-library/tags`, `/textures`, `/textures/{id}`), `public/frontend-config`, `auth/check`, the captcha policy and challenge, and external-auth provider discovery. `rate_limit.api` (burst 120, then one per second) now guards the session-authenticated site API: account, permissions, Minecraft profiles, wardrobe, library copy and report, `auth/me`, `auth/refresh`, `auth/logout`, profile and avatar, sessions, passkey management and external-auth links; the Yggdrasil texture upload/delete API (`PUT`/`DELETE /api/user/profile/{uuid}/{type}`) uses the same thresholds in its own bucket with `TooManyRequestsException`. Both tiers previously applied to no route. Each tier is one bucket per client IP shared by its routes and independent of the other tiers; every route carries at most one tier, and the limit runs before authentication. Over the limit these return `429` with `Retry-After`. Launcher and game-server traffic (metadata, `join`/`hasJoined`, profile and name lookups, `minecraftservices`, token refresh/validate/invalidate, texture bytes) and generated texture previews carry no tier, so a game server resolving many players from one address is never limited. Sites with many users behind one address should raise these tiers' `burst_size`. (#122)
+
+- **The `[texture_storage]` config section is refused** — A `config.toml` that still names the pre-v0.1.0-alpha.6 `[texture_storage]` section is refused at startup as an unknown field; rename the section to `[object_storage]`. The rename and its migration steps were announced in v0.1.0-alpha.6, and the compatibility alias has since carried the v0.1.0-beta.1 and v0.1.0-beta.2 upgrade windows. (#170)
+
+- **Legacy external-auth request aliases are removed** — The admin provider API no longer accepts the `authorize_url` alias of `authorization_url` (provider create, update and test-params) or the `kind` alias of `provider_kind` (provider test-params): create and update answer `400` for them as unknown fields, and test-params ignores them. Send `authorization_url` and `provider_kind`; the admin panel already does. The external sign-in start body (`POST /api/v1/auth/external-auth/{kind}/{provider}/start`) no longer carries the never-read `redirect_uri` field — the callback redirect target is derived server-side from the public site URL, and a stale page that still sends `redirect_uri` is unaffected because unknown request fields are ignored. (#170)
+
+- **Startup repairs stored data only earlier releases wrote** — The first boot on this release rewrites two shapes no current release writes. A `branding_description` that still holds one of the service template's placeholder texts ("Reusable Aster service foundation" and its variants) is rewritten to the current default, so a site that never customized its description stops showing the template's demo text; a customized description never matches. A Microsoft external sign-in provider written before the per-kind options existed has its tenant, embedded in the stored `issuer_url`, backfilled into `options.microsoft.tenant` with the URL column cleared — the shape the admin form saves today; sign-ins worked either way. A row the repair cannot parse is left untouched with a warning (an administrator repairs it by saving the provider), and the repair is idempotent. (#170)
+
+- **Audit enums are declared through Forge's `str_enum!`** — `AuditAction` and `AuditEntityType` switch from the local `define_audit_wire_enum!` macro to AsterForge's `str_enum!`, keeping one string-enum API across the organization. The wire contract is unchanged: every stored string, `Display` form and serialized JSON value is byte-for-byte the same, pinned by a golden fixture over all 89 actions. `AuditAction::COUNT`, `AuditAction::index()` and `AuditAction::from_str_name()` (and the `AuditEntityType` equivalents) are removed — use `ALL.len()`, a position lookup over `ALL`, and `FromStr`. (#193)
+
+### Changed
+
+- **Captcha images are drawn by the new `captcha-rs` 1.x engine** — Visual captcha challenges render with the rewritten captcha-rs 1.x engine (a multi-font pool and new interference and wave effects), so challenge images look different. The API contract is unchanged: `challenge_id`, the `data:image/jpeg;base64,` image payload, `mime`, `expires_in`, the character set and the answer hashing stay as they were, and the per-preset knobs (height, complexity, distortion, interference lines/ellipses, JPEG quality) keep their meaning under the new engine. No compatible 0.x release exists upstream; 1.x is a rewrite, not an evolution.
+
+- **Launcher tokens end with the account's sessions** — The site's "sign out other sessions" (`DELETE /api/v1/auth/sessions/others`) ends every launcher session of the account, in the same transaction: launchers sign in again. The answer's `removed` and the audit entry count both (the entry's `launcher_removed` says how many were launchers'). A server's `hasJoined` answers a launcher's `join` only while the launcher session that made it is live and its account may sign in and is not barred from Yggdrasil access. An account that must change its password is told so by the launcher's `authenticate`: `403 ForbiddenOperationException` with "Change your password on the website before signing in to the launcher." instead of the invalid-credentials message.
+
+- **Launcher sign-ins have their own rate limit tier** — Yggdrasil `authenticate` and `signout` now read the new `[rate_limit.yggdrasil_auth]` tier (burst 20, then one request per second per client IP by default) instead of borrowing `rate_limit.auth` (burst 5, then one per 2s). Players behind one address add accounts in their launchers together, which the site's tighter tier refused. The site sign-in keeps `rate_limit.auth`, and so does the per-username attempt bucket every password attempt draws from. A `config.toml` without the new section takes its defaults.
+
+- **Sign-in rate limits during a Redis outage** — While the shared Redis store is unavailable, the sign-in rate limits (panel credential endpoints, Yggdrasil `authenticate` and `signout`, per address and per username) continue per instance instead of refusing requests. With one instance nothing changes; with several, each instance applies the limit on its own until Redis is back.
+
+- **Explicit texture lifecycles** — Logical assets share reference-counted physical blobs; upload reservation, publication, and retryable cleanup are separate states, so a delayed cleanup cannot delete a re-uploaded generation. Asset deletion removes dependent records transactionally and invalidates cached projections even when commit confirmation is lost. Review dialogs retain the opened round identity, and reports target the publication that was actually reported rather than a later resubmission. Historical duplicate assets, profile bindings, labels, and moderation records survive migration. Offline database migration copies the new product tables in dependency order while retaining its exclusive target session.
+
+- **Self-validating texture blob lookup** — A hit in the shared hash → blob lookup cache is now confirmed against the database (one indexed query) before it is served; a stale entry is dropped and refilled. A lost or racing invalidation now costs one extra read: a lookup that starts after a deletion commits no longer resolves to the deleted texture or a retired blob generation on any node sharing the cache (requests already validated before the commit may still complete). The content-addressed byte LRU is unchanged. AsterDrive's event-bus invalidation was evaluated and not adopted: `CommitEffects` already centralizes invalidation per transaction outcome (see `developer-docs/en/architecture/caching.md`). (#89)
+
+- **Wardrobe entries are unique per owner and texture fingerprint** — Migration `m20261130_000001_wardrobe_item_fingerprints` adds `wardrobe_items.fingerprint` (`{type}:{model}:{hash}`) with a unique `(user_id, fingerprint)` index on SQLite, PostgreSQL, and MySQL. Existing duplicates are grandfathered, not merged: the entry with the lowest texture id keeps the fingerprint and the others keep working with a NULL fingerprint. The legacy-binding registration sweep now converts or rebinds under the owner lock through an insert-or-find-winner upsert, so scan order and concurrent uploads can no longer create a second entry, and an existing entry's display name is never overwritten. Changing a wardrobe texture's model onto one the owner already collects returns `400 wardrobe.texture_duplicate`. The migration is reversible. (#91)
+
+- **Per-account login failure backoff** — Web login and Yggdrasil `authenticate` now back off per submitted identifier and client source (see Breaking Changes): from the third failure within 15 minutes, attempts are refused for 2s, doubling up to 60s, with `429` + `Retry-After` in each API's existing rate-limit shape. Unknown identifiers are counted exactly like wrong passwords; a correct password clears the count even when the account policy then rejects it (disabled, pending, banned); the captcha is checked before the backoff, blocked attempts neither count nor extend the block, and a successful login resets it. Yggdrasil `authenticate` now verifies the password before account state, so unknown, disabled, pending, and banned accounts take the same time to reject. Follows `rate_limit.enabled`; needs the memory or Redis cache. (#96)
+
+- **Operator CLI builds** — Default builds, release binaries, and published images include `operations-cli`. A build with `--no-default-features --features server` keeps `serve`, `version`, and piped `hash-password` input. Masked terminal input requires `operations-cli`. (#70)
+
+- **Mails greet recipients by their profile display name** — Greeting mails (register activation, contact change confirmation, password reset and its notice, contact change notice, login email code, sign-in method added) carried the username even when the account had a profile display name, and so did the envelope's To name. They now carry a `display_name` payload field and greet by it; the To name follows the same resolution: the profile's display name when set and not blank, else the username. `{{username}}` stays available to custom templates, stored rows from before the field existed decode with the default and greet by the username, HTML greetings escape the name, and the admin template catalog documents the new variable (en and zh). (#131)
+
+- **Documentation site runs on Astro Starlight** — The user and deployment docs and the developer docs build as two Astro Starlight sites, merged under one static artifact (`/` and `/developer`), with directory routes, normalized internal links, a stabilized shell across soft navigation, and both sites built in CI. (#171)
+
+- **Oversized test files split into per-domain submodules** — The 3725-line database migration CLI test binary becomes a thin root file with per-group modules (apply and resume, cross-backend, preflight and endpoints, index verification, foreign keys, value fidelity), and the shared test state assembly, rate-limit/cache helpers and clock move into dedicated submodules to keep every file under the 1000-line limit. Pure moves: the test list and the nextest overrides are unchanged. (#166, #184)
+
+- **Dependency upgrades** — `sysinfo` aligns with Forge at 0.40 (the lockfile previously carried 0.39.6 beside the 0.40.4 the Forge metrics pin pulled), the protocol crate moves from `http` 0.2 to 1.6 (actix-web 4.24 requires a concrete status code at the protocol boundary), and the frontend panel bumps 18 direct dependencies within their majors (React 19.3, Vite 8.4, TypeScript 7.1, Tailwind 4.3, Vitest 5.1 lines; `@base-ui/react` and `msw` stay one release behind their 24-hour supply-chain cooldown). The captcha-rs 1.1 and rsa 0.10 upgrades have their own entries. (#229, #231, #233)
+
+### Fixed
+
+- **Player names are unique ignoring letter case on every database** — A new profile or a rename whose name differs from another profile's only in letter case is refused (`minecraft_profile.name_taken`). Profiles carry Forge's name key in a unique index, and every lookup by name (Yggdrasil profile-name sign-in, the profile lookup by names, the admin name filter) ignores ASCII letter case and returns the stored spelling. `database-migrate` copies the key. (#174)
+
+- **Refused admin texture deletions answer `403`** — When an admin texture deletion (a profile texture, textures by hash, or a texture library texture) is refused, the route now answers `403` instead of `500`.
+
+- **A pending email change no longer follows a moved address** — A pending email change is tied to the account's confirmed address at the moment of the request. When an administrator moves the address (`PATCH /api/v1/admin/users/{id}` with `email`) while a change is pending, the pending change is dropped and its mailed link stops working: confirming it answers `400 auth.link_not_valid`, resending answers `404 auth.email_change_not_pending` and mails nothing, and the account keeps the administrator's address. The user signs in again and starts a new change. (#138)
+
+- **A wardrobe fingerprint rewrite takes the owner lock** — `update_wardrobe_metadata_for_user` rewrote an entry's fingerprint while holding only the asset row lock, so a concurrent collection of another asset of the same owner could meet the rewrite at the `(user_id, fingerprint)` unique index instead of serializing on the owner's profile row the way every other owner-level wardrobe write does; the index kept the rows distinct but aged the collection's stamp behind the uncommitted rewrite. The owner lock now precedes the asset row lock, in the order uploads, bound-asset collection and library copies already use, and a purged owner reports the asset as absent. (#191)
+
+- **A late `/auth/me` answer can no longer overwrite a switched session** — `refreshUser()` captures the session generation before reading `/auth/me` and drops the answer when the session changed in flight, the same guard the post-refresh identity re-check already uses; a response that arrives after the panel switched account no longer overwrites the new session's state. The texture library pagination test also waits for the second page's rows to render before asserting, instead of racing the whole-tree role lookup. (#177, #179)
+
+### Security
+
+- **Server errors answer with their class text** — The response body carried each error's own message for every status, including the 5xx classes whose message is internal diagnostic text. The error layer now classifies each variant once, exhaustively: server failures (database, configuration, internal) log at error level and answer with their class's fixed text, while expected failures — the client-facing 4xx messages, the mail transport's redacted display, the background task's fixed text — log at warn and keep their message. The classification is a match without a wildcard, so a new variant states its level and text at compile time. (#149, #219)
+
+- **`rsa` upgraded to the stable 0.10 line** — The release candidate moves to rsa 0.10.0 (accepted again by crypto-glue 0.2.3 through webauthn-rs 0.6.3), which patches RUSTSEC-2023-0071; the deprecated `RsaPrivateKey`/`RsaPublicKey` aliases become `PrivateKey`/`PublicKey` and the `deny.toml` ignore is dropped.
+
+## [v0.1.0-beta.2] - 2026-11-28
+
+### Release Highlights
+
+**beta.2 is an engineering-quality release.** The frontend panel is structurally aligned with the AsterDrive paradigm — shared data layer, feature directories and quality gates — while the backend gains process role separation and a formal CLI. No protocol or schema changes.
+
+- **Frontend structure migration aligned with AsterDrive** — unified data-acquisition layer, 9 oversized pages split into feature directories, dead code and dead dependencies purged (#52-#59)
+- **authlib-injector protocol e2e suite** — authserver / metadata / profile / textures covered by a dedicated Playwright project (22 cases), plus 29 UI cases across 5 core-flow specs
+- **UI guidelines with a react-doctor gate** — the skin-station/admin-app paradigm is written down and enforced by `doctor.config.ts`
+- **i18n consolidation with a parity gate** — dead label tables removed, plural-aware keys, en/zh key-parity test and a duplicate-key merge guard
+- **Backend serve role separation and CLI** — `serve [all|api|worker]`, clap 4 with `hash-password` and `--config-file` / `--data-dir`, and texture preview rendering moved off the request path
+
+### Added
+
+- **Formal clap 4 CLI** — `aster_yggdrasil` now uses a clap 4 command-line framework; invoking it without a subcommand behaves exactly like the historical single-process start. New `hash-password` subcommand: interactive input goes through an inquire masked prompt with retry on invalid input, piped input is read to EOF (`take(4099)` reads one extra byte so a truncated secret is rejected instead of silently accepted) and stripped of CRLF; stdout carries only the Argon2id PHC string and never touches configuration, logs or server resources. Secrets are held in `secrecy::SecretString`, and Argon2 runs on a dedicated `PasswordHashRuntime` instance that does not share the login worker pool.
+
+- **serve role process separation** — `aster_yggdrasil serve [all|api|worker]` (default `all`, fully backwards compatible) trims each process to its role. The `api` role serves HTTP only while background tasks stay queued for a worker; the `worker` role consumes background tasks and mounts only the health probes (`/health` and `/health/ready` for orchestrators, with `RoleHealth` judging ready/live from initialization flags, task-consumer running state and the shutdown signal). Process-level maintenance (system metric sampling, runtime config hot-reload subscription) keeps running in every role, and the shutdown dependency graph is trimmed per role (mail drain and database close only wait on `task_consumers` in consuming roles).
+
+- **CLI `--config-file` / `--data-dir`** — global flags (mutually exclusive, also available as the `ASTER_CLI_CONFIG_FILE` / `ASTER_CLI_DATA_DIR` environment variables). Config parsing, default config generation, relative path anchoring and the crash log directory all follow the instance location resolved by the CLI; with no flags, behavior is identical to the past (`data/config.toml` under the working directory).
+
+- **Basic auth for the Prometheus scrape endpoint** — new `[observability.prometheus.basic_auth]` (`enabled` / `username` / `password_hash`). The password is stored as an Argon2id PHC verification string and checked against an instance-independent Argon2 runtime (default concurrency 2); once the budget is exhausted, requests are rejected immediately without competing with login verification for working memory. Failures return `401` with `WWW-Authenticate: Basic`, `Cache-Control: no-store` and an empty body; successful responses are equally no-store.
+
+- **Configurable Argon2 concurrency** — new `[auth] password_hash_max_concurrency`, default `2` (from `aster_forge_auth::DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY`). Each Argon2 task occupies roughly 64 MiB of working memory, so the default worst-case concurrent footprint is about 128 MiB. Changing it requires a restart.
+
+- **Audit shutdown recovery** — on process shutdown the audit writer completes a final drain; records that remain unacknowledged are written by Forge into the private recovery directory `data/audit-recovery/audit-{uuid}.json` (0600 files, 0700 directory), and shutdown ends with an error reporting the path for manual ops reconciliation. The system never replays these records automatically.
+
+- **Unified frontend data-acquisition layer** — `useCursorList` (semantic cursor stack, generation race guard, single request path via anchor-signature reset, row-level `setItems`/`reloadFirstPage`), schema-driven `useManagedListQueryState` (URL params preserved, invalid params normalized, legacy offset params removed), `useDebouncedValue`, ref-latched `usePendingAction`/`usePendingId`, generic `useConfirmDialog` and a `ttlPromiseCache` primitive. 18 hand-rolled cursor/debounce/URL-sync sites migrated onto the skeleton; error normalization collapsed to one implementation (transport error kind in `http.ts`, message chain in `useApiError`); texture tag cache ownership moved from `yggdrasilService` into `textureTagStore`, leaving the service layer as pure adapters. (#57)
+
+- **Frontend UI guidelines and react-doctor gate** — `frontend-uiux-guidelines.md` codifies the binary paradigm (skin-station user area vs admin app area), entry/dialog taxonomies, motion budget and a state checklist; `doctor.config.ts` enforces it through react-doctor with per-file reasoned exemptions. Guideline violations fixed along the way: `dark:bg-[...]` theme swaps replaced with dual-layer opacity crossfades, public-area colors tokenized via `--public-*` / `--shell-sidebar` tokens, `TextureTagFilterPopover` rebuilt on Base UI (focus trap, aria attributes), dialog Close aria-label localized, region spinners moved to Skeleton. (#54)
+
+- **Frontend test infrastructure** — new `src/test/` support: typed fixtures (API response envelope + entity factories), interpolated mock `t`, deferred promises, auth state seeding, and an MSW server that errors on unhandled frames; `msw` and `@testing-library/user-event` added. The 1577-line `App.test.tsx` is split into colocated test files (all 601 baseline tests kept) and the worst-offender admin/audit tests migrate onto typed fixtures — 668 unit tests total. The mock-vs-network boundary is documented in `src/test/README.md`. (#53)
+
+- **E2E suites** — shared `e2e/support/` layer (API seeding, page auth flows, env-based credentials) and a setup project persisting storageStates for parallel workers. Five UI specs cover auth (9), account (5), admin (4), guards (6) and smoke (5) — 29 cases green. The authlib-injector protocol suite runs on its own Playwright config and port: authserver (6), metadata (2), profile (7), textures (7) — 22 cases green, driven through the request context. (#56)
+
+- **Admin forms onto zod and shared interaction components** — `RefreshButton`/`LoadingButton` in `components/common` replace all 21 spinner-toggle refresh buttons, with the three refresh icon names unified into one `Refresh` entry in the icon registry; `useClipboard` collapses 6 hand-written clipboard call sites; the dialog lifecycle (DialogPhase state machine, exit-complete signals, jsdom-safe motion) is ported from AsterDrive with its full test suite. `validation.ts` gains `inviteUserSchema`/`banFormSchema`, dropping two duplicated `isValidEmail` copies while messages stay key-in-schema for l10n reactivity. (#58)
+
+### Changed
+
+- **Texture previews generated as background tasks (AsterDrive thumbnail paradigm)** — a cache miss on `GET /api/v1/texture-previews/{hash}/{file_name}` no longer renders synchronously in the request path (previously a ~76 ms `spawn_blocking` 3D render inside the api process); the endpoint enqueues an idempotent `texture_preview_generate` background task and returns `202 Accepted + Retry-After: 2`. The worker's dispatch lane renders and writes the result back to object storage, after which the next request returns a 200 immutable PNG. Enqueueing deduplicates against active tasks (only waking the dispatcher), failed tasks are no longer rebuilt by request traffic (the endpoint turns 404, preventing retry storms), and concurrent first requests are covered by the dedupe key. The api process does zero rendering, so `serve api` / worker separation now covers the rendering surface too. The render target (hash + skin model) is decoupled from render parameters (the current runtime config spec); parameter adjustments take effect naturally with the next task.
+
+- **Removed actix per-request access log** — the HTTP middleware chain drops `middleware::Logger::default()` (same as AsterDrive); request observability is carried by Prometheus metrics and request ids. The middleware previously emitted one INFO line containing source paths for every frontend static asset request, producing heavy noise under service worker precaching.
+
+- **Observability config onto the Forge shared validation pipeline** — the static config now uses Forge `aster_forge_metrics::ObservabilityConfig` (deleting the locally copied defaults, redacted Debug, OTLP mapping and provider assembly); the root config derives `aster_forge_config::ValidateConfig` and loads through `aster_forge_config::load_config` (section validation + cross-section deployment rules in one pass; config sections without a compiled exporter are zeroed at deserialization). Metrics identity is provided via `MetricsIdentity`, `service_instance_id` comes from the config-sync runtime id, and the `com.astercosm.yggdrasil` profile namespace and `astercosm-metrics/v1` schema token are unified through Forge constants.
+
+- **Argon2 default concurrency lowered from 8 to 2** — deployments that do not set `password_hash_max_concurrency` explicitly drop their worst-case concurrent Argon2 working memory from ~512 MiB to ~128 MiB per process after upgrading. Configure it explicitly if you need higher concurrency.
+
+- **Forge #90 batch upgrade** — all `aster_forge_*` dependencies upgraded to the published crates.io batch (audit/auth/cache/config/crypto/db/db_migration/external_auth/http/logging/mail/metrics/middleware/observability/panic/runtime/tasks/test/utils). The panic hook's crash-log ancestor directory is now created explicitly by bootstrap (`data/`); Linux keeps the private crash log behavior, while on platforms where Forge private-file mechanics are not yet supported (macOS etc.) startup degrades to unavailable with a warning (fail closed), leaving normal service unaffected.
+
+- **GPL rate-limiting dependency replaced** — `actix-governor` (GPL-3.0-or-later) removed; admin IP rate limiting now uses the GPL-free Actix middleware from Forge `aster_forge_middleware` 0.1.0-alpha.6 (wrapping the MIT OR Apache-2.0 `governor` crate). The 429 response envelope, burst/period semantics, trusted-proxy client IP bucketing and cross-worker shared quota behavior are unchanged. `cargo deny check` licenses passes again without exceptions.
+
+- **Frontend toolchain migrated to TypeScript 7 GA** — `@typescript/native-preview` (tsgo) is replaced by `typescript` 7.0.2, with `build`/`check` running `tsc`. `generate-api` depends on openapi-typescript's TS JS API and now uses `bunx` to temporarily inject `@typescript/typescript6` 6.0.2 for generation while the project itself stays on TS7 (following the AsterDrive pattern). Adapted to react-i18next 18 `TFunction` types, jsdom 31 `getComputedStyle` behavior and biome schema 2.6.8; frontend dependencies fully refreshed (vitest 5, jsdom 31, vite-plugin-pwa 2, i18next 27, react-i18next 18, etc.).
+
+- **Frontend feature-directory migration** — 9 oversized pages split following the admin-users-page pattern (page shell + controller + private components + colocated tests), zero behavior change: AdminSettingsPage 2444 → 13 files (shell 177; draft engine wired to settingsNumberDraftSchema; save-bar/setting-row DOM preserved), TextureWardrobePage 1579 → 11 files (shell 266; 22+ states grouped into the controller by responsibility), AdminTextureLibraryTexturesPage 1445 → 8 files (shell 373), AdminExternalAuthPage and its 887-line provider dialog → 8 files (dialog now rides DialogLifecycle; +5 tests for the previously untested page), AccountSettingsPage 1096 → 6 files (shell 128), MinecraftProfilesPage 1063 → 6 files (shell 33; tests split by domain), LoginPage 899 → login-page/ plus a new RegisterPage (registration is its own route-rendered page; login keeps recovery only), AdminYggdrasilForwardingPage 949 → 6 files (shell 201), PublicTextureLibraryPage 770 → 8 files (shell 274). Page shells stay ≤ 373 lines, no file exceeds 800, page-private components remain inside their page directory, and e2e selectors (settings-save-bar, auth form labels, wardrobe flows) are preserved. (#59)
+
+- **i18n consolidation with parity gate** — the hardcoded 546-line English presentation label table is deleted (pages already consume the t-aware `tasks.ts`/`audit.ts`); broken `t("cancel")` keys fixed to `common.cancel`; duration units rendered through plural-aware `time.json` keys; `document.documentElement.lang` synced with the active locale. The resources merge now guards against duplicate keys (throws with the key path and file names involved) and the silently-shadowed personalSettings subtree is dropped. Six dead en `_plural` keys fixed to `_one`/`_other` (counts other than 1 previously rendered singular). `keyParity.test.ts` (9 cases) enforces that stripped-plural key sets match between en and zh, with real regressions covering cancel/duration/plurals. (#55)
+
+- **Dead code and dependencies purged** — zero-consumer hooks (`useApiList`, `useAsyncTask`) and `AdminLayout` removed; router alias files deleted with `App.test.tsx` importing the guards directly; `react-devicons` and `xml-formatter` dropped along with their vite chunk/inline/precache branches; unused data-theme color presets removed from `index.css`. shadcn stays: its CSS export is the Tailwind 4 theme base (imported by `index.css`). (#52)
+
+### Fixed
+
+- **Frontend race and dialog-lifecycle hardening** — review rounds across the migration: profile texture loads guarded by a generation counter so stale responses can no longer overwrite the selected profile's textures or loading flag; admin keyword drafts no longer overwrite restored URL filters (URL stays authoritative until the user edits; resets adopt URL state); settings labels associated with their controls (`htmlFor` / `fieldset` + `aria-labelledby`), enum toggle buttons expose `aria-pressed`, the display unit is pinned after a successful conversion, and signature-key rotation is gated while unsaved drafts exist (with a bilingual dirty hint); texture library detail loads are numbered so a slow response for texture A cannot replace texture B's detail or loading state; `usePendingAction`/`usePendingId` use operation tokens so a cleared action's `finally` can never release the lock belonging to a newer action; external-auth saves carry their dialog session so late completions cannot close a newer dialog or wipe its drafts; settings save switched to `Promise.allSettled` (partial success commits fulfilled configs without resubmission and keeps failed drafts); reviews-mode enum filters accept `__all__` so user-selected values survive URL round-trips; wardrobe edit save is session-scoped end to end (late metadata completions only affect their own session; a failing tag write keeps the dialog open with the draft intact and retries only the tag write; skip-reuse compares the request payload); forwarding form updates send only fields changed from the edit-session baseline; `useCursorList` reloads instead of short-circuiting when disabled mid-flight. (#64)
+
+### Security
+
+- **Timing enumeration fix for unknown-account login** — virtual Argon2 verification for unknown identifiers now uses the same wait semantics as existing accounts (`verify_password`). It previously used the non-blocking `try_verify_password`, which returns immediately when the permit pool is saturated, letting an attacker saturate it with concurrent requests and distinguish account existence from response timing. The lowered default concurrency makes the trigger threshold easier to reach.
+
+- **Frontend dependency supply-chain hardening** — fixed the `brace-expansion` (5.0.11), `fast-uri` (3.1.7) and `ip-address` (10.7.6) transitive dependency vulnerabilities; `bun audit --audit-level=high` is back to zero. New `frontend-panel/bunfig.toml` sets a 1-day release cooldown (`minimumReleaseAge = "1d"`): `bun install`/`bun update` no longer auto-resolves versions published less than 24 hours ago, with per-package exemption via `bun update --minimum-release-age=0 <pkg>` for emergencies.
 
 ## [v0.2.16] - 2026-11-21
 
@@ -64,455 +301,456 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Release Highlights
 
-**AsterYggdrasil 进入 Beta 阶段！** 经过 6 个 alpha 版本的迭代，核心功能（Yggdrasil 全协议、皮肤站、多登录方式、材质库审核工作流、operator 细粒度管理）已趋于稳定，本版本转向 beta 通道：聚焦运营治理与可扩展性。
+**AsterYggdrasil enters the beta stage!** After 6 alpha iterations the core functionality (full Yggdrasil protocol, skin station, multiple login methods, texture library review workflow, fine-grained operator management) has stabilized; this release moves to the beta channel, focusing on operational governance and extensibility.
 
-- **用户能力封禁系统** — 管理员可按 scope 精确封禁用户的特定能力（Yggdrasil 认证 / 加入服务器 / Profile 管理 / 材质上传 / 材质库互动），支持永久或限时、公开理由、撤销与 append-only 事件审计，无需禁用整个账号
-- **Yggdrasil 上游 session 转发** — `hasJoined` 校验可编排本地与远程（含正版 Mojang）Yggdrasil 兼容 session 服务器，按 priority/weight 依次探测、可代理上游材质，支持混合认证架构
-- **全系统 cursor 分页** — 所有列表端点从 offset 分页迁移到 cursor 分页，大数据量下性能显著提升（复合索引 + 固定排序）
-- **外部认证增强** — 邮箱补验、密码绑定、auto-provisioning/linking、邮箱域名白名单、Microsoft tenant、OIDC claim 映射，第三方登录更灵活可控
+- **User capability bans** — administrators can precisely ban specific user capabilities per scope (Yggdrasil authentication / joining servers / profile management / texture upload / texture library interaction), permanent or time-limited, with public reasons, revocation and append-only event auditing, without disabling the whole account
+- **Yggdrasil upstream session forwarding** — `hasJoined` verification can orchestrate local and remote (including genuine Mojang) Yggdrasil-compatible session servers, probing by priority/weight with optional upstream texture proxying, supporting hybrid authentication architectures
+- **System-wide cursor pagination** — all list endpoints migrate from offset to cursor pagination, significantly improving performance under large datasets (composite indexes + fixed ordering)
+- **External authentication enhancements** — email supplemental verification, password binding, auto-provisioning/linking, email domain allowlists, Microsoft tenant, OIDC claim mapping; third-party login becomes more flexible and controllable
 
 ### Breaking Changes
 
-- **列表端点统一改为 cursor 分页**：审计日志、后台任务、用户、Profile、材质、会话、Passkey、邀请等列表端点从 offset 分页（`{ items, limit, offset, total }`）改为 cursor 分页。游标基于复合键 `(created_at, id)`（部分表 `(updated_at, id)`），响应新增 `next_cursor` / `has_more` 字段；查询参数移除 `sort_by` / `sort_order`，改为固定 `created_at DESC, id DESC` 排序，分页入参由 `limit` + `after_created_at` / `after_id`（或字符串游标）驱动。迁移 `m20260619_000001_cursor_pagination_indexes` 为受影响表补齐复合索引以支撑游标查询。按旧 offset / 排序参数调用列表端点的第三方脚本与自定义客户端需适配新响应结构与查询参数。
+- **List endpoints unified onto cursor pagination**: audit logs, background tasks, users, profiles, textures, sessions, passkeys, invitations and other list endpoints migrate from offset pagination (`{ items, limit, offset, total }`) to cursor pagination. Cursors are based on the composite key `(created_at, id)` (some tables `(updated_at, id)`); responses gain `next_cursor` / `has_more` fields; query parameters drop `sort_by` / `sort_order` in favor of a fixed `created_at DESC, id DESC` ordering, with pagination driven by `limit` + `after_created_at` / `after_id` (or a string cursor). Migration `m20260619_000001_cursor_pagination_indexes` adds composite indexes to the affected tables to support cursor queries. Third-party scripts and custom clients calling list endpoints with the old offset / sort parameters must adapt to the new response shape and query parameters.
 
 ### Added
 
-- **用户能力封禁系统（user capability bans）**：管理员可对用户发起细粒度能力封禁，按 scope 精确阻断特定操作而无需禁用整个账号。封禁 scope 共 5 个：`yggdrasil_access`（Yggdrasil 认证 / token validate）、`yggdrasil_join`（session join / hasJoined）、`minecraft_profile_manage`（profile 重命名）、`texture_upload`（皮肤 / 披风上传）、`texture_library_interact`（公共库复制 / 提交 / 举报）。封禁状态 `UserBanStatus`：`active` / `revoked` / `expired`；响应额外提供 `effective_status`（`active` 但已过 `expires_at` 时返回 `expired`）与 `effective` 布尔。封禁支持时间窗口 `starts_at` / `expires_at`（`expires_at` 留空即永久）、`reason`（必填，≤128 字符）、`public_reason` / `admin_note`（可选，≤1000 字符）、`revoke_note`。管理员 API：`GET /api/v1/admin/user-bans`（cursor 分页，支持 `user_id` / `scope` / `status` / `effective_only` 过滤）、`GET /api/v1/admin/user-bans/{ban_id}`、`POST /api/v1/admin/users/{user_id}/bans`（创建，事务内建封禁 + append-only `created` 事件）、`PATCH /api/v1/admin/user-bans/{ban_id}`（更新，仅 active 可改，改 scope 前校验同 scope 无其他有效封禁）、`POST /api/v1/admin/user-bans/{ban_id}/revoke`（撤销 + `revoked` 事件）、`GET /api/v1/admin/user-bans/{ban_id}/events`（append-only 事件历史）。强制执行：`yggdrasil_access` 在 `authenticate` / `validate` 拦截，`yggdrasil_join` 在 `join` / `hasJoined` / Minecraft Services 拦截，`minecraft_profile_manage` 在 profile 重命名拦截，`texture_upload` / `texture_library_interact` 在衣橱上传、公共库复制 / 提交 / 举报拦截，命中返回 `user_ban.forbidden`（`auth_forbidden` 系列）。审计动作 `AdminCreateUserBan` / `AdminUpdateUserBan` / `AdminRevokeUserBan`，新增 entity type `UserBan`，前端用户详情页新增 `UserDetailBanSection`（中英 i18n）。迁移 `m20260620_000002_user_bans` 新建两张表：`user_bans`（含 `user_id` CASCADE / `created_by` / `revoked_by` SET NULL 三组 FK，索引 `idx_user_bans_user_status` / `idx_user_bans_status_created` / `idx_user_bans_expires_at`）与 append-only `user_ban_events`（`ban_id` CASCADE / `actor` SET NULL，记录 created / updated / revoked 的前后状态 / scope / 过期时间，索引 `idx_user_ban_events_ban_created` / `idx_user_ban_events_actor_created`）。
+- **User capability bans**: administrators can issue fine-grained capability bans against users, precisely blocking specific operations per scope without disabling the whole account. There are 5 ban scopes: `yggdrasil_access` (Yggdrasil authentication / token validate), `yggdrasil_join` (session join / hasJoined), `minecraft_profile_manage` (profile rename), `texture_upload` (skin / cape upload), `texture_library_interact` (public library copy / submit / report). Ban status `UserBanStatus`: `active` / `revoked` / `expired`; responses additionally provide `effective_status` (`active` but past `expires_at` returns `expired`) and an `effective` boolean. Bans support a time window `starts_at` / `expires_at` (empty `expires_at` means permanent), `reason` (required, ≤128 chars), `public_reason` / `admin_note` (optional, ≤1000 chars) and `revoke_note`. Admin APIs: `GET /api/v1/admin/user-bans` (cursor pagination, filterable by `user_id` / `scope` / `status` / `effective_only`), `GET /api/v1/admin/user-bans/{ban_id}`, `POST /api/v1/admin/users/{user_id}/bans` (creates, building the ban + append-only `created` event inside one transaction), `PATCH /api/v1/admin/user-bans/{ban_id}` (updates, only active bans, verifying no other active ban of the same scope before changing scope), `POST /api/v1/admin/user-bans/{ban_id}/revoke` (revoke + `revoked` event), `GET /api/v1/admin/user-bans/{ban_id}/events` (append-only event history). Enforcement: `yggdrasil_access` intercepts `authenticate` / `validate`, `yggdrasil_join` intercepts `join` / `hasJoined` / Minecraft Services, `minecraft_profile_manage` intercepts profile renames, `texture_upload` / `texture_library_interact` intercept wardrobe uploads and public library copy / submit / report, hits returning `user_ban.forbidden` (in the `auth_forbidden` family). Audit actions `AdminCreateUserBan` / `AdminUpdateUserBan` / `AdminRevokeUserBan`, new entity type `UserBan`, and a new `UserDetailBanSection` on the frontend user detail page (en/zh i18n). Migration `m20260620_000002_user_bans` creates two tables: `user_bans` (with `user_id` CASCADE / `created_by` / `revoked_by` SET NULL FK groups, indexes `idx_user_bans_user_status` / `idx_user_bans_status_created` / `idx_user_bans_expires_at`) and append-only `user_ban_events` (`ban_id` CASCADE / `actor` SET NULL, recording created / updated / revoked with before-after state / scope / expiry, indexes `idx_user_ban_events_ban_created` / `idx_user_ban_events_actor_created`).
 
-- **Yggdrasil 上游 session 转发（session forwarding）**：`sessionserver/hasJoined` 校验时可编排本地与远程 Yggdrasil 兼容 session 服务器。新表 `yggdrasil_session_forward_servers`（迁移 `m20260620_000001`，内置本地 provider + 一个禁用的 Mojang 远程条目作为种子）。session forward service 按 `priority` / `weight` 依次选择服务器调用上游 hasJoined，命中后可选经新的 `forwardedTextures` 路由代理上游材质。管理员 CRUD API `GET/POST /api/v1/admin/yggdrasil/session-forward-servers`、`GET/PATCH/DELETE /api/v1/admin/yggdrasil/session-forward-servers/{id}`（统一受 `settings` operator scope 约束），前端新增 `AdminYggdrasilForwardingPage`（排序、健康状态、enable / texture-forward 开关）。审计：forwarding server 的 create / update / delete 及每次转发检查均落审计（中英 i18n）。新增文档页《Yggdrasil Forwarding》（中英）并接入文档站导航。
+- **Yggdrasil upstream session forwarding**: `sessionserver/hasJoined` verification can orchestrate local and remote Yggdrasil-compatible session servers. New table `yggdrasil_session_forward_servers` (migration `m20260620_000001`, seeded with a local provider plus one disabled Mojang remote entry). The session forward service selects servers by `priority` / `weight` to call upstream hasJoined, optionally proxying upstream textures via the new `forwardedTextures` route on a hit. Admin CRUD APIs `GET/POST /api/v1/admin/yggdrasil/session-forward-servers`, `GET/PATCH/DELETE /api/v1/admin/yggdrasil/session-forward-servers/{id}` (all governed by the `settings` operator scope); the frontend gains `AdminYggdrasilForwardingPage` (ordering, health status, enable / texture-forward toggles). Audit: forwarding server create / update / delete and every forwarding check are audited (en/zh i18n). New documentation page "Yggdrasil Forwarding" (en/zh) wired into the docs site navigation.
 
-- **外部认证增强**：外部认证身份补齐已验证邮箱的本地校验流程（provider 回调未带已验证邮箱时走本地邮箱补验）；支持基于密码绑定外部身份；新增 auto-provisioning / auto-linking 配置开关、provider 的 allowed email domains 过滤、Microsoft tenant 配置（`consumers` / `organizations` / `common` / custom）、OIDC claim mappings 自定义；外部认证成功后提供 redirect toast 提示。
+- **External authentication enhancements**: external auth identities gain a local verification flow for already-verified emails (when the provider callback carries no verified email, local email supplemental verification kicks in); password-based binding of external identities; new auto-provisioning / auto-linking config switches, per-provider allowed email domains filtering, Microsoft tenant configuration (`consumers` / `organizations` / `common` / custom), custom OIDC claim mappings; external auth success provides a redirect toast.
 
-- **cursor 分页基础设施**：新增 `DateTimeIdCursor` / `DateTimeStringCursor` 游标类型与 `CursorPage` 响应结构（`items` / `total` / `limit` / `next_cursor` / `has_more`），为全系统列表端点的游标分页提供统一抽象。
+- **Cursor pagination infrastructure**: new `DateTimeIdCursor` / `DateTimeStringCursor` cursor types and the `CursorPage` response structure (`items` / `total` / `limit` / `next_cursor` / `has_more`), providing a unified abstraction for system-wide cursor pagination of list endpoints.
 
-- **审计动作与错误码扩展**：新增审计动作 `admin_create_user_ban` / `admin_update_user_ban` / `admin_revoke_user_ban`（group `admin`）与 Yggdrasil session forwarding server 管理及转发检查动作；新增 entity type `UserBan`。新增错误码：`user_ban.not_found` / `user_ban.already_active` / `user_ban.not_active` / `user_ban.duration_invalid` / `user_ban.reason_invalid` / `user_ban.forbidden`。
+- **Audit action and error code extensions**: new audit actions `admin_create_user_ban` / `admin_update_user_ban` / `admin_revoke_user_ban` (group `admin`) plus Yggdrasil session forwarding server management and forwarding check actions; new entity type `UserBan`. New error codes: `user_ban.not_found` / `user_ban.already_active` / `user_ban.not_active` / `user_ban.duration_invalid` / `user_ban.reason_invalid` / `user_ban.forbidden`.
 
 ### Changed
 
-- **依赖升级与 MSRV 调整**：`sysinfo` 升至 0.39，`rust-version`（MSRV）提升至 1.95.0；顺带升级 `aws-sdk-s3` / `redis` / `sea-orm` / `sea-orm-migration` / `@base-ui/react` / `@types/node` / `@typescript/native-preview`，移除未使用的 `papaparse` 依赖及其 vite chunk。
+- **Dependency upgrades and MSRV bump**: `sysinfo` to 0.39, `rust-version` (MSRV) raised to 1.95.0; along the way `aws-sdk-s3` / `redis` / `sea-orm` / `sea-orm-migration` / `@base-ui/react` / `@types/node` / `@typescript/native-preview` upgraded, and the unused `papaparse` dependency and its vite chunk removed.
 
 ---
 
-**统计数据**：
+**Statistics**:
 - 213 files changed, 20810 insertions(+), 4222 deletions(-)
-- 4 commits（3 功能 + 1 依赖升级）
-- 新增 3 个数据库迁移（`m20260619_000001` cursor 分页索引、`m20260620_000001` `yggdrasil_session_forward_servers`、`m20260620_000002` `user_bans` + `user_ban_events`）
+- 4 commits (3 features + 1 dependency upgrade)
+- 3 new database migrations (`m20260619_000001` cursor pagination indexes, `m20260620_000001` `yggdrasil_session_forward_servers`, `m20260620_000002` `user_bans` + `user_ban_events`)
 
 ## [v0.1.0-alpha.6] - 2026-06-19
 
 ### Breaking Changes
 
-- **存储后端统一，旧头像与本地材质路径需迁移**：texture 与 avatar 存储合并到单一 `ObjectStorage` 后端。① 头像 storage_key 统一加 `avatar/` 前缀（`avatar/user/{id}/v{version}/{size}.webp`），升级后数据库里旧 key 的头像将无法读取（返回 `AvatarNotFound`），**用户需重新上传头像**；② `config.toml` 段 `[texture_storage]` 更名为 `[object_storage]`（旧段名经 `#[serde(alias = "texture_storage")]` 仍可加载），默认 `local_root` 由 `textures` 改为 `storage`——**本地部署升级前需把 `textures/` 目录迁移到 `storage/`，或显式配置 `local_root`**；③ 头像存储现在也支持 S3/MinIO（此前仅本地）。
+- **Storage backends unified; legacy avatars and local texture paths need migration**: texture and avatar storage are merged onto a single `ObjectStorage` backend. (1) avatar storage_keys are uniformly prefixed with `avatar/` (`avatar/user/{id}/v{version}/{size}.webp`); after upgrading, avatars with old keys in the database become unreadable (returning `AvatarNotFound`) — **users must re-upload avatars**; (2) the `config.toml` section `[texture_storage]` is renamed to `[object_storage]` (the old name still loads via `#[serde(alias = "texture_storage")]`), and the default `local_root` changes from `textures` to `storage` — **before upgrading a local deployment, migrate the `textures/` directory to `storage/`, or set `local_root` explicitly**; (3) avatar storage now also supports S3/MinIO (previously local only).
 
-- **管理员鉴权模型变更**：所有 `/api/v1/admin/*` 端点不再仅要求 `Admin` 角色，改为 `Admin` **或** 持有对应 scope 的 `Operator`。使用普通 admin token 的第三方脚本不受影响；新增 operator 账号可访问原本 admin-only 端点的子集。
+- **Admin authorization model change**: all `/api/v1/admin/*` endpoints no longer require only the `Admin` role; they now accept `Admin` **or** an `Operator` holding the corresponding scope. Third-party scripts using a plain admin token are unaffected; new operator accounts can access the subsets of previously admin-only endpoints granted to them.
 
-- **管理员 avatar 端点路径迁移**：`GET /api/v1/admin/users/{id}/avatar/{size}` → `GET /api/v1/admin/avatars/users/{id}/{size}`，调用方需更新路径（前端 `adminService` 已同步）。
+- **Admin avatar endpoint path migration**: `GET /api/v1/admin/users/{id}/avatar/{size}` → `GET /api/v1/admin/avatars/users/{id}/{size}`; callers must update paths (the frontend `adminService` is updated in the same change).
 
-- **系统配置分类细分**：`site` / `auth` / `network` / `audit` / `runtime` / `yggdrasil` 拆为多个子分类（如 `auth.session` / `auth.registration` / `auth.recovery` / `auth.login` / `auth.email_policy` / `yggdrasil.metadata` 等），管理后台设置 UI 分类与 `SYSTEM_CONFIG_ALLOWED_CATEGORIES` 白名单随之变化——按旧分类名查询的外部脚本需适配。
+- **System config categories regrouped**: `site` / `auth` / `network` / `audit` / `runtime` / `yggdrasil` are split into multiple sub-categories (e.g. `auth.session` / `auth.registration` / `auth.recovery` / `auth.login` / `auth.email_policy` / `yggdrasil.metadata`); the admin settings UI categories and the `SYSTEM_CONFIG_ALLOWED_CATEGORIES` whitelist change accordingly — external scripts querying by old category names must adapt.
 
 ### Added
 
-- **公共材质库（public texture library）**：面向所有用户的公共皮肤 / 披风浏览与选用体系。公共浏览无需登录：`GET /api/v1/texture-library/tags`（标签列表，支持 keyword 搜索 + 分页）、`GET /api/v1/texture-library/textures`（公共材质列表，支持 `keyword`、`texture_type`、`tag_ids` 逗号分隔最多 16 个、`tag_search_method`=`all`|`any` 默认 `all`）、`GET /api/v1/texture-library/textures/{texture_id}`（详情）。公共库过滤条件为 `is_wardrobe_item = true AND visibility = Public`。登录用户可 `POST /api/v1/texture-library/textures/{texture_id}/copy` 将公共材质复制到自己衣橱（body `CopyPublicTextureReq { display_name?: NullablePatch<String> }`，后端按 hash + user_id + texture_type + model 命中既有衣橱条目则复用，否则建 `visibility=Private` 副本并复制源材质全部标签绑定）。衣橱端点扩展：`GET /api/v1/wardrobe/tags`、`PATCH /api/v1/wardrobe/textures/{texture_id}`（更新 display_name / visibility）、`PUT /api/v1/wardrobe/textures/{texture_id}/tags`（批量替换标签），`POST /api/v1/wardrobe/textures/{texture_type}` 上传 multipart 新增可选 `name` / `display_name` 字段。数据层迁移 `m20260618_000004_texture_library_metadata`：给 `minecraft_textures` 加 `display_name`（VARCHAR 96，null）、`library_status`（VARCHAR 24，default `private`，索引 `idx_minecraft_textures_library_status`）；新建 `minecraft_texture_tags`（`normalizedName` unique、`color` default `#64748b`、`sortOrder`，索引 `idx_minecraft_texture_tags_name_unique` / `idx_minecraft_texture_tags_sort`）与 `minecraft_texture_tag_binding`（双向 CASCADE，复合 unique `idx_minecraft_texture_tag_bindings_unique(texture_id, tag_id)`）两张表。
+- **Public texture library**: a public skin / cape browsing and adoption system for all users. Public browsing requires no login: `GET /api/v1/texture-library/tags` (tag list, keyword search + pagination), `GET /api/v1/texture-library/textures` (public texture list with `keyword`, `texture_type`, `tag_ids` (comma-separated, up to 16), `tag_search_method`=`all`|`any` defaulting to `all`), `GET /api/v1/texture-library/textures/{texture_id}` (detail). The public library filter is `is_wardrobe_item = true AND visibility = Public`. Logged-in users can `POST /api/v1/texture-library/textures/{texture_id}/copy` to copy a public texture into their wardrobe (body `CopyPublicTextureReq { display_name?: NullablePatch<String> }`; the backend reuses an existing wardrobe entry on hash + user_id + texture_type + model match, otherwise creates a `visibility=Private` copy carrying all of the source texture's tag bindings). Wardrobe endpoint extensions: `GET /api/v1/wardrobe/tags`, `PATCH /api/v1/wardrobe/textures/{texture_id}` (update display_name / visibility), `PUT /api/v1/wardrobe/textures/{texture_id}/tags` (batch-replace tags), and the wardrobe upload `POST /api/v1/wardrobe/textures/{texture_type}` multipart gains optional `name` / `display_name` fields. Data-layer migration `m20260618_000004_texture_library_metadata`: adds `display_name` (VARCHAR 96, null), `library_status` (VARCHAR 24, default `private`, index `idx_minecraft_textures_library_status`) to `minecraft_textures`; creates `minecraft_texture_tags` (`normalizedName` unique, `color` default `#64748b`, `sortOrder`, indexes `idx_minecraft_texture_tags_name_unique` / `idx_minecraft_texture_tags_sort`) and `minecraft_texture_tag_binding` (bidirectional CASCADE, composite unique `idx_minecraft_texture_tag_bindings_unique(texture_id, tag_id)`).
 
-- **材质库审核工作流（review）**：`MinecraftTextureLibraryStatus` 状态机 `private` / `pending_review` / `published` / `rejected`。普通用户提交：`review_required=true` 走 `private`→`pending_review`，`false` 直接 →`published`（立即写 `library_reviewed_at`，reviewer 留空）；撤回回到 `private` 并清空时间戳。管理员（`RequireAdminOrScope(OperatorScope::TextureLibrary)`）端点：`GET /api/v1/admin/texture-library/textures`（支持 keyword / texture_type / visibility / library_status / published / tag_ids / tag_search_method 过滤）、`GET /api/v1/admin/texture-library/textures/{texture_id}`、`POST .../approve`（body `ReviewTextureLibraryTextureReq { review_note?, tag_ids? }`，要求 `visibility=public`）、`POST .../reject`（`review_note` 必填，≤512 字符）、`POST .../unpublish`（note 可选，副作用：调用 `handle_pending_for_texture` 把该材质所有 `pending` 举报自动置为 `accepted`）。迁移 `m20260618_000006_texture_library_review` 给 `minecraft_textures` 加 `library_submitted_at` / `library_reviewed_at` / `library_reviewer_user_id`（i64 null）/ `library_review_note`（text null）四列 + `idx_minecraft_textures_library_public` / `idx_minecraft_textures_library_review_queue` / `idx_minecraft_textures_user_library_status` 三索引。
+- **Texture library review workflow**: the `MinecraftTextureLibraryStatus` state machine `private` / `pending_review` / `published` / `rejected`. User submission: with `review_required=true` it goes `private`→`pending_review`, otherwise directly →`published` (writing `library_reviewed_at` immediately, reviewer left empty); withdrawing returns to `private` and clears the timestamps. Administrator (`RequireAdminOrScope(OperatorScope::TextureLibrary)`) endpoints: `GET /api/v1/admin/texture-library/textures` (filterable by keyword / texture_type / visibility / library_status / published / tag_ids / tag_search_method), `GET /api/v1/admin/texture-library/textures/{texture_id}`, `POST .../approve` (body `ReviewTextureLibraryTextureReq { review_note?, tag_ids? }`, requires `visibility=public`), `POST .../reject` (`review_note` required, ≤512 chars), `POST .../unpublish` (note optional, side effect: calls `handle_pending_for_texture` to auto-accept all `pending` reports for the texture). Migration `m20260618_000006_texture_library_review` adds `library_submitted_at` / `library_reviewed_at` / `library_reviewer_user_id` (i64 null) / `library_review_note` (text null) to `minecraft_textures` plus indexes `idx_minecraft_textures_library_public` / `idx_minecraft_textures_library_review_queue` / `idx_minecraft_textures_user_library_status`.
 
-- **材质库举报工作流（reports）**：新表 `minecraft_texture_reports`（迁移 `m20260618_000007_texture_library_reports`，三 FK：texture CASCADE / reporter CASCADE / handler SET NULL，索引 `idx_texture_reports_status_created` / `idx_texture_reports_texture_status` / `idx_texture_reports_reporter_status`）。`MinecraftTextureReportReason`：`inappropriate` / `offensive` / `copyright` / `misleading` / `broken` / `spam` / `other`；`MinecraftTextureReportStatus`：`pending` / `accepted` / `rejected`。用户端点 `POST /api/v1/texture-library/textures/{texture_id}/reports`（body `CreateTextureReportReq { reason 必填, message? ≤1000 字符 }`），前置校验：材质须 `published` + `visibility=public`、不能举报自己、同用户同材质仅一条 `pending`。管理员端点 `GET /api/v1/admin/texture-library/reports`、`GET .../reports/{report_id}`、`POST .../reports/{report_id}/accept`（副作用：把被举报材质下架 `library_status`→`private`，即 accept = 自动 unpublish）、`POST .../reports/{report_id}/reject`（仅改举报状态）；accept/reject 均要求举报当前为 `pending`。
+- **Texture library report workflow**: new table `minecraft_texture_reports` (migration `m20260618_000007_texture_library_reports`, three FKs: texture CASCADE / reporter CASCADE / handler SET NULL, indexes `idx_texture_reports_status_created` / `idx_texture_reports_texture_status` / `idx_texture_reports_reporter_status`). `MinecraftTextureReportReason`: `inappropriate` / `offensive` / `copyright` / `misleading` / `broken` / `spam` / `other`; `MinecraftTextureReportStatus`: `pending` / `accepted` / `rejected`. User endpoint `POST /api/v1/texture-library/textures/{texture_id}/reports` (body `CreateTextureReportReq { reason required, message? ≤1000 chars }`), with preconditions: texture must be `published` + `visibility=public`, no self-reporting, one `pending` report per user per texture. Admin endpoints `GET /api/v1/admin/texture-library/reports`, `GET .../reports/{report_id}`, `POST .../reports/{report_id}/accept` (side effect: unpublishes the reported texture, `library_status`→`private`, i.e. accept = auto unpublish), `POST .../reports/{report_id}/reject` (changes only the report status); accept/reject both require the report to be `pending`.
 
-- **衣橱→公共库提交工作流（wardrobe submission）**：普通用户把衣橱材质提交进公共库，挂 `/api/v1/wardrobe` scope——`POST /api/v1/wardrobe/textures/{texture_id}/library-submission`（前置 `texture_library_enabled=true`、材质须为当前用户衣橱项且 `visibility=public`，按 `texture_library_review_required` 决定进 `pending_review` 还是直接 `published`）、`DELETE /api/v1/wardrobe/textures/{texture_id}/library-submission`（撤回，清空审核字段回 `private`）。
+- **Wardrobe → public library submission workflow**: regular users submit wardrobe textures into the public library, mounted under the `/api/v1/wardrobe` scope — `POST /api/v1/wardrobe/textures/{texture_id}/library-submission` (preconditions `texture_library_enabled=true`, texture must be a wardrobe item of the current user with `visibility=public`; enters `pending_review` or `published` directly depending on `texture_library_review_required`), `DELETE /api/v1/wardrobe/textures/{texture_id}/library-submission` (withdraw, clearing review fields back to `private`).
 
-- **Operator 角色与细粒度管理 scope**：`UserRole` 新增 `Operator`（DB 值 `"operator"`），形成 `Admin` > `Operator` > `User` 三级。`OperatorScope` 枚举 8 值（snake_case，DB 长度 32）：`overview` / `users` / `profiles` / `texture_library` / `audit` / `tasks` / `settings` / `external_auth`。迁移 `m20260618_000005_operator_scopes` 新建 `user_operator_scopes` 表（`userId` + `scope` + 复合 unique `(user_id, scope)`，FK→users CASCADE）。新增鉴权中间件 `RequireAdminOrScope(OperatorScope)`：`role.is_admin() || (role == Operator && operator_scopes.contains(scope))`，否则 `auth_admin_required`；`/admin/*` 每个子路由独立挂载对应 scope。安全规则 `normalize_role_and_scopes`：请求同时给 `role=Admin` 且带 `operator_scopes` 时自动降级为 Operator（避免带 scope 的 super admin）；super admin（`id=1`）角色 / 状态 / scopes 修改一律拒绝且不可删除；`AuthUserInfo` 仅对 `Operator` 加载 scopes。前端经 `GET /auth/check` 的 `operator_scopes` 字段驱动导航。
+- **Operator role and fine-grained management scopes**: `UserRole` gains `Operator` (DB value `"operator"`), forming the `Admin` > `Operator` > `User` hierarchy. The `OperatorScope` enum has 8 values (snake_case, DB length 32): `overview` / `users` / `profiles` / `texture_library` / `audit` / `tasks` / `settings` / `external_auth`. Migration `m20260618_000005_operator_scopes` creates the `user_operator_scopes` table (`userId` + `scope` + composite unique `(user_id, scope)`, FK→users CASCADE). New auth middleware `RequireAdminOrScope(OperatorScope)`: `role.is_admin() || (role == Operator && operator_scopes.contains(scope))`, otherwise `auth_admin_required`; each `/admin/*` sub-route mounts its own scope. Security rule `normalize_role_and_scopes`: a request carrying both `role=Admin` and `operator_scopes` is automatically downgraded to Operator (avoiding scoped super admins); role / status / scope modifications and deletion of the super admin (`id=1`) are always rejected; `AuthUserInfo` loads scopes only for `Operator`. The frontend drives navigation from the `operator_scopes` field of `GET /auth/check`.
 
-- **自托管图片验证码（captcha）系统**：基于 `captcha-rs` 本地渲染 JPEG base64（180×54~64 px），不依赖第三方服务；字符集剔除易混淆字符（仅 `2-9 A C D E F G H J K M N P Q R T W X Y`）。校验由 `RuntimeCaptchaPolicy` 在 `POST /auth/login`、`POST /auth/register`、`POST /auth/users/invitations/{token}/accept`、`POST /auth/register/resend-activation` 四端点按需触发 `verify_if_required`。挑战端点（公开）：`GET /auth/captcha/policy`（返回 `PublicCaptchaPolicyResp`，各 `*_required` = `enabled && 子开关`）、`POST /auth/captcha`（返回 `CaptchaChallengeResponse { challenge_id, image_base64, mime: "image/jpeg", expires_in }`）。挑战存缓存 key `auth:captcha:{challenge_id}`（SHA-256 answer hash + `attempts`/`max_attempts`/`expires_at`），失败累加达上限删除，answer 归一化（去空白 + 转大写）。配置组 `captcha`：`auth_captcha_enabled`（默认 `false`）、`auth_captcha_login_required` / `auth_captcha_register_required` / `auth_captcha_invitation_accept_required` / `auth_captcha_register_activation_resend_required`（默认均 `true`）、`auth_captcha_preset`（`readable` / `balanced` 默认 / `hardened`）、`auth_captcha_ttl_secs`（默认 120）、`auth_captcha_length`（4–8，默认 5）、`auth_captcha_max_attempts`（1–10，默认 3）。新增 config action `preview_captcha` 供管理后台预览不同参数下的图片（不写审计）。前端 `useCaptchaChallenge` + `CaptchaField` 组件接入登录 / 邀请 / 注册 / 重发激活表单。
+- **Self-hosted image captcha system**: JPEG base64 rendered locally via `captcha-rs` (180×54~64 px), no third-party service; the character set excludes easily confused characters (only `2-9 A C D E F G H J K M N P Q R T W X Y`). Verification is triggered per-endpoint by `RuntimeCaptchaPolicy` on `POST /auth/login`, `POST /auth/register`, `POST /auth/users/invitations/{token}/accept`, `POST /auth/register/resend-activation` via `verify_if_required`. Challenge endpoints (public): `GET /auth/captcha/policy` (returns `PublicCaptchaPolicyResp`, each `*_required` = `enabled && sub-switch`), `POST /auth/captcha` (returns `CaptchaChallengeResponse { challenge_id, image_base64, mime: "image/jpeg", expires_in }`). Challenges are stored under cache key `auth:captcha:{challenge_id}` (SHA-256 answer hash + `attempts`/`max_attempts`/`expires_at`), deleted after the failure limit, answers normalized (whitespace stripped + uppercased). Config group `captcha`: `auth_captcha_enabled` (default `false`), `auth_captcha_login_required` / `auth_captcha_register_required` / `auth_captcha_invitation_accept_required` / `auth_captcha_register_activation_resend_required` (all default `true`), `auth_captcha_preset` (`readable` / `balanced` default / `hardened`), `auth_captcha_ttl_secs` (default 120), `auth_captcha_length` (4–8, default 5), `auth_captcha_max_attempts` (1–10, default 3). New config action `preview_captcha` lets the admin panel preview images under different parameters (no audit write). The frontend wires `useCaptchaChallenge` + a `CaptchaField` component into the login / invitation / register / resend-activation forms.
 
-- **CPU 材质预览渲染**：新增独立 crate `aster-texture-renderer`（CPU-only，无 GPU 依赖），为材质库提供 2D / 3D 预览 PNG。公开端点 `GET /api/v1/texture-previews/{hash}/{file_name}` 返回 `image/png`（走 `conditional_bytes_response`）。新增 `texture_preview_*` 运行时配置：`texture_preview_engine`（`skin-3d` 默认 / `skin-2d`）、`texture_preview_quality_profile`（`fast` / `default` / `quality`）、`texture_preview_width` / `texture_preview_height` / `texture_preview_background` / `texture_preview_show_outer_layer`，及 3D 参数（`scale` / `pitch` / `front_yaw` / `back_yaw` / `spacing` / `x_offset` / `y_offset` / `center_y` / `supersampling`）与 2D 参数（`padding` / `spacing`）。
+- **CPU texture preview rendering**: new standalone crate `aster-texture-renderer` (CPU-only, no GPU dependency) provides 2D / 3D preview PNGs for the texture library. Public endpoint `GET /api/v1/texture-previews/{hash}/{file_name}` returns `image/png` (via `conditional_bytes_response`). New `texture_preview_*` runtime config: `texture_preview_engine` (`skin-3d` default / `skin-2d`), `texture_preview_quality_profile` (`fast` / `default` / `quality`), `texture_preview_width` / `texture_preview_height` / `texture_preview_background` / `texture_preview_show_outer_layer`, plus 3D parameters (`scale` / `pitch` / `front_yaw` / `back_yaw` / `spacing` / `x_offset` / `y_offset` / `center_y` / `supersampling`) and 2D parameters (`padding` / `spacing`).
 
-- **审计动作与错误码扩展**：新增审计动作 `minecraft_texture_library_submit` / `_withdraw`（group `user`）、`minecraft_texture_library_approve` / `_reject` / `_unpublish`（group `admin`）、`minecraft_texture_report_create`（group `user`）、`minecraft_texture_report_accept` / `_reject`（group `admin`）。新增错误码：`auth.captcha_required` / `auth.captcha_invalid` / `auth.captcha_expired`、`wardrobe.texture_name_invalid` / `wardrobe.texture_name_taken`、`texture_library.tag_not_found` / `tag_name_invalid` / `tag_color_invalid` / `tag_name_taken` / `texture_not_found` / `disabled` / `texture_not_public` / `texture_not_pending` / `texture_not_published` / `review_note_invalid`、`texture_report.texture_not_reportable` / `self_report_not_allowed` / `pending_exists` / `message_invalid` / `not_found` / `not_pending`。
+- **Audit action and error code extensions**: new audit actions `minecraft_texture_library_submit` / `_withdraw` (group `user`), `minecraft_texture_library_approve` / `_reject` / `_unpublish` (group `admin`), `minecraft_texture_report_create` (group `user`), `minecraft_texture_report_accept` / `_reject` (group `admin`). New error codes: `auth.captcha_required` / `auth.captcha_invalid` / `auth.captcha_expired`, `wardrobe.texture_name_invalid` / `wardrobe.texture_name_taken`, `texture_library.tag_not_found` / `tag_name_invalid` / `tag_color_invalid` / `tag_name_taken` / `texture_not_found` / `disabled` / `texture_not_public` / `texture_not_pending` / `texture_not_published` / `review_note_invalid`, `texture_report.texture_not_reportable` / `self_report_not_allowed` / `pending_exists` / `message_invalid` / `not_found` / `not_pending`.
 
-- **材质库运行时配置**：新增 `texture_library_enabled`（默认 `true`）与 `texture_library_review_required`（默认 `true`），经 `PublicTextureLibraryConfig` 暴露到 `/api/v1/frontend-config`，前端据此控制侧栏 / 页脚 / 首页 CTA 可见性。
+- **Texture library runtime config**: new `texture_library_enabled` (default `true`) and `texture_library_review_required` (default `true`), exposed to `/api/v1/frontend-config` via `PublicTextureLibraryConfig`; the frontend uses them to control sidebar / footer / homepage CTA visibility.
 
 ### Changed
 
-- **存储后端统一（object_storage）**：`TextureStorage` trait 改名为 `ObjectStorage`，metadata 结构 `TextureBlobMetadata` → `ObjectBlobMetadata`，工厂 `create_object_storage()` 接受 `""` / `local` / `s3` / `minio`；`AppState.texture_storage` → `object_storage`，runtime trait `TextureStorageRuntimeState` → `ObjectStorageRuntimeState`。`avatar_storage.rs` 由 174 行瘦身到 74 行，删除本地目录清理逻辑（`cleanup_empty_avatar_dirs` / `normalize_absolute_path`），改用 `object_storage().put_file` / `get_stream` / `delete`。错误码 `MinecraftTextureStorageFailed` → `MinecraftObjectStorageFailed`，wire code 字符串 `minecraft_texture.storage_failed` 保持不变（协议层兼容）。无 schema 迁移，配置层变更经 `ensure_defaults` 的 `delete_deprecated_keys()` 启动清理。升级影响见上方 Breaking Changes。
+- **Storage backend unified (object_storage)**: the `TextureStorage` trait is renamed `ObjectStorage`, metadata struct `TextureBlobMetadata` → `ObjectBlobMetadata`, factory `create_object_storage()` accepts `""` / `local` / `s3` / `minio`; `AppState.texture_storage` → `object_storage`, runtime trait `TextureStorageRuntimeState` → `ObjectStorageRuntimeState`. `avatar_storage.rs` slims from 174 to 74 lines, dropping local directory cleanup logic (`cleanup_empty_avatar_dirs` / `normalize_absolute_path`) in favor of `object_storage().put_file` / `get_stream` / `delete`. Error code `MinecraftTextureStorageFailed` → `MinecraftObjectStorageFailed`; the wire code string `minecraft_texture.storage_failed` is unchanged (protocol-level compatibility). No schema migration; the config-layer change is cleaned up at startup via `ensure_defaults`'s `delete_deprecated_keys()`. See Breaking Changes above for upgrade impact.
 
-- **衣橱材质元数据响应结构**：`MinecraftWardrobeTextureMetadata` 新增 `name` / `display_name` / `library_status` / `tags` / `preview_url` 字段；上传 multipart 新增可选 `display_name` / `name` 字段。
+- **Wardrobe texture metadata response structure**: `MinecraftWardrobeTextureMetadata` gains `name` / `display_name` / `library_status` / `tags` / `preview_url` fields; the upload multipart gains optional `display_name` / `name` fields.
 
-- **PWA 更新检测增强**：`usePwaUpdate` 抽出 `requestServiceWorkerUpdate(reg, reason)`（按 `registered` / `interval` / `visibility` reason 打 debug 日志并捕获 `update()` 失败），注册成功后立即检查一次，新增 `visibilitychange` 回前台检查，effect teardown 清理 interval 与监听；`vite.config.ts` 的 `VitePWA.registerType` 由 `prompt` 改为 `autoUpdate`，新版自动应用而非提示用户确认（附带修复了旧版注册 interval 永不清理的资源泄漏）。
+- **PWA update detection enhanced**: `usePwaUpdate` extracts `requestServiceWorkerUpdate(reg, reason)` (debug logging per `registered` / `interval` / `visibility` reason, capturing `update()` failures), checks once immediately after successful registration, adds a `visibilitychange` foreground check, and the effect teardown cleans up the interval and listeners; `vite.config.ts`'s `VitePWA.registerType` changes from `prompt` to `autoUpdate`, applying new versions automatically instead of asking the user (this also fixes the old registration interval never being cleaned up).
 
-- **conditional_bytes_response 增加 `Content-Length` 响应头**，影响所有 bytes 响应（avatar / 静态资源 / texture / 默认皮肤）的客户端缓存与范围请求行为。
+- **conditional_bytes_response gains a `Content-Length` response header**, affecting client caching and range request behavior for all bytes responses (avatar / static assets / texture / default skins).
 
-- **新增系统配置值类型 `StringEnum`**（含 `string_enum_set` 存储），供 captcha preset 等单选枚举使用；直接读 `system_config` 表的外部工具需感知新类型。
+- **New system config value type `StringEnum`** (with `string_enum_set` storage) for single-choice enums like the captcha preset; external tools reading the `system_config` table directly must be aware of the new type.
 
-- **孤儿材质清理匹配收紧**：`maintenance.rs` 仅匹配合法的两位 hex 前缀 + 64 位 hex hash 的 storage key，避免误删。
+- **Orphan texture cleanup matching tightened**: `maintenance.rs` only matches storage keys consisting of a valid two-digit hex prefix + a 64-digit hex hash, avoiding accidental deletions.
 
-- **健壮性加固**：`src`、`main`、`migration`、`aster-texture-renderer` 四个 crate 启用 `clippy::panic` deny，shutdown / mail sender / rate limiter / external auth providers / config helpers 中的 `expect` / `unwrap` / `panic` 替换为错误传播。
+- **Robustness hardening**: the `src`, `main`, `migration` and `aster-texture-renderer` crates enable `clippy::panic` deny; `expect` / `unwrap` / `panic` in shutdown / mail sender / rate limiter / external auth providers / config helpers are replaced with error propagation.
 
 ### Removed
 
-- 移除系统配置项 `avatar_dir`（含 `normalize_avatar_dir_config_value`、`DEFAULT_AVATAR_DIR`），启动时由 `delete_deprecated_keys()` 自动清理；头像根目录现由 `[object_storage]` 统一决定。
+- Removed the system config entries `avatar_dir` (with `normalize_avatar_dir_config_value`, `DEFAULT_AVATAR_DIR`), auto-cleaned at startup by `delete_deprecated_keys()`; the avatar root directory is now governed solely by `[object_storage]`.
 
 ---
 
-**统计数据**：
+**Statistics**:
 - 275 files changed, 33,142 insertions(+), 3,866 deletions(-)
-- 4 commits（3 功能 + 1 重构）
-- 新增 4 个数据库迁移（`m20260618_000004` ~ `m20260618_000007`），新表 `minecraft_texture_tags` / `minecraft_texture_tag_binding` / `user_operator_scopes` / `minecraft_texture_reports`，新字段 `minecraft_textures.display_name` / `library_status` / `library_submitted_at` / `library_reviewed_at` / `library_reviewer_user_id` / `library_review_note`
+- 4 commits (3 features + 1 refactor)
+- 4 new database migrations (`m20260618_000004` ~ `m20260618_000007`), new tables `minecraft_texture_tags` / `minecraft_texture_tag_binding` / `user_operator_scopes` / `minecraft_texture_reports`, new fields `minecraft_textures.display_name` / `library_status` / `library_submitted_at` / `library_reviewed_at` / `library_reviewer_user_id` / `library_review_note`
 
 ## [v0.1.0-alpha.5] - 2026-06-18
 
 ### Added
 
-- **S3 / MinIO 存储后端**：`texture_storage.backend` 配置为 `s3` 或 `minio`（两者等价）时启用 `S3TextureStorage`，`local` 保持本地实现。基于 `aws-sdk-s3`，兼容 AWS S3 / MinIO / RustFS 等任意 S3 兼容服务（经 `endpoint` + `force_path_style` 适配），默认 region `us-east-1`，超时 connect 5s / read 30s / operation 60s。新增配置项 `[texture_storage.s3].base_path`（桶内前缀，默认空）。**关键行为：数据库里的 storage_key 永远不含 base_path 前缀**——S3 后端在每次对象存储调用时动态拼接 `base_path/key`，返回上层仍为裸 key，本地与 S3 后端可无损切换。上传走服务端 streaming（`ByteStream::from_path`，content-type 固定 `image/png`），不提供 presigned URL 客户端上传。key 净化拒绝绝对路径 / `\` / 尾斜杠 / `..` / 空段。404 统一映射 `record_not_found`，其余 SDK 错误带 `http_status`/`code`/`message`/`source chain` 完整记录。集成测试用 rustfs testcontainers 验证。
+- **S3 / MinIO storage backend**: when `texture_storage.backend` is set to `s3` or `minio` (equivalent), `S3TextureStorage` is enabled; `local` keeps the local implementation. Based on `aws-sdk-s3`, compatible with any S3-compatible service such as AWS S3 / MinIO / RustFS (via `endpoint` + `force_path_style`), default region `us-east-1`, timeouts connect 5s / read 30s / operation 60s. New config `[texture_storage.s3].base_path` (in-bucket prefix, default empty). **Key behavior: storage_keys in the database never contain the base_path prefix** — the S3 backend joins `base_path/key` dynamically on every object storage call and still returns the bare key upstream, so local and S3 backends can switch losslessly. Uploads use server-side streaming (`ByteStream::from_path`, content-type fixed `image/png`) with no presigned-URL client uploads. Key sanitization rejects absolute paths / `\` / trailing slashes / `..` / empty segments. 404s map uniformly to `record_not_found`; other SDK errors are logged with the full `http_status`/`code`/`message`/`source chain`. Integration tests verify with rustfs testcontainers.
 
-- **管理员概览工作台**：新增 `GET /api/v1/admin/overview`（`JwtAuth` + `RequireAdmin`），返回汇总 / 服务状态 / 系统健康 / 活跃趋势 / 最近活动 / 系统信息。汇总含 7 个计数（总用户、Minecraft profile 数、材质数、活跃 session、活跃 Yggdrasil token、processing / pending 后台任务）；服务状态含 5 项固定巡检（database / yggdrasil / session / texture_storage 显示 backend 名 / background_tasks，pending>0 降级 warning）；活跃趋势固定 7 天 UTC 日聚合，每天 4 指标（活跃用户去重、活跃玩家按 Yggdrasil 认证动作、新增材质、Yggdrasil API 调用次数）；系统健康合并最新 `SystemHealthCheck` 与 `YggdrasilStorageConsistencyCheck` 任务结果（worst status 合并，failed→Unhealthy、pending→Degraded）。前端新增 `AdminOverviewPage`（路由 `/admin`：hero 健康状态 + 健康横幅 + 汇总卡片 + 趋势图 + 最近审计 + 服务状态 + 快捷入口 + 系统信息）与 `OverviewTrendChartContent`（Recharts 折线图，4 条线 lazy 加载），配套 `StatusIndicator` 组件与中英 i18n。
+- **Admin overview workbench**: new `GET /api/v1/admin/overview` (`JwtAuth` + `RequireAdmin`) returning summary / service status / system health / activity trends / recent activity / system info. Summary contains 7 counters (total users, Minecraft profiles, textures, active sessions, active Yggdrasil tokens, processing / pending background tasks); service status contains 5 fixed checks (database / yggdrasil / session / texture_storage showing the backend name / background_tasks, degraded to warning when pending>0); activity trends are fixed 7-day UTC daily aggregates with 4 metrics per day (distinct active users, active players by Yggdrasil auth actions, new textures, Yggdrasil API call counts); system health merges the latest `SystemHealthCheck` and `YggdrasilStorageConsistencyCheck` task results (worst-status merge, failed→Unhealthy, pending→Degraded). The frontend gains `AdminOverviewPage` (route `/admin`: hero health status + health banner + summary cards + trend chart + recent audit + service status + quick entries + system info) and `OverviewTrendChartContent` (Recharts line chart, 4 lines lazy-loaded), plus the `StatusIndicator` component and en/zh i18n.
 
-- **CDN / 对象存储 texture URL**：新增运行时配置 `yggdrasil_texture_public_base_url`（默认空，`requires_restart=false`）。对已上传材质（有 storage_key），textures property 的 URL 优先使用 `{texture_public_base_url}/{storage_key}`，未配置则回退既有 `{public_base_url}/textures/{hash}` 或 `/api/yggdrasil/textures/{hash}`，三者全空时报 config error。`texture_public_base_url` 的 host 自动并入 skinDomains 白名单（去重）。配合 S3/MinIO 后端可将材质直走 CDN / 对象存储公网域名，绕开 Yggdrasil API 路由。
+- **CDN / object storage texture URLs**: new runtime config `yggdrasil_texture_public_base_url` (default empty, `requires_restart=false`). For uploaded textures (with a storage_key), the textures property URL prefers `{texture_public_base_url}/{storage_key}`; if unset it falls back to the existing `{public_base_url}/textures/{hash}` or `/api/yggdrasil/textures/{hash}`; if all three are empty a config error is raised. The `texture_public_base_url` host is automatically added to the skinDomains allowlist (deduplicated). Combined with an S3/MinIO backend, textures can go straight through a CDN / object storage public domain, bypassing the Yggdrasil API routes.
 
-- **通用 HTTP base URL 规范化工具**：新增 `utils/url.rs::normalize_http_base_url`（trim + 去尾斜杠 + 校验 http/https + host，可选禁止 query/fragment）。`normalize_public_base_url`、`normalize_required_public_base_url`、`normalize_gravatar_base_url_config_value`、S3 `endpoint` 规范化统一改用该工具。
+- **Generic HTTP base URL normalization utility**: new `utils/url.rs::normalize_http_base_url` (trim + trailing-slash removal + http/https + host validation, optionally forbidding query/fragment). `normalize_public_base_url`, `normalize_required_public_base_url`, `normalize_gravatar_base_url_config_value` and the S3 `endpoint` normalization all switch to it.
 
-- **审计日志活跃聚合索引**：新增迁移 `m20260618_000003_audit_log_activity_indexes`，在 `audit_logs` 上创建复合索引 `idx_audit_logs_action_created_user(action, created_at, user_id)`，覆盖管理员概览 7 天活跃趋势的 `COUNT(DISTINCT user_id) WHERE action IN (...) AND created_at BETWEEN ...` 等聚合查询，避免全表扫描。
+- **Audit log activity aggregate index**: new migration `m20260618_000003_audit_log_activity_indexes` creates the composite index `idx_audit_logs_action_created_user(action, created_at, user_id)` on `audit_logs`, covering aggregate queries like the admin overview's 7-day activity trend `COUNT(DISTINCT user_id) WHERE action IN (...) AND created_at BETWEEN ...` and avoiding full table scans.
 
-- **文档站导航重排**：文档站从 2 大组拆为 6 大组（开始 / 玩家使用 / 接入协议 / 管理维护 / 部署 / 项目参考），新增双语页面：使用指南总览、管理员指南、常见问题速查、故障排查（按症状分流）、启动器填写、文档贡献说明、部署总览（上线前检查 / 公开 URL / 反向代理 / 持久化 / 备份 / 验收）。`storage.md` S3/minio 从「预留未实现」补全为完整使用说明（含 base_path、CORS 要求、CDN URL），`configuration.md` 补充 `yggdrasil_texture_public_base_url` 与 CORS 要求。
+- **Docs site navigation regrouped**: the docs site is reorganized from 2 groups into 6 (Getting started / Player usage / Protocol integration / Administration / Deployment / Project reference), with new bilingual pages: usage guide overview, admin guide, quick FAQ, troubleshooting (routed by symptom), launcher setup, documentation contribution guide, and deployment overview (pre-launch checklist / public URLs / reverse proxy / persistence / backup / acceptance). `storage.md`'s S3/minio section is completed from "reserved, not implemented" into full usage documentation (base_path, CORS requirements, CDN URLs), and `configuration.md` documents `yggdrasil_texture_public_base_url` with its CORS requirements.
 
 ### Changed
 
-- **存储一致性检查改为只校验 storage key 格式**（性能 + 安全）：旧实现逐个 texture 调 `exists()` + `get_stream()` 重算 SHA-256 比对（N 次 streaming）；新实现改用一次 `list_keys("")` 拉全量 key 集 + `HashSet` 判存在性，hash 比对改为只校验 storage_key 是否符合 `{hash前2位}/{hash}.png` 格式。S3 后端下避免 N+1 次 head/get_object，大幅提速。`TextureErrorKind::Storage` 的 protocol_message 统一为 "Texture storage failed."，不再透传 endpoint/bucket 等内部细节（安全加固）。
+- **Storage consistency check now validates only the storage key format** (performance + security): the old implementation called `exists()` + `get_stream()` per texture and re-hashed SHA-256 comparisons (N streaming reads); the new implementation pulls the full key set with one `list_keys("")` + `HashSet` membership, and hash comparison becomes validating only that storage_key matches the `{hash first 2}/{hash}.png` format. Avoids N+1 head/get_object calls under S3 backends with a large speedup. `TextureErrorKind::Storage`'s protocol_message is unified to "Texture storage failed.", no longer leaking endpoint/bucket internals (security hardening).
 
-- **textures property URL 优先级变化**：已上传材质的 URL 现在优先走对象存储 URL——配置 `yggdrasil_texture_public_base_url` 后路径形态从 `/textures/{hash}` 变为 `{base}/{storage_key}`，客户端 / 启动器缓存的旧 property 会自然刷新，skinDomains 已自动覆盖新 host。
+- **Textures property URL priority change**: uploaded textures now prefer object storage URLs — after configuring `yggdrasil_texture_public_base_url` the path shape changes from `/textures/{hash}` to `{base}/{storage_key}`; properties cached by clients / launchers refresh naturally, and skinDomains automatically covers the new host.
 
-- **base URL 校验收紧（breaking）**：`public_site_url`、`yggdrasil_public_base_url`、gravatar base URL、S3 endpoint 现在统一拒绝带 query 或 fragment 的 URL（此前 public_base_url 会静默忽略）。既有带 `?` / `#` 的配置在保存时会报校验错误。
+- **Base URL validation tightened (breaking)**: `public_site_url`, `yggdrasil_public_base_url`, the gravatar base URL and the S3 endpoint now uniformly reject URLs carrying a query or fragment (previously public_base_url silently ignored them). Existing configurations with `?` / `#` now raise validation errors on save.
 
-- **gravatar base URL 空白回退默认值**：runtime 空白值现在回退 `https://www.gravatar.com/avatar`，此前只 trim 返回空串。
+- **gravatar base URL blank falls back to default**: runtime blank values now fall back to `https://www.gravatar.com/avatar`, previously only trimmed to an empty string.
 
-- **一致性检查失败摘要增强**：失败 summary 现在列出最多 5 条具体 issue（`missing object: texture #N, key K, expected hash H` / `hash/key mismatch: ...`），超出显示 "and N more"。
+- **Consistency check failure summary enhanced**: failure summaries now list up to 5 concrete issues (`missing object: texture #N, key K, expected hash H` / `hash/key mismatch: ...`), with "and N more" beyond.
 
-- **failed runtime task 健康状态回退**：`system_health` 为 None 时回退错误状态文案，不再显示空状态。
+- **Failed runtime task health status fallback**: when `system_health` is None the error status text is used as fallback instead of showing an empty state.
 
 ### Fixed
 
-- **外部认证 provider 查询 N+1**：`external_auth_provider_repo` 新增 `find_by_ids`，`list_links_paginated` 由原 `find_all`（全表扫描）+ 内存过滤改为单次 `WHERE id IN (...)` 查询，provider 表较大时性能显著改善。
+- **External auth provider query N+1**: `external_auth_provider_repo` gains `find_by_ids`; `list_links_paginated` changes from `find_all` (full table scan) + in-memory filtering to a single `WHERE id IN (...)` query, significantly improving performance when the provider table is large.
 
 ---
 
-**统计数据**：
+**Statistics**:
 - 126 files changed, 8,042 insertions(+), 401 deletions(-)
-- 3 commits（1 功能 + 1 重构 + 1 文档）
-- 新增 1 个数据库迁移（`m20260618_000003`）
+- 3 commits (1 feature + 1 refactor + 1 docs)
+- 1 new database migration (`m20260618_000003`)
 
 ## [v0.1.0-alpha.4] - 2026-06-18
 
 ### Added
 
-- **邮箱注册激活流程**：`POST /auth/register` 按 `auth_policy.register_activation_enabled` 分叉——开启且非首位用户时创建 `Active` 但 `email_verified_at` 为空的用户，事务内签发 `RegisterActivation` 校验 token 并 outbox 投递激活邮件，返回 `{ expires_in: 0, requires_activation: true }` 且不下发 cookie；首位用户（自动成为 Admin）与关闭激活的部署仍走旧即时登录路径。新增 `POST /auth/register/resend`（带 `register_activation_resend` 节流，响应不泄露账号是否存在），`GET /auth/contact-verification/confirm` 按 `VerificationPurpose` 分发：`RegisterActivation` 激活账号写 `UserConfirmRegistration` 审计并 302 到 `/login?contact_verification=register-activated`，`ContactChange` 提交 `pending_email`，`PasswordReset` 不在此消费。
+- **Email registration activation flow**: `POST /auth/register` branches on `auth_policy.register_activation_enabled` — when enabled and not the first user, an `Active` user with an empty `email_verified_at` is created, a `RegisterActivation` verification token is issued and an activation email is delivered via outbox inside the transaction, returning `{ expires_in: 0, requires_activation: true }` without setting cookies; the first user (auto-admin) and deployments with activation disabled keep the old immediate-login path. New `POST /auth/register/resend` (with `register_activation_resend` throttling, responses do not leak account existence), and `GET /auth/contact-verification/confirm` dispatches by `VerificationPurpose`: `RegisterActivation` activates the account, writes a `UserConfirmRegistration` audit and 302-redirects to `/login?contact_verification=register-activated`; `ContactChange` submits `pending_email`; `PasswordReset` is not consumed here.
 
-- **密码重置与改密**：新增 `POST /auth/password/reset/request`（按 email 发 `PasswordReset` token，受 `auth_password_reset_request_cooldown` 节流，响应固定文案不泄露账号存在性）、`POST /auth/password/reset/confirm`（消费 token，token 过期返回 410，写 `UserConfirmPasswordReset`）、`PUT /auth/password`（已登录改密，需账号已验证邮箱、校验当前密码、禁止新旧相同，事务内 `update_password_in_connection` + `revoke_sessions_for_user` 并重发 token，逻辑集中在新模块 `auth_service/password_change`，审计 `UserChangePassword`）。配套前端 `/reset-password`、`/force-password-change` 路由与状态横幅。
+- **Password reset and change**: new `POST /auth/password/reset/request` (sends a `PasswordReset` token by email, throttled by `auth_password_reset_request_cooldown`, fixed response text not leaking account existence), `POST /auth/password/reset/confirm` (consumes the token, 410 when expired, writes `UserConfirmPasswordReset`), `PUT /auth/password` (logged-in change, requires a verified email, validates the current password, forbids old==new; inside one transaction `update_password_in_connection` + `revoke_sessions_for_user` re-issuing the token; logic centralized in the new `auth_service/password_change` module, audit `UserChangePassword`). Frontend gains `/reset-password` and `/force-password-change` routes with status banners.
 
-- **用户邀请系统**：仅管理员可发起。新表 `user_invitations`（`token_hash` 唯一、`status` pending/accepted/expired/revoked、`invited_by` Cascade、`accepted_user_id` Set Null、四组索引），TTL 由新配置 `auth_user_invitation_ttl_secs`（默认 7 天）控制。管理端 `POST/GET /admin/users/invitations` 与 `POST /admin/users/invitations/{id}/revoke`，创建时事务内归一化邮箱 + 校验本地邮箱策略 + 生成 token + 吊销同邮箱旧 pending + outbox 投递邀请邮件，响应含 `invitation_url` 与 `mail_queued`；公开端 `GET /auth/invitations/{token}`（无需登录，返回 email / expires_at）、`POST /auth/invitations/{token}/accept`（无需登录，事务内校验 pending/未过期/邮箱策略/邮箱未占用，创建 `Active` 且邮箱已验证的普通用户，CAS `mark_accepted_if_pending` 防并发，审计 `UserRegister`，HTTP 201）。错误码 `AuthInvitationInvalid/Expired/Accepted/Revoked`。审计动作 `AdminCreateInvitation`/`AdminRevokeInvitation`，新增 `AuditEntityType::Invitation`。
+- **User invitation system**: admin-only. New table `user_invitations` (unique `token_hash`, status pending/accepted/expired/revoked, `invited_by` Cascade, `accepted_user_id` Set Null, four index groups), TTL controlled by the new config `auth_user_invitation_ttl_secs` (default 7 days). Admin endpoints `POST/GET /admin/users/invitations` and `POST /admin/users/invitations/{id}/revoke`; on creation the transaction normalizes the email + validates the local email policy + generates the token + revokes older pending invitations of the same email + delivers the invitation mail via outbox, with the response carrying `invitation_url` and `mail_queued`; public endpoints `GET /auth/invitations/{token}` (no login, returns email / expires_at), `POST /auth/invitations/{token}/accept` (no login; inside one transaction validates pending/not-expired/email policy/email availability, creates an `Active` regular user with a verified email, CAS `mark_accepted_if_pending` guards concurrency, audits `UserRegister`, HTTP 201). Error codes `AuthInvitationInvalid/Expired/Accepted/Revoked`. Audit actions `AdminCreateInvitation`/`AdminRevokeInvitation`, new `AuditEntityType::Invitation`.
 
-- **邀请邮件模板**：新增 `MailTemplateCode::UserInvitation`（`user_invitation`），模板文件 `user_invitation.html` + `user_invitation.subject.txt`，占位符 `{{email}}`、`{{invitation_url}}`、`{{site_name}}`、`{{expires_in}}`；新增可配置项 `mail_template_user_invitation_subject`（String）与 `mail_template_user_invitation_html`（Multiline），管理后台邮件模板分组可编辑，过期时长用 `format_mail_duration_seconds` 渲染。
+- **Invitation mail template**: new `MailTemplateCode::UserInvitation` (`user_invitation`), template files `user_invitation.html` + `user_invitation.subject.txt`, placeholders `{{email}}`, `{{invitation_url}}`, `{{site_name}}`, `{{expires_in}}`; new configurable entries `mail_template_user_invitation_subject` (String) and `mail_template_user_invitation_html` (Multiline), editable in the admin panel's mail template group, with expiry rendered via `format_mail_duration_seconds`.
 
-- **Contact verification token 基础设施**：新表 `contact_verification_tokens`（`channel` email / `purpose` register_activation|contact_change|password_reset / `token_hash` 唯一 / `consumed_at`），含 `idx_contact_verification_tokens_single_active` 表达式唯一索引（每用户每 channel+purpose 同时仅一个未消费 token，三库兼容写法）。Repository `contact_verification_token_repo` 提供 `create`/`find_by_token_hash`/`find_latest_active_for_user`/`delete_active_for_user`/`mark_consumed_if_unused`（CAS 防并发消费）/`delete_expired`。`VerificationChannel`、`VerificationPurpose` 落 `DeriveActiveEnum`。
+- **Contact verification token infrastructure**: new table `contact_verification_tokens` (`channel` email / `purpose` register_activation|contact_change|password_reset / unique `token_hash` / `consumed_at`), with the `idx_contact_verification_tokens_single_active` expression unique index (one unconsumed token per user per channel+purpose at a time, multi-DB compatible formulation). Repository `contact_verification_token_repo` provides `create`/`find_by_token_hash`/`find_latest_active_for_user`/`delete_active_for_user`/`mark_consumed_if_unused` (CAS against concurrent consumption)/`delete_expired`. `VerificationChannel` and `VerificationPurpose` are `DeriveActiveEnum`s.
 
-- **邮箱修改流程**：`users` 表新增 `pending_email`（唯一索引）。`POST /auth/email/change` 校验当前账号已验证邮箱、新邮箱通过本地策略且未被占用，事务内写 `pending_email` + 签发 `ContactChange` token + outbox 投递确认邮件，审计 `UserRequestEmailChange`；`POST /auth/email/change/resend` 带 resend 节流，审计 `UserResendEmailChange`；在 `confirm` 端点完成验证后提交 `pending_email` 为正式 email 并清空，审计 `UserConfirmEmailChange`。
+- **Email change flow**: `users` gains a `pending_email` (unique index). `POST /auth/email/change` validates the current account has a verified email and the new email passes the local policy and is unused, then inside one transaction writes `pending_email` + issues a `ContactChange` token + delivers the confirmation email via outbox, auditing `UserRequestEmailChange`; `POST /auth/email/change/resend` is throttled and audits `UserResendEmailChange`; after the confirm endpoint verifies, `pending_email` is promoted to the official email and cleared, auditing `UserConfirmEmailChange`.
 
-- **强制改密（must_change_password）**：`users` 表新增 `must_change_password`（独立迁移 `m20260618_000002`）。新模块 `auth_service/token_scope`：`must_change_password=true` 时签发的 token 带 `password_change` claim，请求仅放行 `(GET /auth/me, PUT /auth/password, POST /auth/logout)` 白名单，其余返回 `AuthPasswordChangeRequired`（错误码 `auth.password_change_required`）；`auth_service` 双向校验 claim 与 DB 状态一致。前端 `/force-password-change` 路由 + `AuthenticatedGate`/`GuestOnlyGate` 在检测到该标记时引导跳转。
+- **Forced password change (must_change_password)**: `users` gains `must_change_password` (standalone migration `m20260618_000002`). New module `auth_service/token_scope`: with `must_change_password=true` issued tokens carry a `password_change` claim and requests only pass the `(GET /auth/me, PUT /auth/password, POST /auth/logout)` allowlist, everything else returns `AuthPasswordChangeRequired` (error code `auth.password_change_required`); `auth_service` cross-checks the claim against the DB state in both directions. Frontend `/force-password-change` route + `AuthenticatedGate`/`GuestOnlyGate` guide the redirect when the flag is detected.
 
-- **管理员创建用户：生成密码 + 强制改密**：`POST /admin/users` 的 `CreateAdminUserReq.password` 改为 `Option<String>`（不传则后端生成临时密码并强制 `must_change_password=true`），username 校验改用 `validate_auth_username`（与普通注册一致的 4-16 位规则）。响应改为 `CreateAdminUserOutput { user, generated_password }`。审计 details 增加 `temporary_password_generated`。前端 `GeneratedPasswordDialog` 一次性展示明文临时密码（只读 + 复制，提示不再展示）。`UpdateAdminUserReq` 同步支持 `must_change_password` 与统一的 8-128 密码上下限。admin user 写路径从 `auth_service` 抽到新模块 `admin_user_service`，并保护 `id=1` 超管不可改 role/status。
+- **Admin user creation: generated password + forced change**: `POST /admin/users`'s `CreateAdminUserReq.password` becomes `Option<String>` (when absent the backend generates a temporary password and forces `must_change_password=true`), and username validation uses `validate_auth_username` (the same 4-16 char rule as regular registration). The response becomes `CreateAdminUserOutput { user, generated_password }`. Audit details add `temporary_password_generated`. The frontend `GeneratedPasswordDialog` shows the plaintext temporary password once (read-only + copy, with a not-shown-again notice). `UpdateAdminUserReq` also supports `must_change_password` and the unified 8-128 password bounds. Admin user write paths move from `auth_service` into the new `admin_user_service` module, protecting the `id=1` super admin from role/status changes.
 
-- **用户删除（硬删 + 级联）**：`DELETE /admin/users/{id}` 调 `admin_user_service::delete_user`，`id=1` 超管禁止删除。级联清理顺序：删本地 avatar 文件 + 清字段 → 遍历该用户 minecraft profile 逐个 `delete_profile_for_user`（含解绑并清无引用 texture blob、撤销选中该 profile 的 yggdrasil token）→ 删全部衣柜材质（含 blob）→ 撤销所有浏览器 session → 撤销所有 launcher token → `users` 表删除（其余表由 FK `on_delete` 级联）。响应 `DeleteAdminUserOutput` 返回各级联清理计数。审计 `AdminDeleteUser`，前端 `audit.ts` 标为 `danger` tone。
+- **User deletion (hard delete + cascade)**: `DELETE /admin/users/{id}` calls `admin_user_service::delete_user`, forbidding deletion of the `id=1` super admin. Cascade order: delete local avatar files + clear fields → per Minecraft profile call `delete_profile_for_user` (unbinding and purging unreferenced texture blobs, revoking Yggdrasil tokens selecting that profile) → delete all wardrobe textures (with blobs) → revoke all browser sessions → revoke all launcher tokens → delete the `users` row (remaining tables cascade via FK `on_delete`). The response `DeleteAdminUserOutput` carries per-stage cleanup counts. Audit `AdminDeleteUser`, marked `danger` tone in the frontend `audit.ts`.
 
-- **Yggdrasil 默认皮肤**：`steve.png` / `alex.png` 经 `include_bytes!` 内嵌进二进制（`texture_service/default_skin`），`for_profile_uuid` 按 UUID 最低位奇偶返回 Alex（Slim）/ Steve（Default），解析失败回退 Steve。`texture_metadata_for_profile` 在无 skin binding 时自动追加默认皮肤（`source = Default`），`properties.rs::texture_property_value` 改为无条件推 textures property 保证协议层可见，`texture_by_hash` 在 DB 未命中时以内嵌默认皮肤兜底返回（200 + `image/png` + immutable ETag + 304 支持）。默认皮肤 SHA-256 常量由测试守护。
+- **Yggdrasil default skins**: `steve.png` / `alex.png` are embedded into the binary via `include_bytes!` (`texture_service/default_skin`); `for_profile_uuid` returns Alex (Slim) / Steve (Default) by the UUID's lowest-bit parity, falling back to Steve on parse failure. `texture_metadata_for_profile` automatically appends the default skin (with `source = Default`) when no skin binding exists, `properties.rs::texture_property_value` now unconditionally emits the textures property to keep protocol-level visibility, and `texture_by_hash` falls back to the embedded default skins on DB misses (200 + `image/png` + immutable ETag + 304 support). Default skin SHA-256 constants are test-guarded.
 
-- **Minecraft Services 兼容层**：新增 Bearer token 鉴权、Mojang 风格 `{"path": "..."}` 错误体的兼容端点——`POST /minecraftservices/player/certificates`（即时生成 2048 位 RSA profile key，`expiresAt = now+48h`、`refreshedAfter = now+36h`，签名项用 dummy）、`GET /minecraftservices/privileges`（`permissive_privileges` 默认全开）、`GET /minecraftservices/player/attributes`、`GET /minecraftservices/privacy/blocklist`（空）、`GET /sessionserver/blockedservers`（404），未匹配路径统一 404。新增运行时配置开关 `yggdrasil_enable_profile_key`（默认 true）与 `yggdrasil_enable_mojang_anti_features`（默认 true）。
+- **Minecraft Services compatibility layer**: new Bearer-authenticated, Mojang-style `{"path": "..."}` error body endpoints — `POST /minecraftservices/player/certificates` (generates a 2048-bit RSA profile key on the fly with `expiresAt = now+48h`, `refreshedAfter = now+36h`, dummy signature entries), `GET /minecraftservices/privileges` (`permissive_privileges` all on by default), `GET /minecraftservices/player/attributes`, `GET /minecraftservices/privacy/blocklist` (empty), `GET /sessionserver/blockedservers` (404); unmatched paths uniformly 404. New runtime config toggles `yggdrasil_enable_profile_key` (default true) and `yggdrasil_enable_mojang_anti_features` (default true).
 
-- **Yggdrasil metadata 扩展**：`YggdrasilMeta` 新增 `links: { homepage, register? }`（homepage 基于 public_site_url；register 仅当 `allow_user_registration` 时出现），`feature` 新增 `enable_profile_key`、`enable_mojang_anti_features`、`username_check`（固定 true）。
+- **Yggdrasil metadata extensions**: `YggdrasilMeta` gains `links: { homepage, register? }` (homepage derived from public_site_url; register present only when `allow_user_registration`), and `feature` gains `enable_profile_key`, `enable_mojang_anti_features`, `username_check` (fixed true).
 
-- **材质 source 字段 + ETag/条件请求**：`MinecraftTextureMetadata` 新增 `source`（`bound` / `default`）枚举。新模块 `api/cache` 提供 `weak_etag_for_*`、`request_etag_matches`（认弱/强 ETag、`*`、列表）、`conditional_bytes_response`（自动 ETag、命中 304）。前端静态资源、avatar、texture、默认皮肤全部接入 ETag + `If-None-Match` 304。
+- **Texture source field + ETag/conditional requests**: `MinecraftTextureMetadata` gains a `source` (`bound` / `default`) enum. The new `api/cache` module provides `weak_etag_for_*`, `request_etag_matches` (weak/strong ETags, `*`, lists) and `conditional_bytes_response` (automatic ETag, 304 on match). Frontend static assets, avatars, textures and default skins all adopt ETag + `If-None-Match` 304.
 
-- **材质尺寸校验**：后端 `validate_texture_dimensions` 按 type 校验——skin 需 64×32 或 64×64 等比放大，cape 需 64×32 或 22×17（22×17 旧式 cape 仍自动 padding 到 64×32）。新增前端 `minecraftTextureValidation.ts` 上传前预校验（MIME/大小/PNG 签名/像素数/尺寸，镜像后端规则），`PublicYggdrasilConfig` 新增 `max_texture_upload_bytes` 与 `max_texture_pixels` 透传给前端预校验。
+- **Texture dimension validation**: the backend `validate_texture_dimensions` validates per type — skin requires 64×32 or 64×64 uniform scale-up, cape requires 64×32 or 22×17 (legacy 22×17 capes are auto-padded to 64×32). The frontend gains `minecraftTextureValidation.ts` pre-upload validation (MIME/size/PNG signature/pixel count/dimensions, mirroring backend rules), and `PublicYggdrasilConfig` adds `max_texture_upload_bytes` and `max_texture_pixels` passed through for frontend pre-validation.
 
-- **Profile / Wardrobe 搜索过滤**：`GET /profiles/minecraft` 新增 `query`（最多 64）走名字模糊匹配；`GET /wardrobe/textures` 新增 `keyword`（最多 96）与 `texture_type`，keyword 走 hash/mimetype 模糊 + 归一化后类型/模型名快捷匹配（输入 `skin`/`slim` 等触发对应列过滤）。query 解析错误经 `project_query_config` 转为 `RequestMalformed`，避免泄露 actix 原始错误体。
+- **Profile / Wardrobe search filters**: `GET /profiles/minecraft` gains `query` (up to 64) with fuzzy name matching; `GET /wardrobe/textures` gains `keyword` (up to 96) and `texture_type`, with keyword doing hash/mimetype fuzzy + normalized type/model quick matching (typing `skin`/`slim` etc. triggers the corresponding column filter). Query parse errors go through `project_query_config` into `RequestMalformed`, avoiding leaking raw actix error bodies.
 
-- **皮肤头像组件**：新增 `MinecraftSkinAvatar`（从 skin texture URL 用两个 8 倍放大 + 像素化的 `<img>` 叠加裁出头部 8×8 区域，失败回退 User 图标并防重复重试），用于 account profiles 与 admin 用户/Profile 详情页；`MinecraftPreview` 改为 `lazy` 加载（three/skinview3d 拆独立 vendor chunk），`MinecraftPreviewPanel` 提供 Suspense + Skeleton 占位。
+- **Skin avatar component**: new `MinecraftSkinAvatar` (crops the head 8×8 region from a skin texture URL using two 8x-scaled pixelated `<img>` overlays, falling back to a User icon on failure without duplicate retries), used on account profiles and admin user/profile detail pages; `MinecraftPreview` becomes `lazy` loaded (three/skinview3d split into a separate vendor chunk) and `MinecraftPreviewPanel` provides Suspense + Skeleton placeholders.
 
-- **公开法律页面**：新增 `/tos`、`/privacy` 路由与通用 `LegalPage`（含目录、Last updated 标签、中英 i18n `public.json.legal.*`），Footer 增加链接。
+- **Public legal pages**: new `/tos`, `/privacy` routes and a generic `LegalPage` (TOC, Last updated badge, en/zh i18n `public.json.legal.*`); the Footer gains links.
 
-- **侧边栏折叠**：桌面端 shell 侧边栏支持折叠/展开并持久化到 localStorage，新增 `AnimatedCollapsible` 高度动画容器用于 filter toolbar 与子项。
+- **Sidebar collapsing**: the desktop shell sidebar supports collapse/expand persisted to localStorage, with a new `AnimatedCollapsible` height-animation container used in the filter toolbar and sub-items.
 
-- **前端基础设施**：新增 `lib/storage.ts`（统一 localStorage/sessionStorage JSON 访问 + SSR 守护）、`lib/validation.ts`（基于 `zod/v4` 的 username/email/password schema 集合）、`lib/contactVerificationRedirect.ts` / `passwordResetRedirect.ts`（URL 状态解析横幅）、`lib/user.ts`（`getUserDisplayName`）、`DateTimeText`（`<time dateTime title>` 包装的可访问时间组件，替换全站内联 `formatDateTime`）、`AuthFormPrimitives`（登录/初始化/重置/强制改密/邀请表单共享原子）、`GeneratedPasswordDialog`。
+- **Frontend infrastructure**: new `lib/storage.ts` (unified localStorage/sessionStorage JSON access + SSR guard), `lib/validation.ts` (username/email/password schema sets based on `zod/v4`), `lib/contactVerificationRedirect.ts` / `passwordResetRedirect.ts` (URL state banner parsing), `lib/user.ts` (`getUserDisplayName`), `DateTimeText` (an accessible `<time dateTime title>` wrapper replacing site-wide inline `formatDateTime`), `AuthFormPrimitives` (shared atoms for login/init/reset/forced-change/invitation forms), `GeneratedPasswordDialog`.
 
-- **Yggdrasil API 文档**：新增 `developer-docs/{en,zh-CN}/yggdrasil-api.md`（完整协议实现指南：路由根、metadata、authserver/sessionserver/texture API、Minecraft Services 兼容层、wire 字段、错误形状、运行时配置、OpenAPI、测试边界），`docs/guide/profiles.md` 改为推荐 controlled rename API 并警告禁止直改数据库。
+- **Yggdrasil API documentation**: new `developer-docs/{en,zh-CN}/yggdrasil-api.md` (a complete protocol implementation guide: route roots, metadata, authserver/sessionserver/texture APIs, the Minecraft Services compatibility layer, wire fields, error shapes, runtime config, OpenAPI, testing boundaries), and `docs/guide/profiles.md` now recommends the controlled rename API with a warning against direct database edits.
 
 ### Changed
 
-- **密码长度上限收紧（breaking）**：`validate_password` 由 8-256 改为 8-128（前端 `passwordSchema` 同步），admin 创建/更新用户密码校验统一走 `validate_optional_auth_password`。
+- **Password length cap tightened (breaking)**: `validate_password` changes from 8-256 to 8-128 (frontend `passwordSchema` in sync); admin create/update user password validation uniformly uses `validate_optional_auth_password`.
 
-- **管理员创建用户响应结构（breaking）**：`POST /admin/users` 响应由 `AdminUserInfo` 改为 `CreateAdminUserOutput { user, generated_password }`，前端消费方需改读 `.user`。
+- **Admin user creation response shape (breaking)**: the `POST /admin/users` response changes from `AdminUserInfo` to `CreateAdminUserOutput { user, generated_password }`; consumers must read `.user`.
 
-- **邮箱统一小写（breaking）**：`normalize_email` 在注册、邀请、admin 创建用户、email change 等入口统一归一化为小写后再落库与查询。
+- **Emails lowercased (breaking)**: `normalize_email` uniformly lowercases before persistence and lookup at registration, invitations, admin user creation, email change and other entry points.
 
-- **Yggdrasil 认证要求已验证邮箱（breaking）**：`yggdrasil_service/auth::authenticate` 在密码校验前拒绝 `email_verified_at` 为空的账号（未激活账号无法走 Yggdrasil 登录），对外仍返回 `InvalidCredentials` 避免泄露状态。
+- **Yggdrasil authentication requires a verified email (breaking)**: `yggdrasil_service/auth::authenticate` rejects accounts with an empty `email_verified_at` before password verification (non-activated accounts cannot log in via Yggdrasil), still returning `InvalidCredentials` externally to avoid leaking status.
 
-- **移除粗粒度外部认证开关（breaking）**：移除运行时配置项 `external_auth_enabled`、`external_auth_auto_register` 及 `external_auth` 分类常量（i18n key 同步删除）。外部认证 provider 本身的管理（AdminExternalAuthPage、相关路由与 repo）仍保留可用，依赖这两个 key 的现有部署需迁移。
+- **Coarse external auth toggles removed (breaking)**: runtime config entries `external_auth_enabled`, `external_auth_auto_register` and the `external_auth` category constant (with i18n keys) are removed. External auth provider management itself (AdminExternalAuthPage, related routes and repos) remains usable; deployments depending on those two keys must migrate.
 
-- **缓存策略统一**：`avatar_image_response` helper 删除，`AVATAR_CACHE_CONTROL`/`AVATAR_CONTENT_TYPE`/`TEXTURE_CACHE_CONTROL` 提升可见性，所有 avatar、静态资源、texture 路由改走 `conditional_bytes_response`。
+- **Cache policy unified**: the `avatar_image_response` helper is removed; `AVATAR_CACHE_CONTROL`/`AVATAR_CONTENT_TYPE`/`TEXTURE_CACHE_CONTROL` are promoted, and all avatar, static asset and texture routes go through `conditional_bytes_response`.
 
-- **公开 Yggdrasil 配置**：`PublicYggdrasilConfig` 新增 `max_texture_upload_bytes`、`max_texture_pixels`，前端 `frontendConfigStore` 同步暴露驱动预校验。
+- **Public Yggdrasil config**: `PublicYggdrasilConfig` gains `max_texture_upload_bytes` and `max_texture_pixels`; the frontend `frontendConfigStore` exposes them in sync to drive pre-validation.
 
-- **本地邮箱策略错误码**：allowlist/blocklist 拒绝改用带错误码的 `validation_error_code`（`AuthEmailNotAllowlisted`/`AuthEmailBlocked`），前端可针对性提示。
+- **Local email policy error codes**: allowlist/blocklist rejections now use `validation_error_code` responses (`AuthEmailNotAllowlisted`/`AuthEmailBlocked`) so the frontend can show targeted messages.
 
-- **审计动作扩展**：新增 9 个审计动作（`user_confirm_registration`、`user_request_email_change`、`user_resend_email_change`、`user_confirm_email_change`、`user_request_password_reset`、`user_confirm_password_reset`、`admin_create_invitation`、`admin_revoke_invitation`、`admin_delete_user`）与 `Invitation` entity type。
+- **Audit action extensions**: 9 new audit actions (`user_confirm_registration`, `user_request_email_change`, `user_resend_email_change`, `user_confirm_email_change`, `user_request_password_reset`, `user_confirm_password_reset`, `admin_create_invitation`, `admin_revoke_invitation`, `admin_delete_user`) and the `Invitation` entity type.
 
-- **注册端点响应类型**：前端 `authService.register` 由 `AuthTokenResponse` 改为 `RegisterResponse { expires_in, requires_activation }`，调用方需按 `requires_activation` 决定展示激活提示还是进工作台。
+- **Registration endpoint response type**: the frontend `authService.register` changes from `AuthTokenResponse` to `RegisterResponse { expires_in, requires_activation }`; callers decide between showing the activation notice and entering the workbench based on `requires_activation`.
 
-- **properties 构建**：`build_profile_properties` 不再判断 `textures.is_empty()`，无条件构建 textures property 以支持默认皮肤注入。
+- **Properties building**: `build_profile_properties` no longer checks `textures.is_empty()` and unconditionally builds the textures property to support default skin injection.
 
-- **Admin settings / about 页面**：settings 页移除分类描述卡片与每个 group 标题旁的数量 Badge；about 页改链外部文档站、调整 brand mark 尺寸与资源链接图标。
+- **Admin settings / about pages**: the settings page drops the category description cards and per-group count badges; the about page links to the external docs site and adjusts brand mark size and resource link icons.
 
 ### Fixed
 
-- **错误响应一致性**：列表 query 解析错误统一经 `project_query_config` 转 `RequestMalformed`；本地邮箱策略拒绝改用带错误码响应，避免泄露 actix 原始错误体。
+- **Error response consistency**: list query parse errors uniformly go through `project_query_config` into `RequestMalformed`; local email policy rejections use error-coded responses, avoiding leaking raw actix error bodies.
 
-- **可访问性**：全站时间戳改用 `<time dateTime title>` 包装（`DateTimeText`），屏幕阅读器与浏览器可获取机器可读时间，可见文本仍按 i18n locale 格式化。
+- **Accessibility**: site-wide timestamps wrapped in `<time dateTime title>` (`DateTimeText`) so screen readers and browsers get machine-readable time, with visible text still formatted per the i18n locale.
 
-- **路由滚动行为**：`AppLayout` 路由切换（无 hash）自动滚顶，带 hash 锚点的链接保留位置。
+- **Route scroll behavior**: `AppLayout` auto-scrolls to top on route change (without hash), preserving position for hash-anchored links.
 
-- **认证链路日志**：`auth::check`/`auth::me` 新增 `tracing::debug!`，便于排查 token 链路。
+- **Auth chain logging**: `auth::check`/`auth::me` gain `tracing::debug!` for token chain troubleshooting.
 
 ### Removed
 
-- 移除配置项 `external_auth_enabled`、`external_auth_auto_register` 与 `external_auth` 分类（含对应 i18n key）。
-- 移除 `avatar_image_response` 内联 helper、全站内联 `formatDateTime` 调用（统一改 `DateTimeText`）。
+- Removed config entries `external_auth_enabled`, `external_auth_auto_register` and the `external_auth` category (with i18n keys).
+- Removed the `avatar_image_response` inline helper and site-wide inline `formatDateTime` calls (unified onto `DateTimeText`).
 
 ---
 
-**统计数据**：
+**Statistics**:
 - 258 files changed, 29,992 insertions(+), 5,818 deletions(-)
-- 4 commits（4 功能）
-- 新增 2 个数据库迁移（`m20260618_000001`、`m20260618_000002`），新表 `contact_verification_tokens`、`user_invitations`，新字段 `users.pending_email`、`users.must_change_password`
+- 4 commits (4 features)
+- 2 new database migrations (`m20260618_000001`, `m20260618_000002`), new tables `contact_verification_tokens`, `user_invitations`, new fields `users.pending_email`, `users.must_change_password`
 
 ## [v0.1.0-alpha.3] - 2026-06-16
 
 ### Added
 
-- **列表端点统一分页**：将 profiles、wardrobe、会话、passkey、外部认证 link / provider 等列表端点从裸数组改为 offset 分页响应。受影响端点返回 `OffsetPage<T>`（含 `items` / `limit` / `offset` / `total`）：`GET /profiles/minecraft`、`GET /wardrobe/textures`、`GET /auth/external-auth/providers`、`GET /auth/external-auth/links`、`GET /admin/users/{id}/minecraft-profiles`；auth_session / minecraft_texture / external_auth_identity / passkey 仓储新增 `list_by_user_paginated`，并补对应服务层分页包装。
+- **Unified list endpoint pagination**: profiles, wardrobe, sessions, passkeys, external auth link/provider and other list endpoints move from bare arrays to offset-paginated responses. Affected endpoints return `OffsetPage<T>` (with `items` / `limit` / `offset` / `total`): `GET /profiles/minecraft`, `GET /wardrobe/textures`, `GET /auth/external-auth/providers`, `GET /auth/external-auth/links`, `GET /admin/users/{id}/minecraft-profiles`; the auth_session / minecraft_texture / external_auth_identity / passkey repositories gain `list_by_user_paginated` with matching service-layer pagination wrappers.
 
-- **账户区 API 与工作台**：新增 `/account` 路由组。`GET /account/overview` 返回当前用户的 profile 数量与最近 5 条活动（审计日志）；`GET /account/audit-logs` 提供当前用户审计日志的分页 + 过滤（action / entity_type / entity_id / 时间范围）+ 排序查询，user_id 边界在服务端强制，不被前端覆盖。前端配套 `accountService`、`AccountOverviewPage` 工作台与 `AccountAuditPage`（`/account/audit`），中英 i18n 同步。
+- **Account area APIs and workbench**: the `/account` route group lands. `GET /account/overview` returns the current user's profile count and the 5 most recent activities (audit logs); `GET /account/audit-logs` provides paginated + filtered (action / entity_type / entity_id / time range) + sorted audit log queries for the current user, with the user_id boundary enforced server-side and not overridable by the frontend. Frontend counterparts: `accountService`, the `AccountOverviewPage` workbench and `AccountAuditPage` (`/account/audit`), with en/zh i18n.
 
-- **前端导航与路由架构重构**：统一 shell —— `AccountShell` 与 `AdminShell` 合并为单一参数化 `AppShell`；路由守卫抽成独立组件 `AuthenticatedGate` / `GuestOnlyGate` / `AdminOnlyGate` / `InitGate`；用 `RouteAccessState` 取代静默 redirect，访问被拒时展示上下文提示而非无感跳转；所有路径集中到 `routePaths.ts` 并提供动态段助手。导航改为按账户 / 管理分区的 `ShellNavSection` 可折叠结构。主题切换改为双图标交叉淡入动画并补 `data-theme-surface`（AsterDrive 风格柔和过渡）；密码强度计改为红 / 琥珀 / 翠绿分档配色；移除 topbar 搜索栏并为大体积 chunk 配置 PWA precache 排除清单。
+- **Frontend navigation and route architecture refactor**: unified shell — `AccountShell` and `AdminShell` merge into a single parameterized `AppShell`; route guards become standalone components `AuthenticatedGate` / `GuestOnlyGate` / `AdminOnlyGate` / `InitGate`; `RouteAccessState` replaces silent redirects, showing contextual notices instead of silent redirects on denial; all paths centralize into `routePaths.ts` with dynamic segment helpers. Navigation becomes collapsible `ShellNavSection` structures by account / admin partitions. Theme switching becomes a dual-icon crossfade animation and adds `data-theme-surface` (AsterDrive-style soft transitions); the password strength meter adopts red / amber / emerald tiers; the topbar search is removed and large chunks get a PWA precache exclusion list.
 
 ### Changed
 
-- **路由与命名规范化（breaking）**：`/dashboard` → `/account`，`/dashboard/admin/*` → `/admin/*`；移除 `/auth`、`/dashboard/launcher`、legacy `/app/*` 等旧路由，不再保留自动重定向。页面命名统一：`ProfilesPage` → `MinecraftProfilesPage`、`WardrobePage` → `TextureWardrobePage` 等；通用组件从 `panel/` 命名空间迁到 `common/`；i18n 由 `dashboard.json` 拆出 `account.json`，并新增路由状态文案。
+- **Route and naming normalization (breaking)**: `/dashboard` → `/account`, `/dashboard/admin/*` → `/admin/*`; legacy `/auth`, `/dashboard/launcher` and legacy `/app/*` routes are removed with no automatic redirects kept. Page names unified: `ProfilesPage` → `MinecraftProfilesPage`, `WardrobePage` → `TextureWardrobePage`, etc.; common components migrate from the `panel/` namespace to `common/`; i18n splits `dashboard.json` out into `account.json` plus new route status strings.
 
-- **列表响应格式（breaking）**：上述列表端点响应从裸数组变为 `{ items, limit, offset, total }` 分页对象，第三方 / 自定义客户端需适配。
+- **List response format (breaking)**: the affected list endpoints change from bare arrays to `{ items, limit, offset, total }` pagination objects; third-party / custom clients must adapt.
 
-- **审计排序类型共享**：`AdminAuditLogSortBy` 重命名为 `AuditLogSortBy`，排序查询处理移入 `audit_service::filters`，用户与管理端共用同一套排序定义。
+- **Audit sort type sharing**: `AdminAuditLogSortBy` renames to `AuditLogSortBy`, with sort query handling moved into `audit_service::filters`, shared between user and admin queries.
 
 ### Removed
 
-- 移除面向开发者的旧概念页面：Yggdrasil 信息页、诊断面板（`ServiceDiagnosticsPanel` / `useServiceDiagnostics` / `diagnosticsService`）、API catalog（`EndpointCard` / `SectionTitle` / `AccessBadge`）、forge 引导（`FoundationSummary` / `ModuleRail`）、`ExternalAuthPage`、`AuthPage`、`AdminConfigPage`、`AdminYggdrasilPage`、`WorkbenchPage`，以及 `legacyRedirects`。
+- Removed the developer-facing legacy concept pages: the Yggdrasil info page, diagnostics panel (`ServiceDiagnosticsPanel` / `useServiceDiagnostics` / `diagnosticsService`), API catalog (`EndpointCard` / `SectionTitle` / `AccessBadge`), forge onboarding (`FoundationSummary` / `ModuleRail`), `ExternalAuthPage`, `AuthPage`, `AdminConfigPage`, `AdminYggdrasilPage`, `WorkbenchPage`, and `legacyRedirects`.
 
 ---
 
-**统计数据**：
+**Statistics**:
 - 148 files changed, 6,840 insertions(+), 4,050 deletions(-)
-- 2 commits（2 功能）
-- 无新增数据库迁移
+- 2 commits (2 features)
+- No new database migrations
 
 ## [v0.1.0-alpha.2] - 2026-06-16
 
 ### Added
 
-- **Profile 重命名与 token 临时失效**：用户与管理员均可重命名 Minecraft profile（用户端 `PUT /api/v1/profiles/minecraft/{uuid}/name`，管理端 `PUT /api/v1/admin/minecraft-profiles/{uuid}/name`）。重命名时绑定该 profile 的 Yggdrasil token 进入临时失效态——阻止 `validate` / `join`，但允许 `refresh`（清除失效并签发带新名字的新 token），强制启动器在游戏前拉取更新后的 profile 元数据。名称唯一性校验（拒绝重复、同名视为 no-op），新增 `m20260616_000001` 迁移给 `yggdrasil_tokens` 加 `temporarily_invalidated_at` 列，记录 `MinecraftProfileRename` 审计事件（旧名 / 新名 / 失效 token 数）；前端用户 profile 页与管理员 profile 详情页加重命名对话框，配套中英 i18n 与审计展示。
+- **Profile rename and token temporary invalidation**: both users and administrators can rename Minecraft profiles (user endpoint `PUT /api/v1/profiles/minecraft/{uuid}/name`, admin endpoint `PUT /api/v1/admin/minecraft-profiles/{uuid}/name`). On rename, Yggdrasil tokens bound to the profile enter a temporarily-invalidated state — blocking `validate` / `join` but allowing `refresh` (clearing invalidation and issuing a new token with the new name), forcing launchers to pull updated profile metadata before play. Name uniqueness validation (rejecting duplicates, same-name treated as no-op); new migration `m20260616_000001` adds `temporarily_invalidated_at` to `yggdrasil_tokens`, recording a `MinecraftProfileRename` audit event (old name / new name / invalidated token count); rename dialogs added on the user profile page and the admin profile detail page with en/zh i18n and audit display.
 
-- **Yggdrasil 协议限流**：为 `authserver/authenticate` 与 `authserver/signout` 新增独立令牌桶限流（防暴力撞库）。基于 governor keyed 限流器，按规范化用户名（trim + 小写）分桶，`authenticate` 与 `signout` 各自独立桶互不影响；触发时返回 `429` + `Retry-After` 头，错误体遵循 authlib-injector 协议格式（`TooManyRequestsException`）。复用 `rate_limit.auth` 档位配置。
+- **Yggdrasil protocol rate limiting**: dedicated token-bucket rate limits for `authserver/authenticate` and `authserver/signout` (anti credential stuffing). Based on the governor keyed limiter, bucketed by normalized username (trim + lowercase), with independent buckets for `authenticate` and `signout`; on trigger it returns `429` + `Retry-After` with an error body following the authlib-injector protocol format (`TooManyRequestsException`). Reuses the `rate_limit.auth` tier config.
 
 ### Fixed
 
-- **Yggdrasil 协议**：`uploadableTextures` profile property 此前硬编码 `signature: None`，违反 authlib-injector 规范。现在 `unsigned=false` 与 sessionserver `hasJoined` 服务端验证场景下，该 property 会与 textures property 一样经 RSA 私钥签名，服务端可完整验证全部 profile properties。
+- **Yggdrasil protocol**: the `uploadableTextures` profile property previously hardcoded `signature: None`, violating the authlib-injector spec. Now, in the `unsigned=false` and sessionserver `hasJoined` server-side verification scenarios, the property is signed with the RSA private key just like the textures property, letting servers fully verify all profile properties.
 
 ### Changed
 
-- **限流默认开启**：`RateLimitConfig.enabled` 默认值由 `false` 改为 `true`，`config.example.toml` 同步。新部署默认对认证类请求启用限流；已有部署 `config.toml` 的显式值优先，不受影响。
+- **Rate limiting enabled by default**: `RateLimitConfig.enabled`'s default changes from `false` to `true`, with `config.example.toml` in sync. New deployments enable rate limiting for authentication-class requests by default; existing deployments' explicit `config.toml` values take precedence and are unaffected.
 
-- **文档**：修正 `clientToken` 在 `invalidate` 中的行为描述 —— invalidate 按 Yggdrasil 规范只校验 `accessToken`，`clientToken` 不参与吊销判定（端点行为未变，仅修正此前误导性文档，中英同步）。
-- **文档**：`hasJoined` 与 `profile/{uuid}` 的签名表述由「textures property 签名」泛化为「profile properties 签名」，与新签名行为对齐（中英同步）。
+- **Docs**: corrected the `clientToken` behavior description in `invalidate` — per the Yggdrasil spec, invalidate validates only `accessToken` and `clientToken` plays no part in revocation (endpoint behavior unchanged, only the previously misleading documentation corrected, en/zh in sync).
+- **Docs**: the signature wording for `hasJoined` and `profile/{uuid}` generalized from "textures property signature" to "profile properties signature", aligned with the new signing behavior (en/zh in sync).
 
 ---
 
-**统计数据**：
+**Statistics**:
 - 64 files changed, 2,108 insertions(+), 50 deletions(-)
-- 4 commits（3 功能 + 1 CI）
-- 新增 1 个数据库迁移（`m20260616_000001`）
+- 4 commits (3 features + 1 CI)
+- 1 new database migration (`m20260616_000001`)
 
 ## [v0.1.0-alpha.1] - 2026-06-16
 
 ### Release Highlights
 
-**AsterYggdrasil 第一个公开版本！** 自托管 Minecraft 皮肤站与 Yggdrasil 认证服务器，单二进制分发，Rust 编写，MIT 许可证，authlib-injector 全协议兼容。
+**The first public release of AsterYggdrasil!** A self-hosted Minecraft skin station and Yggdrasil authentication server, distributed as a single binary, written in Rust, MIT licensed, fully authlib-injector compatible.
 
-- **完整 Yggdrasil 协议** — authserver（authenticate / refresh / validate / invalidate / signout）+ sessionserver（join / hasJoined / profile），RSA 4096 签名材质 properties
-- **皮肤站与衣柜系统** — skin / cape 上传（1.8 + legacy 尺寸校验、PNG 净化）、SHA-256 去重、头像 WebP 生成、Profile 多材质槽位管理
-- **多种登录方式** — 账号密码（argon2）+ Passkey / WebAuthn + 第三方（OIDC / OAuth2 / GitHub / Google / Microsoft / QQ）
-- **多数据库支持** — SQLite / MySQL / PostgreSQL，SeaORM 迁移统一时间列
-- **企业级基础设施** — 运行时热配置、Redis / 内存缓存、Prometheus 指标、审计日志、后台任务引擎、SMTP outbox 邮件
-- **前端面板** — React 19 + Vite 8 + Tailwind 4，skinview3d 3D 预览，rust-embed 内嵌进单二进制
+- **Complete Yggdrasil protocol** — authserver (authenticate / refresh / validate / invalidate / signout) + sessionserver (join / hasJoined / profile), RSA 4096-signed texture properties
+- **Skin station and wardrobe** — skin / cape upload (1.8 + legacy dimension validation, PNG sanitization), SHA-256 deduplication, avatar WebP generation, multi-slot profile texture management
+- **Multiple login methods** — password (argon2) + Passkey / WebAuthn + third-party (OIDC / OAuth2 / GitHub / Google / Microsoft / QQ)
+- **Multi-database support** — SQLite / MySQL / PostgreSQL, SeaORM migrations with unified time columns
+- **Enterprise-grade infrastructure** — runtime hot config, Redis / in-memory cache, Prometheus metrics, audit logs, background task engine, SMTP outbox mail
+- **Frontend panel** — React 19 + Vite 8 + Tailwind 4, skinview3d 3D preview, rust-embed embedded into the single binary
 
 ### Added
 
-- **Yggdrasil 认证协议**
-  - 完整实现 authlib-injector 协议：authserver（authenticate / refresh / validate / invalidate / signout）与 sessionserver（minecraft/join、minecraft/hasJoined、minecraft/profile/{uuid}、api/profiles/minecraft）
-  - access token 以 SHA-256 哈希存储，支持 client token 比对、用户活跃 token 上限裁剪、过期 / 吊销清理
-  - join 流程用 serverId SHA-256 做缓存键（共享缓存，TTL 30s），hasJoined 可选校验客户端 IP 防代理穿透
-  - RSA 4096 + SHA-1 PKCS#1 v1.5 签名 textures property，私钥首启自动生成并持久化，无私钥时优雅降级
-  - `/api/yggdrasil` metadata 端点返回 signaturePublickey / skinDomains / serverName / feature.nonEmailLogin
-  - 材质 property 按 authlib-injector 规范 base64 JSON 序列化（含 timestamp / model），独立 YggdrasilError 错误映射层不污染全局 envelope
+- **Yggdrasil authentication protocol**
+  - Full authlib-injector protocol implementation: authserver (authenticate / refresh / validate / invalidate / signout) and sessionserver (minecraft/join, minecraft/hasJoined, minecraft/profile/{uuid}, api/profiles/minecraft)
+  - Access tokens stored as SHA-256 hashes with client token comparison, per-user active token cap trimming, expiry / revocation cleanup
+  - join flow uses the serverId SHA-256 as cache key (shared cache, TTL 30s); hasJoined optionally validates the client IP against proxy traversal
+  - RSA 4096 + SHA-1 PKCS#1 v1.5 signing of the textures property, the private key auto-generated and persisted on first start, graceful degradation without one
+  - `/api/yggdrasil` metadata endpoint returns signaturePublickey / skinDomains / serverName / feature.nonEmailLogin
+  - Texture properties base64-JSON serialized per the authlib-injector spec (timestamp / model included), with an independent YggdrasilError error mapping layer that does not pollute the global envelope
 
-- **账户认证与会话**
-  - `/auth/setup` 零用户引导创建首位管理员，`/auth/register` 普通注册（可运行时禁用），首个注册用户自动成为 Admin
-  - 登录支持邮箱或用户名标识，argon2 密码校验，超级管理员（id=1）角色 / 状态不可被降级
-  - JWT 双 token（HS256）：access 默认 15 分钟、refresh 默认 7 天，基于 auth_sessions 表轮换 jti 并检测重放
-  - session_version 全量会话失效：改密 / 禁用用户 / revoke_all 立即作废所有现存 token
-  - 会话列表、单会话撤销、撤销除当前外所有、过期会话后台清理，全部写审计
+- **Account authentication and sessions**
+  - `/auth/setup` first-admin bootstrap, `/auth/register` regular registration (disableable at runtime), the first registered user automatically becomes Admin
+  - Login accepts email or username identifiers, argon2 password verification, and the super admin (`id=1`) role / status cannot be downgraded
+  - JWT dual tokens (HS256): access 15 minutes and refresh 7 days by default, jti rotation on the auth_sessions table with replay detection
+  - session_version global session invalidation: password change / user disable / revoke_all immediately voids all existing tokens
+  - Session list, single-session revocation, revoke-all-except-current, expired session background cleanup, all audited
 
-- **Passkey / WebAuthn 无密码登录**
-  - 基于 webauthn-rs，强制 Discoverable Credential（resident_key=Required）+ user_verification=Required
-  - 注册 / 登录两段式（challenge 写缓存 TTL 300s），支持 conditional UI（autofill）二次校验
-  - Relying Party 由 public_site_url 推导 rp_id / rp_name，多 origin 白名单，localhost 允许 HTTP
-  - 用户自助列出 / 重命名 / 删除 passkey，登录成功签发与密码登录相同的 JWT 双 token
+- **Passkey / WebAuthn passwordless login**
+  - Based on webauthn-rs, enforcing Discoverable Credential (resident_key=Required) + user_verification=Required
+  - Two-phase registration / login (challenge cached with TTL 300s), with conditional UI (autofill) re-verification
+  - Relying Party derived from public_site_url as rp_id / rp_name, multi-origin allowlist, HTTP allowed on localhost
+  - Users self-list / rename / delete passkeys; successful login issues the same JWT dual tokens as password login
 
-- **第三方登录 / 外部认证**
-  - 六种 provider：OIDC、通用 OAuth2、GitHub、Google、Microsoft、QQ，统一 trait + registry 注册派发
-  - OIDC 走 openidconnect 4.0，支持 issuer 发现、PKCE、nonce 校验、ID Token claims
-  - 登录 flow（state / nonce / pkce 持久化，TTL 5 分钟）支持自动开通用户与已验证邮箱自动绑定
-  - 账号绑定 / 解绑（密码验证用恒定时间 argon2 + dummy hash 防枚举），邮箱域名白名单
-  - provider 回调未带已验证邮箱时触发本地邮箱补验流程（TTL 30 分钟，幂等 confirm）
+- **Third-party login / external authentication**
+  - Six providers: OIDC, generic OAuth2, GitHub, Google, Microsoft, QQ, with a unified trait + registry dispatch
+  - OIDC via openidconnect 4.0 with issuer discovery, PKCE, nonce validation, ID Token claims
+  - Login flow (state / nonce / pkce persisted, TTL 5 minutes) supports auto-provisioning users and verified-email auto-binding
+  - Account binding / unbinding (constant-time argon2 + dummy hash against enumeration), email domain allowlist
+  - Provider callbacks without a verified email trigger the local email supplemental verification flow (TTL 30 minutes, idempotent confirm)
 
-- **邮件系统**
-  - lettre 0.11 SMTP（隐式 TLS 465 / STARTTLS / 明文），outbox 模式事务内只写表、后台批量 claim 投递
-  - 阶梯退避重试（5 / 15 / 60 / 300 / 900 / 1800s，最多 6 次），stale 行多 worker 安全 claim
-  - 七种内置模板（注册激活 / 邮箱变更确认 / 密码重置 / 重置通知 / 变更通知 / 邮箱补验 / 登录验证码），subject / html / text 三段式
-  - 模板存 system_config 可运行时修改，投递成功 / 失败均写邮件审计，管理员可发测试邮件
+- **Mail system**
+  - lettre 0.11 SMTP (implicit TLS 465 / STARTTLS / plaintext), outbox mode writing only the table inside transactions with background batched claim delivery
+  - Stepped backoff retries (5 / 15 / 60 / 300 / 900 / 1800s, up to 6 attempts), stale rows safely claimed by multiple workers
+  - Seven built-in templates (registration activation / email change confirmation / password reset / reset notice / change notice / email verification / login verification code), subject / html / text three-part
+  - Templates stored in system_config, editable at runtime; delivery success / failure both audited; admins can send test emails
 
-- **材质 / 皮肤 / Profile / 衣柜**
-  - skin + cape 上传，支持 default / slim model，multipart 流式落盘 + 实时超大小拒绝
-  - image crate 解码后重写干净 RGBA8 PNG（防恶意元数据 / APNG），PNG bomb 像素数预检
-  - 1.8（64x64）+ legacy（64x32）皮肤尺寸校验，legacy 22x17 cape 自动补齐到 64x32
-  - SHA-256 内容指纹去重，引用计数删除（0 引用才删 blob），衣柜材质可绑定多 profile 复用
-  - 头像支持 none / Gravatar / 本地上传，居中裁正方形生成 512 / 1024 WebP，版本化 + immutable 缓存
-  - 维护工具：旧材质转衣柜、重复指纹合并、存储一致性巡检（缺失 / 不一致 / 孤儿 blob）
+- **Textures / skins / profiles / wardrobe**
+  - skin + cape upload supporting default / slim models, multipart streaming to disk with realtime oversize rejection
+  - Decoded via the image crate and rewritten as clean RGBA8 PNG (against malicious metadata / APNG), with PNG bomb pixel pre-checks
+  - 1.8 (64x64) + legacy (64x32) skin dimension validation; legacy 22x17 capes auto-padded to 64x32
+  - SHA-256 content fingerprint deduplication with reference-counted deletion (blobs deleted only at zero references); wardrobe textures can bind multiple profiles for reuse
+  - Avatars support none / Gravatar / local upload, center-cropped square 512 / 1024 WebP generation, versioned + immutable caching
+  - Maintenance tools: legacy textures to wardrobe, duplicate fingerprint merging, storage consistency inspection (missing / mismatched / orphan blobs)
 
-- **存储后端**
-  - TextureStorage async trait 抽象（put / get_stream / delete / exists / metadata / list_keys）
-  - LocalTextureStorage 本地文件系统实现，storage key 路径净化防目录穿越
-  - S3 / minio 配置结构预留（显式拒绝初始化，接口契约与测试骨架就位）
+- **Storage backends**
+  - TextureStorage async trait abstraction (put / get_stream / delete / exists / metadata / list_keys)
+  - LocalTextureStorage filesystem implementation with storage key path sanitization against directory traversal
+  - S3 / minio config structs reserved (explicitly rejected at initialization), interface contracts and test skeletons in place
 
-- **数据库与迁移**
-  - sea-orm-migration 组织 4 个迁移（foundation / Yggdrasil profiles / 材质 / Passkey）
-  - 完整建模 18 张表，全部带外键级联与唯一索引
-  - 多 DB 兼容：time.rs 统一时间列（MySQL datetime(6) / PG+SQLite timestamptz），迁移不写后端专属 SQL
-  - Yggdrasil 域强约束：profile UUID / name 唯一、token 仅存哈希、ON DELETE SET NULL / CASCADE
+- **Database and migrations**
+  - 4 migrations organized by sea-orm-migration (foundation / Yggdrasil profiles / textures / passkeys)
+  - Full modeling of 18 tables, all with foreign key cascades and unique indexes
+  - Multi-DB compatibility: time.rs unified time columns (MySQL datetime(6) / PG+SQLite timestamptz), migrations write no backend-specific SQL
+  - Yggdrasil domain strong constraints: profile UUID / name unique, tokens stored hashed, ON DELETE SET NULL / CASCADE
 
-- **后台任务引擎**
-  - 持久化 background_tasks 表（kind / status / payload / result / steps / progress / attempt / lease）
-  - lease-based 并发：processing_token CAS 认领 + 心跳续约 + lane 容量复核防超卖
-  - 重试三档（Auto / Manual / Never），自动重试 5 / 15 / 60 / 300s 递增，优雅关闭释放回 Retry
-  - 步骤级进度（TaskStepInfo），cleanup_expired 清理终态过期任务临时目录
+- **Background task engine**
+  - Persistent background_tasks table (kind / status / payload / result / steps / progress / attempt / lease)
+  - Lease-based concurrency: processing_token CAS claim + heartbeat renewal + lane capacity re-check against oversell
+  - Three retry tiers (Auto / Manual / Never), auto retries at 5 / 15 / 60 / 300s increments, graceful shutdown releases back to Retry
+  - Step-level progress (TaskStepInfo), cleanup_expired purges terminal-task temp directories
 
-- **审计日志**
-  - 全异步 fire-and-forget：4096 缓冲 + 100 批量刷库，满则降级直写，不阻塞业务
-  - 47 种 AuditAction × 14 种 EntityType，覆盖九大组（登录 / 配置 / 用户 / 管理 / 任务 / 邮件 / 外部认证 / Minecraft / Yggdrasil）
-  - build_audit_presentation 生成 summary / target / detail 结构化消息供前端渲染
-  - 运行时控制 recorded_actions + retention_days（默认 90）自动清理，管理端多维过滤分页
+- **Audit logs**
+  - Fully asynchronous fire-and-forget: 4096 buffer + 100 batch flush, degraded to direct writes when full, never blocking business
+  - 47 AuditActions × 14 EntityTypes across nine groups (login / config / user / admin / task / mail / external auth / Minecraft / Yggdrasil)
+  - build_audit_presentation generates structured summary / target / detail messages for frontend rendering
+  - Runtime-controlled recorded_actions + retention_days (default 90) auto-cleanup, admin-side multi-dimensional filtered pagination
 
-- **配置系统**
-  - 静态 toml（data/config.toml，首启自动生成）+ ASTER\_\_SECTION\_\_KEY 环境变量覆盖 + 自动类型推断
-  - 80+ 运行时配置持久化 system_config，ConfigDef 集中定义类型 / 默认 / requires_restart / is_sensitive，parking_lot::RwLock 内存热应用
-  - normalize_system_value 做 trim / 类型 / 范围 / 跨字段校验（如 credentials=true 禁止 origins=*）
-  - 路径沙箱（超 base_dir / SQLite URL 拒绝）、弃用键拒绝、Primary / Follower 节点模式
+- **Config system**
+  - Static toml (data/config.toml, auto-generated on first start) + ASTER\_\_SECTION\_\_KEY environment variable overrides with automatic type inference
+  - 80+ runtime configs persisted to system_config, ConfigDef centrally defining type / default / requires_restart / is_sensitive, hot-applied via a parking_lot::RwLock
+  - normalize_system_value performs trim / type / range / cross-field validation (e.g. credentials=true forbids origins=*)
+  - Path sandboxing (rejects beyond base_dir / SQLite URLs), deprecated key rejection, Primary / Follower node modes
 
-- **缓存**
-  - 统一 CacheBackend trait + 三后端：memory（moka 64MiB + weigher + TTL）/ redis（ConnectionManager + 250ms 超时）/ Noop
-  - set_bytes_if_absent 原子占位（ReservationSet + dashmap），once-only 抢占语义
-  - Redis 故障熔断：5s 冷却期跳过 Redis 走内存，恢复只输出一次 transition 日志
+- **Cache**
+  - Unified CacheBackend trait + three backends: memory (moka 64MiB + weigher + TTL) / redis (ConnectionManager + 250ms timeout) / Noop
+  - set_bytes_if_absent atomic placement (ReservationSet + dashmap), once-only claim semantics
+  - Redis failure circuit breaking: skip Redis for memory during a 5s cooldown, with a single transition log on recovery
 
-- **监控指标**
-  - metrics feature 下 Prometheus：HTTP 请求 / 耗时、DB 查询、认证事件、后台任务、pending 数等指标族
-  - sysinfo 周期采集 RSS / CPU / uptime（primary 节点）
-  - MetricsMiddleware 按 match_pattern 路由标签记录，关闭时短路跳过
+- **Metrics**
+  - Prometheus under the metrics feature: HTTP requests / latency, DB queries, auth events, background tasks, pending counts and other metric families
+  - sysinfo periodic RSS / CPU / uptime sampling (primary node)
+  - MetricsMiddleware records per match_pattern route labels, short-circuiting when disabled
 
-- **运行时与日志**
-  - tracing 结构化日志（text / json），级别 / 文件输出 / 按天轮转 / max_backups 可配
-  - 优雅关停（SIGINT / SIGTERM）：后台任务（30s grace）→ audit flush → DB 关闭
-  - panic hook 双通道记录，后台任务 catch_unwind 转 failed 结果
-  - primary 启动 9+ 周期任务（mail / token / audit / task / texture 清理等），指数退避 + wakeup event + jitter
-  - 可选 jemalloc 全局分配器（含 stats / profiling），默认 TrackingAlloc 统计堆峰值
+- **Runtime and logging**
+  - tracing structured logging (text / json), level / file output / daily rotation / max_backups configurable
+  - Graceful shutdown (SIGINT / SIGTERM): background tasks (30s grace) → audit flush → DB close
+  - Panic hook dual-channel recording, background task catch_unwind converting to failed results
+  - primary starts 9+ periodic tasks (mail / token / audit / task / texture cleanup, etc.), exponential backoff + wakeup event + jitter
+  - Optional jemalloc global allocator (with stats / profiling), TrackingAlloc heap-peak statistics by default
 
-- **HTTP 中间件**
-  - 运行时 CORS（实时从 RuntimeConfig 构造策略，Vary 维护）
-  - actix-governor 四档限流（auth / public / api / write），trusted_proxies CIDR 解析 XFF 取键，429 带 Retry-After
-  - 安全响应头（X-Frame-Options / Referrer-Policy / X-Content-Type-Options）
-  - Request-ID（UUID v4 + X-Request-ID 响应头 + info_span 关联日志）
-  - CSRF 双提交（cookie vs X-CSRF-Token）+ Origin / Referer / Sec-Fetch-Site 来源校验
-  - JWT cookie 优先 + Bearer 兜底，JwtAuth / RequireAdmin 中间件
+- **HTTP middleware**
+  - Runtime CORS (policy built live from RuntimeConfig, Vary maintained)
+  - actix-governor four rate-limit tiers (auth / public / api / write), trusted_proxies CIDR parsing XFF for keys, 429 with Retry-After
+  - Security response headers (X-Frame-Options / Referrer-Policy / X-Content-Type-Options)
+  - Request-ID (UUID v4 + X-Request-ID response header + info_span log correlation)
+  - CSRF double submit (cookie vs X-CSRF-Token) + Origin / Referer / Sec-Fetch-Site source validation
+  - JWT cookie first + Bearer fallback, JwtAuth / RequireAdmin middleware
 
-- **错误处理**
-  - 统一 AsterError + 稳定 AsterErrorCode（80+ snake_case 码，如 auth.credentials_failed / config.validation_failed）
-  - Yggdrasil 协议端点走独立错误映射，不污染全局 envelope
+- **Error handling**
+  - Unified AsterError with stable AsterErrorCodes (80+ snake_case codes like auth.credentials_failed / config.validation_failed)
+  - Yggdrasil protocol endpoints use an independent error mapping that does not pollute the global envelope
 
-- **管理后台 Admin API**
-  - 用户管理（过滤 / 排序 / 分页 / CRUD / 头像 / 一键吊销全部会话）
-  - Minecraft Profile 管理（查看 / 删除 / 按 hash 批量删材质）
-  - 系统配置管理（列表 / 写入 / Schema / 模板变量元数据 / 动作如发测试邮件）
-  - 审计日志查询、后台任务管理（重试 / 清理）、外部认证提供商 CRUD + 连接测试
-  - 系统信息（版本 / 构建时间），Admin scope 强制 JWT + 管理员 + 可信代理限流
+- **Admin API**
+  - User management (filter / sort / paginate / CRUD / avatar / one-click revoke all sessions)
+  - Minecraft profile management (view / delete / batch delete textures by hash)
+  - System config management (list / write / Schema / template variable metadata / actions like sending test emails)
+  - Audit log queries, background task management (retry / cleanup), external auth provider CRUD + connection testing
+  - System info (version / build time), Admin scope enforcing JWT + admin + trusted-proxy rate limiting
 
-- **前端面板**
-  - React 19 + TypeScript（tsgo 原生预览）+ Vite 8 + Tailwind CSS 4 + @base-ui/react（shadcn）
-  - Zustand 5 状态、react-router-dom 7 路由、axios HTTP、vite-plugin-pwa 离线
-  - skinview3d 3D 皮肤预览、react-image-crop 头像裁剪、i18next 中英双语
-  - 页面：登录 / 初始化 / 外部认证回跳 / 个人设置 / Profile / 衣柜 / 工作台；管理端用户 / Profile / 配置 / 审计 / 任务 / 外部认证 / Yggdrasil 信息 / 关于
-  - Vitest 单测 + Playwright E2E，openapi-typescript 反向生成 API 类型
+- **Frontend panel**
+  - React 19 + TypeScript (tsgo native preview) + Vite 8 + Tailwind CSS 4 + @base-ui/react (shadcn)
+  - Zustand 5 state, react-router-dom 7 routing, axios HTTP, vite-plugin-pwa offline
+  - skinview3d 3D skin preview, react-image-crop avatar cropping, i18next en/zh bilingual
+  - Pages: login / init / external auth callback / personal settings / profiles / wardrobe / workbench; admin users / profiles / config / audit / tasks / external auth / Yggdrasil info / about
+  - Vitest unit tests + Playwright E2E full flows, openapi-typescript reverse-generated API types
 
-- **API 文档**
-  - utoipa 5 + utoipa-swagger-ui 9，debug + openapi feature 下挂载 Swagger UI 与 OpenAPI JSON
-  - api-docs-macros 逐路由 path 注解，静态 openapi.json 生成 + 前端类型反向生成
+- **API documentation**
+  - utoipa 5 + utoipa-swagger-ui 9, Swagger UI and OpenAPI JSON mounted under debug + openapi features
+  - api-docs-macros per-route path annotations, static openapi.json generation + frontend type reverse-generation
 
-- **测试套件**
-  - Rust 集成测试 ~200+ 用例 / ~15000 行，覆盖认证（含 Passkey）/ OAuth2 / OIDC / Yggdrasil（47 用例）/ CORS / 缓存 / 配置 / 审计 / 管理任务 / 多数据库后端
-  - 前端单测（stores / 页面 / i18n / CSS）+ Playwright E2E 全流程
+- **Test suite**
+  - Rust integration tests ~200+ cases / ~15000 lines covering authentication (incl. passkeys) / OAuth2 / OIDC / Yggdrasil (47 cases) / CORS / cache / config / audit / admin tasks / multi-database backends
+  - Frontend unit tests (stores / pages / i18n / CSS) + Playwright E2E full flows
 
-- **部署与构建**
-  - 多阶段 Dockerfile：Node 24 + Bun 构建前端，Rust 1 Alpine 构建后端（预编译依赖缓存层 + strip）
-  - 最终基于 alpine:3.23，内置 SQLite，非 root（UID 10001）运行，内置 HEALTHCHECK
-  - docker-compose 开箱即用（挂载 ./data），镜像 ghcr.io/astercommunity/asteryggdrasil
-  - 前端 rust-embed 内嵌进二进制，支持 ./frontend-override 运行时覆盖，CSP / PWA / SPA fallback / 分级缓存
-  - 文档站点中英双语（快速上手 / 配置 / 存储 / Profile / Yggdrasil API / 材质 / 启动器登录 / 审计任务 / Docker）
+- **Deployment and build**
+  - Multi-stage Dockerfile: Node 24 + Bun building the frontend, Rust 1 Alpine building the backend (precompiled dependency cache layer + strip)
+  - Final image on alpine:3.23 with built-in SQLite, non-root (UID 10001), built-in HEALTHCHECK
+  - docker-compose out of the box (mounting ./data), image ghcr.io/astercommunity/asteryggdrasil
+  - Frontend rust-embed embedded into the binary with ./frontend-override runtime override, CSP / PWA / SPA fallback / tiered caching
+  - Bilingual docs site (quick start / config / storage / profiles / Yggdrasil API / textures / launcher login / audit tasks / Docker)
 
 ### Dependencies
 
 - **Web**: actix-web 4.13, actix-governor 0.10, actix-multipart 0.7
-- **ORM**: sea-orm 2.0.0-rc.40（SQLite / MySQL / PostgreSQL）+ sea-orm-migration
-- **认证**: jsonwebtoken 10, argon2 0.5, webauthn-rs 0.6.1-dev, openidconnect 4.0
-- **邮件**: lettre 0.11（rustls）
-- **加密 / 签名**: rsa 0.10, sha1 0.11, sha2 0.11, md-5 0.11
-- **缓存**: moka 0.12, redis 1.2
-- **图像**: image 0.25（jpeg / png / gif / webp）
-- **API 文档**: utoipa 5.5, utoipa-swagger-ui 9.0
-- **运行时**: tokio 1, tracing 0.1, tracing-subscriber 0.3
-- **分配器**: tikv-jemallocator 0.7（可选）
-- **前端**: React 19, Vite 8, Tailwind CSS 4, @base-ui/react, Zustand 5, react-router-dom 7, skinview3d 3.4, axios, i18next 26
+- **ORM**: sea-orm 2.0.0-rc.40 (SQLite / MySQL / PostgreSQL) + sea-orm-migration
+- **Auth**: jsonwebtoken 10, argon2 0.5, webauthn-rs 0.6.1-dev, openidconnect 4.0
+- **Mail**: lettre 0.11 (rustls)
+- **Crypto / signing**: rsa 0.10, sha1 0.11, sha2 0.11, md-5 0.11
+- **Cache**: moka 0.12, redis 1.2
+- **Image**: image 0.25 (jpeg / png / gif / webp)
+- **API docs**: utoipa 5.5, utoipa-swagger-ui 9.0
+- **Runtime**: tokio 1, tracing 0.1, tracing-subscriber 0.3
+- **Allocator**: tikv-jemallocator 0.7 (optional)
+- **Frontend**: React 19, Vite 8, Tailwind CSS 4, @base-ui/react, Zustand 5, react-router-dom 7, skinview3d 3.4, axios, i18next 26
 
 ---
 
-**统计数据**：
+**Statistics**:
 - 596 files changed, 130,592 insertions(+)
 - 2 commits
-- Rust ~55,500 行（src + migration + 宏），测试 ~15,300 行
-- 前端 189 个 TS/TSX 文件
+- Rust ~55,500 lines (src + migration + macros), tests ~15,300 lines
+- 189 frontend TS/TSX files
 - Rust Edition 2024, MSRV 1.94.0
 
-[Unreleased]: https://github.com/AsterCommunity/AsterYggdrasil/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/AsterCommunity/AsterYggdrasil/compare/v0.1.0-beta.2...HEAD
+[v0.1.0-beta.2]: https://github.com/AsterCommunity/AsterYggdrasil/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [v0.1.0-beta.1]: https://github.com/AsterCommunity/AsterYggdrasil/compare/v0.1.0-alpha.6...v0.1.0-beta.1
 [v0.1.0-alpha.6]: https://github.com/AsterCommunity/AsterYggdrasil/compare/v0.1.0-alpha.5...v0.1.0-alpha.6
 [v0.1.0-alpha.5]: https://github.com/AsterCommunity/AsterYggdrasil/compare/v0.1.0-alpha.4...v0.1.0-alpha.5

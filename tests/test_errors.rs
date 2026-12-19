@@ -1,4 +1,8 @@
 //! Integration tests for API error responses.
+#![expect(
+    clippy::indexing_slicing,
+    reason = "Test-only code: assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
 
 use actix_web::{ResponseError, body::to_bytes, http::StatusCode};
 use aster_yggdrasil::api::error_code::AsterErrorCode;
@@ -19,28 +23,31 @@ async fn internal_error_uses_stable_public_code_without_internal_code() {
 
     let body = response_body_json(resp).await;
     assert_eq!(body["code"], AsterErrorCode::InternalServerError.as_str());
-    assert_eq!(
-        body["error"]["code"],
-        AsterErrorCode::InternalServerError.as_str()
-    );
     assert!(body["internal_code"].is_null());
-    assert!(body["error"]["internal_code"].is_null());
+    // internal errors carry no retryability metadata; the error object is omitted
+    assert!(body["error"].is_null());
 }
 
 #[actix_web::test]
-async fn database_error_marks_retryable() {
-    let err = AsterError::database_operation("connection dropped");
+async fn database_errors_mark_only_transient_failures_retryable() {
+    // A lock conflict the client may replay is retryable; an unclassified failure is not.
+    for (err, retryable) in [
+        (
+            AsterError::database_operation_classified(
+                "deadlock",
+                aster_forge_db::DatabaseErrorKind::Deadlock,
+            ),
+            true,
+        ),
+        (AsterError::database_operation("statement failed"), false),
+    ] {
+        let resp = err.error_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-    let resp = err.error_response();
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-
-    let body = response_body_json(resp).await;
-    assert_eq!(body["code"], AsterErrorCode::DatabaseError.as_str());
-    assert_eq!(
-        body["error"]["code"],
-        AsterErrorCode::DatabaseError.as_str()
-    );
-    assert_eq!(body["error"]["retryable"], true);
+        let body = response_body_json(resp).await;
+        assert_eq!(body["code"], AsterErrorCode::DatabaseError.as_str());
+        assert_eq!(body["error"]["retryable"], retryable);
+    }
 }
 
 #[actix_web::test]
@@ -53,8 +60,8 @@ async fn validation_error_keeps_message_and_uses_bad_request_code() {
     let body = response_body_json(resp).await;
     assert_eq!(body["code"], AsterErrorCode::BadRequest.as_str());
     assert_eq!(body["msg"], "value cannot be empty");
-    assert_eq!(body["error"]["code"], AsterErrorCode::BadRequest.as_str());
-    assert!(body["error"]["retryable"].is_null());
+    // validation errors carry no retryability metadata; error object omitted
+    assert!(body["error"].is_null());
 }
 
 #[actix_web::test]
@@ -66,9 +73,6 @@ async fn auth_token_invalid_uses_auth_token_invalid_code() {
 
     let body = response_body_json(resp).await;
     assert_eq!(body["code"], AsterErrorCode::AuthTokenInvalid.as_str());
-    assert_eq!(
-        body["error"]["code"],
-        AsterErrorCode::AuthTokenInvalid.as_str()
-    );
     assert!(body["internal_code"].is_null());
+    assert!(body["error"].is_null());
 }

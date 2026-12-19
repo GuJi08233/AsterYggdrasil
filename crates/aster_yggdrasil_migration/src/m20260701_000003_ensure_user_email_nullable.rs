@@ -1,5 +1,10 @@
 //! Ensure users.email remains nullable for external-auth-only accounts.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "historical fork migration whose DDL is frozen as shipped"
+)]
+
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::DatabaseBackend;
 
@@ -37,20 +42,24 @@ impl MigrationTrait for Migration {
 }
 
 async fn rebuild_sqlite_users(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
-    manager
-        .get_connection()
-        .execute_unprepared("PRAGMA foreign_keys=OFF")
-        .await?;
-    manager
-        .get_connection()
-        .execute_unprepared("DROP TABLE IF EXISTS users_email_nullable_rebuild")
+    let conn = manager.get_connection();
+    let fk_was_on = conn
+        .query_one_raw(sea_orm_migration::sea_orm::Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_keys",
+        ))
+        .await?
+        .and_then(|row| row.try_get_by_index::<i64>(0).ok())
+        .is_some_and(|v| v != 0);
+    if fk_was_on {
+        conn.execute_unprepared("PRAGMA foreign_keys=OFF").await?;
+    }
+    conn.execute_unprepared("DROP TABLE IF EXISTS users_email_nullable_rebuild")
         .await?;
 
     create_sqlite_users_rebuild_table(manager).await?;
-    manager
-        .get_connection()
-        .execute_unprepared(
-            "INSERT INTO users_email_nullable_rebuild (
+    conn.execute_unprepared(
+        "INSERT INTO users_email_nullable_rebuild (
                 id, public_uuid, username, email, password_hash, role, status,
                 must_change_password, session_version, email_verified_at,
                 pending_email, created_at, updated_at
@@ -60,21 +69,15 @@ async fn rebuild_sqlite_users(manager: &SchemaManager<'_>) -> Result<(), DbErr> 
                 must_change_password, session_version, email_verified_at,
                 pending_email, created_at, updated_at
              FROM users",
-        )
-        .await?;
-    manager
-        .get_connection()
-        .execute_unprepared("DROP TABLE users")
-        .await?;
-    manager
-        .get_connection()
-        .execute_unprepared("ALTER TABLE users_email_nullable_rebuild RENAME TO users")
+    )
+    .await?;
+    conn.execute_unprepared("DROP TABLE users").await?;
+    conn.execute_unprepared("ALTER TABLE users_email_nullable_rebuild RENAME TO users")
         .await?;
     create_user_indexes(manager).await?;
-    manager
-        .get_connection()
-        .execute_unprepared("PRAGMA foreign_keys=ON")
-        .await?;
+    if fk_was_on {
+        conn.execute_unprepared("PRAGMA foreign_keys=ON").await?;
+    }
     Ok(())
 }
 

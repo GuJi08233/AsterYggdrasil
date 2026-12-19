@@ -1,8 +1,7 @@
 //! Current-user Minecraft wardrobe texture routes.
 
-use actix_governor::Governor;
+use crate::api::middleware::rate_limit::IpRateLimits;
 use actix_multipart::Multipart;
-use actix_web::middleware::Condition;
 use actix_web::{HttpRequest, HttpResponse, web};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -12,23 +11,20 @@ use validator::Validate;
 use crate::api::dto::textures::{ReplaceWardrobeTextureTagsReq, UpdateWardrobeTextureReq};
 use crate::api::dto::validate_request;
 use crate::api::error_code::AsterErrorCode;
-use crate::api::middleware::rate_limit;
 use crate::api::response::ApiResponse;
-use crate::config::{NetworkTrustConfig, RateLimitConfig};
-use crate::db::repository::minecraft_texture_repo::WardrobeTextureListFilter;
 use crate::errors::{AsterError, Result};
 use crate::runtime::AppState;
-use crate::services::{audit_service, auth_service, ban_service, texture_service};
-use aster_forge_api::{
-    LimitQuery, NullablePatch, parse_datetime_id_cursor, parse_sort_order_name_id_cursor,
-};
+use crate::services::texture::WardrobeTextureListFilter;
+use crate::services::{auth::local, ops::audit, texture, user};
+use aster_forge_api::{LimitQuery, parse_sort_order_name_id_cursor};
+use aster_yggdrasil_model::types::permission::capability;
 use aster_yggdrasil_model::types::{
-    user::UserBanScope, yggdrasil::MinecraftTextureModel, yggdrasil::MinecraftTextureType,
+    yggdrasil::MinecraftTextureModel, yggdrasil::MinecraftTextureType,
     yggdrasil::MinecraftTextureVisibility, yggdrasil::TextureTagSearchMethod,
 };
 
 #[cfg(all(debug_assertions, feature = "openapi"))]
-use aster_forge_api::{CursorPage, DateTimeIdCursor, SortOrderNameIdCursor};
+use aster_forge_api::{CursorPage, SortOrderNameIdCursor};
 
 const TEXTURE_TAG_FILTER_LIMIT: usize = 16;
 const DEFAULT_TEXTURE_TAG_PAGE_SIZE: u64 = 30;
@@ -38,17 +34,33 @@ const DEFAULT_TEXTURE_TAG_PAGE_SIZE: u64 = 30;
     all(debug_assertions, feature = "openapi"),
     derive(utoipa::IntoParams, utoipa::ToSchema)
 )]
+/// Query parameters for listing the current user's wardrobe textures with cursor pagination.
 pub struct WardrobeTextureListQuery {
+    /// Text search over the texture's display name, tag names, and uploader's
+    /// username and display name, matched as one case-insensitive substring.
+    /// When set, results are ordered by relevance (display name, then tag,
+    /// then uploader match), then newest first; blank means no search.
+    #[validate(length(max = 96, message = "q must not exceed 96 characters"))]
+    pub q: Option<String>,
+    /// Substring matched against the texture's display name, hash, or MIME type.
     #[validate(length(max = 96, message = "keyword must not exceed 96 characters"))]
     pub keyword: Option<String>,
+    /// Restricts results to one texture type (skin or cape).
     pub texture_type: Option<MinecraftTextureType>,
+    /// Comma-separated texture tag IDs to filter by; at most 16 positive IDs.
     #[serde(default, deserialize_with = "deserialize_tag_id_sequence")]
     #[validate(length(max = 16, message = "tag_ids must not contain more than 16 items"))]
     pub tag_ids: Vec<i64>,
+    /// Whether a texture must carry all of the given tags or any of them; defaults to all.
     #[serde(default)]
     pub tag_search_method: TextureTagSearchMethod,
+    /// Updated-at timestamp of the last item on the previous page.
     pub after_updated_at: Option<DateTime<Utc>>,
+    /// ID of the last item on the previous page, paired with `after_updated_at` as the cursor.
     pub after_id: Option<i64>,
+    /// Relevance rank of the last item on the previous page (`next_cursor.rank`);
+    /// required with `q` when paginating, rejected without it.
+    pub after_rank: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Validate)]
@@ -56,11 +68,16 @@ pub struct WardrobeTextureListQuery {
     all(debug_assertions, feature = "openapi"),
     derive(utoipa::IntoParams, utoipa::ToSchema)
 )]
+/// Query parameters for listing administrator-managed texture library tags.
 pub struct TextureLibraryTagListQuery {
+    /// Case-insensitive substring matched against tag names.
     #[validate(length(max = 96, message = "keyword must not exceed 96 characters"))]
     pub keyword: Option<String>,
+    /// Sort order value of the last tag on the previous page, for cursor pagination.
     pub after_sort_order: Option<i32>,
+    /// Name of the last tag on the previous page, paired with `after_sort_order`.
     pub after_name: Option<String>,
+    /// ID of the last tag on the previous page, completing the sort-order cursor.
     pub after_id: Option<i64>,
 }
 
@@ -83,52 +100,47 @@ where
         .collect()
 }
 
-pub fn routes(
-    rate_limits: &RateLimitConfig,
-    network_trust: &NetworkTrustConfig,
-) -> impl actix_web::dev::HttpServiceFactory + use<> {
-    let write_limiter =
-        rate_limit::build_governor(&rate_limits.write, &network_trust.trusted_proxies);
-
-    web::scope("/wardrobe")
-        .route("/tags", web::get().to(list_texture_library_tags))
-        .route("/textures", web::get().to(list_wardrobe_textures))
-        .route(
-            "/textures/{texture_id}",
-            web::get().to(get_wardrobe_texture),
-        )
-        .route(
-            "/textures/{texture_type}",
-            web::post().to(upload_wardrobe_texture),
-        )
-        .route(
-            "/textures/{texture_id}",
-            web::patch().to(update_wardrobe_texture),
-        )
-        .service(
-            web::resource("/textures/{texture_id}/content")
-                .wrap(Condition::new(
-                    rate_limits.enabled,
-                    Governor::new(&write_limiter),
-                ))
-                .route(web::put().to(replace_wardrobe_texture_content)),
-        )
-        .route(
-            "/textures/{texture_id}/tags",
-            web::put().to(replace_wardrobe_texture_tags),
-        )
-        .route(
-            "/textures/{texture_id}/library-submission",
-            web::post().to(submit_texture_library_review),
-        )
-        .route(
-            "/textures/{texture_id}/library-submission",
-            web::delete().to(withdraw_texture_library_submission),
-        )
-        .route(
-            "/textures/{texture_id}",
-            web::delete().to(delete_wardrobe_texture),
-        )
+/// Registers the authenticated `/wardrobe` scope where the logged-in user manages
+/// their own skins and capes, their tags, and their texture library submissions.
+pub fn configure(cfg: &mut web::ServiceConfig, rate_limits: &IpRateLimits) {
+    cfg.service(
+        web::scope("/wardrobe")
+            .wrap(rate_limits.api())
+            .route("/tags", web::get().to(list_texture_library_tags))
+            .route("/textures", web::get().to(list_wardrobe_textures))
+            .route(
+                "/textures/{texture_id}",
+                web::get().to(get_wardrobe_texture),
+            )
+            .route(
+                "/textures/{texture_type}",
+                web::post().to(upload_wardrobe_texture),
+            )
+            .route(
+                "/textures/{texture_id}",
+                web::patch().to(update_wardrobe_texture),
+            )
+            .route(
+                "/textures/{texture_id}/content",
+                web::put().to(replace_wardrobe_texture_content),
+            )
+            .route(
+                "/textures/{texture_id}/tags",
+                web::put().to(replace_wardrobe_texture_tags),
+            )
+            .route(
+                "/textures/{texture_id}/library-submission",
+                web::post().to(submit_texture_library_review),
+            )
+            .route(
+                "/textures/{texture_id}/library-submission",
+                web::delete().to(withdraw_texture_library_submission),
+            )
+            .route(
+                "/textures/{texture_id}",
+                web::delete().to(delete_wardrobe_texture),
+            ),
+    );
 }
 
 #[aster_forge_api_docs_macros::path(
@@ -138,11 +150,14 @@ pub fn routes(
     operation_id = "list_current_user_wardrobe_textures",
     params(LimitQuery, WardrobeTextureListQuery),
     responses(
-        (status = 200, description = "Current user's wardrobe textures", body = inline(ApiResponse<CursorPage<texture_service::MinecraftWardrobeTextureMetadata, DateTimeIdCursor>>)),
+        (status = 200, description = "Current user's wardrobe textures", body = inline(ApiResponse<CursorPage<texture::MinecraftWardrobeTextureMetadata, texture::TextureListCursor>>)),
         (status = 401, description = "Unauthorized"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Lists the current user's wardrobe textures with cursor pagination and optional
+/// texture type, tag, keyword filters and text search `q` (relevance-ranked).
 pub async fn list_wardrobe_textures(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -150,10 +165,22 @@ pub async fn list_wardrobe_textures(
     query: web::Query<WardrobeTextureListQuery>,
 ) -> Result<HttpResponse> {
     validate_request(&*query)?;
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     let limit = page.limit_or(50, 100);
-    let cursor =
-        parse_datetime_id_cursor(query.after_updated_at, query.after_id, "wardrobe texture")?;
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let cursor = texture::TextureListCursor::parse_after(
+        search.is_some(),
+        query.after_updated_at,
+        query.after_id,
+        query.after_rank,
+    )?;
     let texture_type = query.texture_type;
     let tag_ids = normalize_tag_filter_ids(&query.tag_ids)?;
     let keyword = query
@@ -163,8 +190,8 @@ pub async fn list_wardrobe_textures(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     tracing::debug!(
-        user_id = user.id,
-        limit,
+        user_id = user.id(),
+        limit = limit.get(),
         has_cursor = cursor.is_some(),
         texture_type = ?texture_type,
         tag_count = tag_ids.len(),
@@ -177,17 +204,13 @@ pub async fn list_wardrobe_textures(
         tag_ids,
         tag_search_method: query.tag_search_method,
         keyword,
+        search,
     };
-    let page = texture_service::list_wardrobe_textures_cursor(
-        state.get_ref(),
-        user.id,
-        limit,
-        cursor,
-        filter,
-    )
-    .await?;
+    let page =
+        texture::list_wardrobe_textures_cursor(state.get_ref(), user.id(), limit, cursor, filter)
+            .await?;
     tracing::debug!(
-        user_id = user.id,
+        user_id = user.id(),
         returned = page.items.len(),
         total = page.total,
         has_next_cursor = page.next_cursor.is_some(),
@@ -203,20 +226,24 @@ pub async fn list_wardrobe_textures(
     operation_id = "get_current_user_wardrobe_texture",
     params(("texture_id" = i64, Path, description = "Wardrobe texture ID")),
     responses(
-        (status = 200, description = "Current user's wardrobe texture", body = inline(ApiResponse<texture_service::MinecraftWardrobeTextureMetadata>)),
+        (status = 200, description = "Current user's wardrobe texture", body = inline(ApiResponse<texture::MinecraftWardrobeTextureMetadata>)),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Wardrobe texture not found"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Returns one wardrobe texture owned by the current user.
 pub async fn get_wardrobe_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     let texture =
-        texture_service::get_wardrobe_texture(state.get_ref(), user.id, path.into_inner()).await?;
+        texture::get_wardrobe_texture(state.get_ref(), user.id(), path.into_inner()).await?;
     Ok(HttpResponse::Ok().json(ApiResponse::ok(texture)))
 }
 
@@ -250,11 +277,14 @@ fn normalize_tag_filter_ids(tag_ids: &[i64]) -> Result<Vec<i64>> {
     operation_id = "list_current_user_texture_library_tags",
     params(LimitQuery, TextureLibraryTagListQuery),
     responses(
-        (status = 200, description = "Administrator-managed texture library tags", body = inline(ApiResponse<CursorPage<texture_service::MinecraftTextureTagInfo, SortOrderNameIdCursor>>)),
+        (status = 200, description = "Administrator-managed texture library tags", body = inline(ApiResponse<CursorPage<texture::MinecraftTextureTagInfo, SortOrderNameIdCursor>>)),
         (status = 401, description = "Unauthorized"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Lists the administrator-managed texture library tags so users can discover
+/// available labels before tagging their wardrobe textures.
 pub async fn list_texture_library_tags(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -262,7 +292,9 @@ pub async fn list_texture_library_tags(
     query: web::Query<TextureLibraryTagListQuery>,
 ) -> Result<HttpResponse> {
     validate_request(&*query)?;
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     let limit = page.limit_or(DEFAULT_TEXTURE_TAG_PAGE_SIZE, 100);
     let after = parse_sort_order_name_id_cursor(
         query.after_sort_order,
@@ -277,19 +309,14 @@ pub async fn list_texture_library_tags(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     tracing::debug!(
-        user_id = user.id,
-        limit,
+        user_id = user.id(),
+        limit = limit.get(),
         has_cursor = after.is_some(),
         has_keyword = keyword.is_some(),
         "listing administrator-managed texture library tags"
     );
-    let page = texture_service::list_texture_library_tags_paginated(
-        state.get_ref(),
-        limit,
-        after,
-        keyword,
-    )
-    .await?;
+    let page = texture::list_texture_library_tags_paginated(state.get_ref(), limit, after, keyword)
+        .await?;
     Ok(HttpResponse::Ok().json(ApiResponse::ok(page)))
 }
 
@@ -301,13 +328,16 @@ pub async fn list_texture_library_tags(
     request_body = UpdateWardrobeTextureReq,
     params(("texture_id" = i64, Path, description = "Wardrobe texture ID")),
     responses(
-        (status = 200, description = "Updated wardrobe texture", body = inline(ApiResponse<texture_service::MinecraftWardrobeTextureMetadata>)),
+        (status = 200, description = "Updated wardrobe texture", body = inline(ApiResponse<texture::MinecraftWardrobeTextureMetadata>)),
         (status = 400, description = "Invalid texture metadata"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Wardrobe texture not found"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Updates metadata (display name, skin model, visibility) of one wardrobe texture
+/// owned by the current user.
 pub async fn update_wardrobe_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -316,18 +346,20 @@ pub async fn update_wardrobe_texture(
 ) -> Result<HttpResponse> {
     validate_request(&*body)?;
     let texture_id = path.into_inner();
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     tracing::debug!(
-        user_id = user.id,
+        user_id = user.id(),
         texture_id,
         display_name_present = body.display_name.is_some(),
         texture_model = ?body.texture_model,
         visibility_present = body.visibility.is_some(),
         "updating current user wardrobe texture metadata"
     );
-    let texture = texture_service::update_wardrobe_texture_metadata(
+    let texture = texture::update_wardrobe_texture_metadata(
         state.get_ref(),
-        user.id,
+        user.id(),
         texture_id,
         body.display_name.clone(),
         body.texture_model,
@@ -345,13 +377,15 @@ pub async fn update_wardrobe_texture(
     request_body = ReplaceWardrobeTextureTagsReq,
     params(("texture_id" = i64, Path, description = "Wardrobe texture ID")),
     responses(
-        (status = 200, description = "Updated wardrobe texture tags", body = inline(ApiResponse<texture_service::MinecraftWardrobeTextureMetadata>)),
+        (status = 200, description = "Updated wardrobe texture tags", body = inline(ApiResponse<texture::MinecraftWardrobeTextureMetadata>)),
         (status = 400, description = "Invalid tag list"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Wardrobe texture or tag not found"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Replaces the full tag set on one of the current user's wardrobe textures.
 pub async fn replace_wardrobe_texture_tags(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -360,16 +394,18 @@ pub async fn replace_wardrobe_texture_tags(
 ) -> Result<HttpResponse> {
     validate_request(&*body)?;
     let texture_id = path.into_inner();
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     tracing::debug!(
-        user_id = user.id,
+        user_id = user.id(),
         texture_id,
         tag_count = body.tag_ids.len(),
         "replacing current user wardrobe texture tags"
     );
-    let texture = texture_service::replace_wardrobe_texture_tags(
+    let texture = texture::replace_wardrobe_texture_tags(
         state.get_ref(),
-        user.id,
+        user.id(),
         texture_id,
         &body.tag_ids,
     )
@@ -384,33 +420,38 @@ pub async fn replace_wardrobe_texture_tags(
     operation_id = "submit_current_user_texture_library_review",
     params(("texture_id" = i64, Path, description = "Wardrobe texture ID")),
     responses(
-        (status = 200, description = "Submitted or published wardrobe texture", body = inline(ApiResponse<texture_service::MinecraftWardrobeTextureMetadata>)),
+        (status = 200, description = "Submitted or published wardrobe texture", body = inline(ApiResponse<texture::MinecraftWardrobeTextureMetadata>)),
         (status = 400, description = "Invalid texture state"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Wardrobe texture not found"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Submits one of the user's wardrobe textures for texture library review, moving it
+/// into the pending state (or publishing directly when review is not required), and
+/// records a submit audit event.
 pub async fn submit_texture_library_review(
     state: web::Data<AppState>,
     req: HttpRequest,
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
     let texture_id = path.into_inner();
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     let texture =
-        texture_service::submit_texture_library_review(state.get_ref(), user.id, texture_id)
-            .await?;
-    let ctx = audit_service::AuditContext::from_request(&req, user.id);
-    audit_service::log_with_details(
+        texture::submit_texture_library_review(state.get_ref(), user.id(), texture_id).await?;
+    let ctx = audit::AuditContext::from_request(&req, user.id());
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::MinecraftTextureLibrarySubmit,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureLibrarySubmit,
+        audit::AuditEntityType::MinecraftTexture,
         Some(texture.id),
         Some(&texture.name),
         || {
-            audit_service::details(audit_service::MinecraftTextureAuditDetails {
+            audit::details(audit::MinecraftTextureAuditDetails {
                 profile_uuid: "",
                 profile_name: "",
                 texture_type: texture.texture_type,
@@ -435,32 +476,37 @@ pub async fn submit_texture_library_review(
     operation_id = "withdraw_current_user_texture_library_submission",
     params(("texture_id" = i64, Path, description = "Wardrobe texture ID")),
     responses(
-        (status = 200, description = "Withdrawn wardrobe texture library submission", body = inline(ApiResponse<texture_service::MinecraftWardrobeTextureMetadata>)),
+        (status = 200, description = "Withdrawn wardrobe texture library submission", body = inline(ApiResponse<texture::MinecraftWardrobeTextureMetadata>)),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Wardrobe texture not found"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Withdraws one of the user's pending texture library submissions, returning the
+/// texture to private, and records a withdraw audit event.
 pub async fn withdraw_texture_library_submission(
     state: web::Data<AppState>,
     req: HttpRequest,
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
     let texture_id = path.into_inner();
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     let texture =
-        texture_service::withdraw_texture_library_submission(state.get_ref(), user.id, texture_id)
+        texture::withdraw_texture_library_submission(state.get_ref(), user.id(), texture_id)
             .await?;
-    let ctx = audit_service::AuditContext::from_request(&req, user.id);
-    audit_service::log_with_details(
+    let ctx = audit::AuditContext::from_request(&req, user.id());
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::MinecraftTextureLibraryWithdraw,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureLibraryWithdraw,
+        audit::AuditEntityType::MinecraftTexture,
         Some(texture.id),
         Some(&texture.name),
         || {
-            audit_service::details(audit_service::MinecraftTextureAuditDetails {
+            audit::details(audit::MinecraftTextureAuditDetails {
                 profile_uuid: "",
                 profile_name: "",
                 texture_type: texture.texture_type,
@@ -490,12 +536,16 @@ pub async fn withdraw_texture_library_submission(
     ),
     params(("texture_type" = String, Path, description = "Texture type: skin or cape")),
     responses(
-        (status = 200, description = "Wardrobe texture uploaded", body = inline(ApiResponse<texture_service::MinecraftWardrobeTextureMetadata>)),
+        (status = 200, description = "Wardrobe texture uploaded", body = inline(ApiResponse<texture::MinecraftWardrobeTextureMetadata>)),
         (status = 400, description = "Invalid upload or texture"),
         (status = 401, description = "Unauthorized"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Uploads a PNG skin or cape into the current user's wardrobe from a multipart form.
+/// Enforces the texture-upload ban scope and runtime upload policy, stores the texture
+/// by content hash, and records an upload audit event.
 pub async fn upload_wardrobe_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -508,60 +558,54 @@ pub async fn upload_wardrobe_texture(
         "received wardrobe texture upload request"
     );
     let texture_type = parse_texture_type(&texture_type_raw)?;
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     tracing::debug!(
-        user_id = user.id,
+        user_id = user.id(),
         texture_type = ?texture_type,
         "receiving wardrobe texture upload"
     );
-    ban_service::ensure_user_not_banned(state.get_ref(), user.id, UserBanScope::TextureUpload)
+    user::ban::ensure_user_not_banned(state.get_ref(), user.id(), capability::texture::UPLOAD)
         .await?;
     let upload = receive_texture_upload(&state, payload, texture_type)
         .await
         .map_err(texture_error_to_api_error)?;
-    let stored = texture_service::store_wardrobe_texture(
+    let stored = texture::store_wardrobe_texture(
         state.get_ref(),
-        user.id,
+        user.id(),
         texture_type,
         upload.texture_model,
         upload.visibility,
+        upload.display_name.as_deref(),
         upload.file_path.clone(),
     )
     .await
     .map_err(texture_error_to_api_error);
     cleanup_upload_file(&upload.file_path).await;
     let stored = stored?;
-    let response_texture = if let Some(display_name) = upload.display_name {
-        texture_service::update_wardrobe_texture_metadata(
-            state.get_ref(),
-            user.id,
-            stored.texture.id,
-            Some(NullablePatch::Value(display_name)),
-            None,
-            None,
-        )
-        .await?
-    } else {
-        texture_service::wardrobe_texture_metadata(state.get_ref(), &stored.texture)
-    };
+    // The label was normalized and persisted inside the store transaction;
+    // the response is projected after that commit.
+    let response_texture =
+        texture::wardrobe_texture_metadata_from_writer(state.get_ref(), &stored.texture).await?;
     tracing::debug!(
-        user_id = user.id,
+        user_id = user.id(),
         texture_id = stored.texture.id,
         texture_type = ?stored.texture.texture_type,
         hash = %stored.texture.hash,
         "wardrobe texture upload completed"
     );
 
-    let ctx = audit_service::AuditContext::from_request(&req, user.id);
-    audit_service::log_with_details(
+    let ctx = audit::AuditContext::from_request(&req, user.id());
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::MinecraftTextureUpload,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureUpload,
+        audit::AuditEntityType::MinecraftTexture,
         Some(stored.texture.id),
         None,
         || {
-            audit_service::details(audit_service::MinecraftTextureAuditDetails {
+            audit::details(audit::MinecraftTextureAuditDetails {
                 profile_uuid: "",
                 profile_name: "",
                 texture_type: stored.texture.texture_type,
@@ -592,14 +636,17 @@ pub async fn upload_wardrobe_texture(
     ),
     params(("texture_id" = i64, Path, description = "Wardrobe texture ID")),
     responses(
-        (status = 200, description = "Wardrobe texture content replaced", body = inline(ApiResponse<texture_service::MinecraftWardrobeTextureMetadata>)),
+        (status = 200, description = "Wardrobe texture content replaced", body = inline(ApiResponse<texture::MinecraftWardrobeTextureMetadata>)),
         (status = 400, description = "Invalid upload or texture"),
         (status = 401, description = "Unauthorized"),
-        (status = 409, description = "Texture was modified concurrently"),
         (status = 404, description = "Wardrobe texture not found"),
+        (status = 409, description = "Texture edit conflicted with an existing wardrobe entry"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Replaces the PNG image content (and optionally skin arm model) of one of the
+/// current user's wardrobe textures in place.
 pub async fn replace_wardrobe_texture_content(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -607,17 +654,18 @@ pub async fn replace_wardrobe_texture_content(
     payload: Multipart,
 ) -> Result<HttpResponse> {
     let texture_id = path.into_inner();
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
-    let previous =
-        texture_service::get_wardrobe_texture(state.get_ref(), user.id, texture_id).await?;
-    ban_service::ensure_user_not_banned(state.get_ref(), user.id, UserBanScope::TextureUpload)
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
+    let previous = texture::get_wardrobe_texture(state.get_ref(), user.id(), texture_id).await?;
+    user::ban::ensure_user_not_banned(state.get_ref(), user.id(), capability::texture::UPLOAD)
         .await?;
     let upload = receive_texture_upload(&state, payload, previous.texture_type)
         .await
         .map_err(texture_error_to_api_error)?;
-    let replaced = texture_service::replace_wardrobe_texture_content(
+    let replaced = texture::replace_wardrobe_texture_content(
         state.get_ref(),
-        user.id,
+        user.id(),
         texture_id,
         upload.texture_model,
         upload.file_path.clone(),
@@ -630,16 +678,16 @@ pub async fn replace_wardrobe_texture_content(
         previous.hash != replaced.hash || previous.texture_model != replaced.texture_model;
 
     if content_changed {
-        let ctx = audit_service::AuditContext::from_request(&req, user.id);
-        audit_service::log_with_details(
+        let ctx = audit::AuditContext::from_request(&req, user.id());
+        audit::log_with_details(
             state.get_ref(),
             &ctx,
-            audit_service::AuditAction::MinecraftTextureEdit,
-            audit_service::AuditEntityType::MinecraftTexture,
+            audit::AuditAction::MinecraftTextureEdit,
+            audit::AuditEntityType::MinecraftTexture,
             Some(replaced.id),
             Some(&replaced.name),
             || {
-                audit_service::details(audit_service::MinecraftTextureAuditDetails {
+                audit::details(audit::MinecraftTextureAuditDetails {
                     profile_uuid: "",
                     profile_name: "",
                     texture_type: replaced.texture_type,
@@ -670,9 +718,12 @@ pub async fn replace_wardrobe_texture_content(
         (status = 400, description = "Invalid wardrobe texture ID"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Wardrobe texture not found"),
+        (status = 429, description = "Per-IP api rate limit"),
     ),
     security(("bearer" = [])),
 )]
+/// Deletes one of the current user's wardrobe textures (detaching it from profiles
+/// that use it) and records a delete audit event; responds 204 on success.
 pub async fn delete_wardrobe_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -690,32 +741,34 @@ pub async fn delete_wardrobe_texture(
             "invalid wardrobe texture id",
         ));
     }
-    let user = auth_service::current_user(state.get_ref(), &req).await?;
+    let user = local::current_user(state.get_ref(), &req)
+        .await?
+        .into_user();
     tracing::debug!(
-        user_id = user.id,
+        user_id = user.id(),
         texture_id,
         "deleting current user wardrobe texture"
     );
-    let deleted = texture_service::delete_wardrobe_texture(state.get_ref(), user.id, texture_id)
+    let deleted = texture::delete_wardrobe_texture(state.get_ref(), user.id(), texture_id)
         .await
         .map_err(texture_error_to_api_error)?;
     tracing::debug!(
-        user_id = user.id,
+        user_id = user.id(),
         texture_id = deleted.id,
         hash = %deleted.hash,
         "deleted current user wardrobe texture"
     );
 
-    let ctx = audit_service::AuditContext::from_request(&req, user.id);
-    audit_service::log_with_details(
+    let ctx = audit::AuditContext::from_request(&req, user.id());
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::MinecraftTextureDelete,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureDelete,
+        audit::AuditEntityType::MinecraftTexture,
         Some(deleted.id),
         None,
         || {
-            audit_service::details(audit_service::MinecraftTextureAuditDetails {
+            audit::details(audit::MinecraftTextureAuditDetails {
                 profile_uuid: "",
                 profile_name: "",
                 texture_type: deleted.texture_type,
@@ -741,21 +794,16 @@ struct ReceivedTextureUpload {
     file_path: std::path::PathBuf,
 }
 
-const MAX_IGNORED_MULTIPART_FIELD_BYTES: usize = 64 * 1024;
-const MAX_WARDROBE_DISPLAY_NAME_FIELD_BYTES: usize = 512;
-
 async fn receive_texture_upload(
     state: &AppState,
     mut payload: Multipart,
     texture_type: MinecraftTextureType,
-) -> std::result::Result<ReceivedTextureUpload, texture_service::TextureError> {
-    let policy = crate::config::yggdrasil::RuntimeYggdrasilPolicy::from_runtime_config(
-        state.runtime_config(),
-    );
+) -> std::result::Result<ReceivedTextureUpload, texture::TextureError> {
+    let policy = state.runtime_config().yggdrasil();
     let mut texture_model = MinecraftTextureModel::Default;
     let mut visibility = MinecraftTextureVisibility::Private;
     let mut display_name = None;
-    let mut file_path: Option<std::path::PathBuf> = None;
+    let mut file_path = None;
     let mut field_count = 0_u64;
     tracing::debug!(
         texture_type = ?texture_type,
@@ -763,95 +811,73 @@ async fn receive_texture_upload(
         "receiving wardrobe texture multipart payload"
     );
 
-    let result: std::result::Result<(), texture_service::TextureError> = async {
-        while let Some(field) = payload.next().await {
-            field_count += 1;
-            let mut field = field.map_err(|error| {
-                texture_service::TextureError::with_detail(
-                    texture_service::TextureErrorKind::InvalidPng,
-                    format!("Invalid multipart payload: {error}"),
+    while let Some(field) = payload.next().await {
+        field_count = field_count.saturating_add(1);
+        let mut field = field.map_err(|error| {
+            texture::TextureError::with_detail(
+                texture::TextureErrorKind::InvalidPng,
+                format!("Invalid multipart payload: {error}"),
+            )
+        })?;
+        match field.name() {
+            Some("model") => {
+                tracing::debug!(field_count, "reading wardrobe texture model field");
+                let text = read_small_text_field(&mut field).await?;
+                texture_model = texture::parse_skin_model(Some(&text))?;
+                tracing::debug!(
+                    field_count,
+                    texture_model = ?texture_model,
+                    "parsed wardrobe texture model field"
+                );
+            }
+            Some("visibility") => {
+                tracing::debug!(field_count, "reading wardrobe texture visibility field");
+                let text = read_small_text_field(&mut field).await?;
+                visibility =
+                    MinecraftTextureVisibility::parse_form_value(&text).ok_or_else(|| {
+                        texture::TextureError::with_detail(
+                            texture::TextureErrorKind::InvalidDimensions,
+                            "Invalid texture visibility.",
+                        )
+                    })?;
+                tracing::debug!(
+                    field_count,
+                    visibility = ?visibility,
+                    "parsed wardrobe texture visibility field"
+                );
+            }
+            Some("name") | Some("display_name") => {
+                tracing::debug!(field_count, "reading wardrobe texture display name field");
+                display_name = Some(read_small_text_field(&mut field).await?);
+            }
+            Some("file") => {
+                if !is_png_field(&field) {
+                    tracing::debug!(
+                        field_count,
+                        "wardrobe texture upload rejected non-png file field"
+                    );
+                    return Err(texture::TextureError::new(
+                        texture::TextureErrorKind::InvalidContentType,
+                    ));
+                }
+                let path = texture_upload_temp_path(state);
+                tracing::debug!(field_count, "writing wardrobe texture file field");
+                texture::write_multipart_texture_field_to_file(
+                    &mut field,
+                    &path,
+                    policy.max_texture_upload_bytes,
                 )
-            })?;
-            match field.name() {
-                Some("model") => {
-                    tracing::debug!(field_count, "reading wardrobe texture model field");
-                    let text = read_small_text_field(&mut field, 128).await?;
-                    texture_model = texture_service::parse_skin_model(Some(&text))?;
-                    tracing::debug!(
-                        field_count,
-                        texture_model = ?texture_model,
-                        "parsed wardrobe texture model field"
-                    );
-                }
-                Some("visibility") => {
-                    tracing::debug!(field_count, "reading wardrobe texture visibility field");
-                    let text = read_small_text_field(&mut field, 128).await?;
-                    visibility =
-                        MinecraftTextureVisibility::parse_form_value(&text).ok_or_else(|| {
-                            texture_service::TextureError::with_detail(
-                                texture_service::TextureErrorKind::InvalidDimensions,
-                                "Invalid texture visibility.",
-                            )
-                        })?;
-                    tracing::debug!(
-                        field_count,
-                        visibility = ?visibility,
-                        "parsed wardrobe texture visibility field"
-                    );
-                }
-                Some("name") | Some("display_name") => {
-                    tracing::debug!(field_count, "reading wardrobe texture display name field");
-                    let text =
-                        read_small_text_field(&mut field, MAX_WARDROBE_DISPLAY_NAME_FIELD_BYTES)
-                            .await?;
-                    if text.trim().chars().count() > 96 {
-                        return Err(texture_service::TextureError::with_detail(
-                            texture_service::TextureErrorKind::InvalidDimensions,
-                            "Texture display name must not exceed 96 characters.",
-                        ));
-                    }
-                    display_name = Some(text);
-                }
-                Some("file") => {
-                    if !is_png_field(&field) {
-                        tracing::debug!(
-                            field_count,
-                            "wardrobe texture upload rejected non-png file field"
-                        );
-                        return Err(texture_service::TextureError::new(
-                            texture_service::TextureErrorKind::InvalidContentType,
-                        ));
-                    }
-                    let path = texture_upload_temp_path(state);
-                    tracing::debug!(field_count, "writing wardrobe texture file field");
-                    texture_service::write_multipart_texture_field_to_file(
-                        &mut field,
-                        &path,
-                        policy.max_texture_upload_bytes,
-                    )
-                    .await?;
-                    if let Some(previous_path) = file_path.replace(path) {
-                        cleanup_upload_file(&previous_path).await;
-                    }
-                }
-                _ => {
-                    tracing::debug!(
-                        field_count,
-                        "draining ignored wardrobe texture multipart field"
-                    );
-                    drain_field(&mut field).await?
-                }
+                .await?;
+                file_path = Some(path);
+            }
+            _ => {
+                tracing::debug!(
+                    field_count,
+                    "draining ignored wardrobe texture multipart field"
+                );
+                drain_field(&mut field).await?
             }
         }
-        Ok(())
-    }
-    .await;
-
-    if let Err(error) = result {
-        if let Some(path) = file_path.as_deref() {
-            cleanup_upload_file(path).await;
-        }
-        return Err(error);
     }
 
     if texture_type == MinecraftTextureType::Cape {
@@ -863,8 +889,8 @@ async fn receive_texture_upload(
             field_count,
             "wardrobe texture upload rejected because file field is missing"
         );
-        return Err(texture_service::TextureError::new(
-            texture_service::TextureErrorKind::MissingFile,
+        return Err(texture::TextureError::new(
+            texture::TextureErrorKind::MissingFile,
         ));
     };
     tracing::debug!(
@@ -885,23 +911,22 @@ async fn receive_texture_upload(
 
 async fn read_small_text_field(
     field: &mut actix_multipart::Field,
-    max_bytes: usize,
-) -> std::result::Result<String, texture_service::TextureError> {
-    let bytes = field.bytes(max_bytes).await.map_err(|_| {
-        texture_service::TextureError::with_detail(
-            texture_service::TextureErrorKind::InvalidDimensions,
+) -> std::result::Result<String, texture::TextureError> {
+    let bytes = field.bytes(128).await.map_err(|_| {
+        texture::TextureError::with_detail(
+            texture::TextureErrorKind::InvalidDimensions,
             "Multipart text field is too large.",
         )
     })?;
     let bytes = bytes.map_err(|error| {
-        texture_service::TextureError::with_detail(
-            texture_service::TextureErrorKind::InvalidPng,
+        texture::TextureError::with_detail(
+            texture::TextureErrorKind::InvalidPng,
             format!("Invalid multipart text field: {error}"),
         )
     })?;
     let text = String::from_utf8(bytes.to_vec()).map_err(|error| {
-        texture_service::TextureError::with_detail(
-            texture_service::TextureErrorKind::InvalidDimensions,
+        texture::TextureError::with_detail(
+            texture::TextureErrorKind::InvalidDimensions,
             format!("Multipart text field is not UTF-8: {error}"),
         )
     })?;
@@ -914,24 +939,16 @@ async fn read_small_text_field(
 
 async fn drain_field(
     field: &mut actix_multipart::Field,
-) -> std::result::Result<(), texture_service::TextureError> {
+) -> std::result::Result<(), texture::TextureError> {
     let mut chunk_count = 0_u64;
-    let mut total_bytes = 0_usize;
     while let Some(chunk) = field.next().await {
-        let chunk = chunk.map_err(|error| {
-            texture_service::TextureError::with_detail(
-                texture_service::TextureErrorKind::InvalidPng,
+        chunk.map_err(|error| {
+            texture::TextureError::with_detail(
+                texture::TextureErrorKind::InvalidPng,
                 format!("Invalid multipart field: {error}"),
             )
         })?;
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MAX_IGNORED_MULTIPART_FIELD_BYTES {
-            return Err(texture_service::TextureError::with_detail(
-                texture_service::TextureErrorKind::InvalidDimensions,
-                "Ignored multipart field is too large.",
-            ));
-        }
-        chunk_count += 1;
+        chunk_count = chunk_count.saturating_add(1);
     }
     tracing::debug!(chunk_count, "drained wardrobe texture multipart field");
     Ok(())
@@ -959,7 +976,7 @@ fn is_png_field(field: &actix_multipart::Field) -> bool {
 }
 
 fn parse_texture_type(value: &str) -> Result<MinecraftTextureType> {
-    texture_service::parse_texture_type(value).map_err(|_| {
+    texture::parse_texture_type(value).map_err(|_| {
         tracing::debug!(
             texture_type_raw = value,
             "wardrobe texture request rejected invalid texture type"
@@ -971,52 +988,59 @@ fn parse_texture_type(value: &str) -> Result<MinecraftTextureType> {
     })
 }
 
-fn texture_error_to_api_error(error: texture_service::TextureError) -> AsterError {
+fn texture_error_to_api_error(error: texture::TextureError) -> AsterError {
     match error.kind() {
-        texture_service::TextureErrorKind::InvalidToken => AsterError::auth_unauthorized_code(
+        texture::TextureErrorKind::InvalidToken => AsterError::auth_unauthorized_code(
             AsterErrorCode::AuthTokenInvalid,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::ForbiddenProfile => {
+        texture::TextureErrorKind::ForbiddenProfile => {
             AsterError::auth_forbidden(error.protocol_message())
         }
-        texture_service::TextureErrorKind::UploadDisabled => AsterError::auth_forbidden_code(
+        texture::TextureErrorKind::UploadDisabled => AsterError::auth_forbidden_code(
             AsterErrorCode::MinecraftTextureUploadDisabled,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::UserBanForbidden => AsterError::auth_forbidden_code(
+        texture::TextureErrorKind::UserBanForbidden => AsterError::auth_forbidden_code(
             AsterErrorCode::UserBanForbidden,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::NotFound => AsterError::record_not_found_code(
+        texture::TextureErrorKind::NotFound => AsterError::record_not_found_code(
             AsterErrorCode::WardrobeTextureNotFound,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::Conflict => AsterError::conflict_code(
+        texture::TextureErrorKind::InvalidDisplayName => AsterError::validation_error_code(
+            AsterErrorCode::WardrobeTextureNameInvalid,
+            error.protocol_message(),
+        ),
+        texture::TextureErrorKind::Conflict => AsterError::conflict_code(
             AsterErrorCode::WardrobeTextureEditConflict,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::Storage => AsterError::internal_error_code(
-            AsterErrorCode::MinecraftObjectStorageFailed,
+        texture::TextureErrorKind::Storage => AsterError::internal_error_code(
+            AsterErrorCode::MinecraftTextureStoreFailed,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::InvalidTextureType => AsterError::validation_error_code(
+        // Database and other internal failures are not object storage failures;
+        // the response stays generic and the original error is logged server-side.
+        texture::TextureErrorKind::Internal => AsterError::internal_error(error.protocol_message()),
+        texture::TextureErrorKind::InvalidTextureType => AsterError::validation_error_code(
             AsterErrorCode::MinecraftTextureInvalidType,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::InvalidContentType => AsterError::validation_error_code(
+        texture::TextureErrorKind::InvalidContentType => AsterError::validation_error_code(
             AsterErrorCode::MinecraftTextureUnsupportedMime,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::MissingFile => AsterError::validation_error_code(
+        texture::TextureErrorKind::MissingFile => AsterError::validation_error_code(
             AsterErrorCode::MinecraftTextureInvalidPng,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::InvalidPng => AsterError::validation_error_code(
+        texture::TextureErrorKind::InvalidPng => AsterError::validation_error_code(
             AsterErrorCode::MinecraftTextureInvalidPng,
             error.protocol_message(),
         ),
-        texture_service::TextureErrorKind::InvalidDimensions => AsterError::validation_error_code(
+        texture::TextureErrorKind::InvalidDimensions => AsterError::validation_error_code(
             AsterErrorCode::MinecraftTextureInvalidDimensions,
             error.protocol_message(),
         ),

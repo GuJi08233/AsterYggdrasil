@@ -1,26 +1,28 @@
 //! Integration tests for audit logging.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Test-only code: fixture counters and sizes use literal constants far below any bound; assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
 
 #[macro_use]
 mod common;
 
 use actix_web::test;
+use aster_forge_audit::AuditLogCreate;
 use aster_forge_mail::{
-    MailDeliveryError, MailMessage, MailSendResult, MailSender, MailTemplateCode, StoredMailPayload,
+    MailDeliveryError, MailMessage, MailOutboxStatus, MailSendResult, MailSendTimeout, MailSender,
+    MailSupersede,
 };
-use aster_yggdrasil::config::definitions::BRANDING_TITLE_KEY;
-use aster_yggdrasil::db::repository::user_repo;
-use aster_yggdrasil::entities::{audit_log, background_task};
+use aster_forge_utils::idempotency_key::IdempotencyKey;
+use aster_forge_utils::time::ManualClock;
+use aster_yggdrasil::config::branding::BRANDING_TITLE;
 use aster_yggdrasil::runtime::AppState;
-use aster_yggdrasil::services::{audit_service, mail_outbox_service};
-use aster_yggdrasil::types::{
-    task::BackgroundTaskKind, task::BackgroundTaskStatus, task::StoredTaskPayload,
-};
+use aster_yggdrasil::services::mail::template::MailTemplatePayload;
+use aster_yggdrasil::services::ops::audit;
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::Set;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::Value;
-use std::any::Any;
 use std::sync::Arc;
 
 fn find_action<'a>(items: &'a [Value], action: &str) -> &'a Value {
@@ -38,174 +40,134 @@ fn find_action<'a>(items: &'a [Value], action: &str) -> &'a Value {
         })
 }
 
-async fn insert_failed_retryable_task(
-    state: &AppState,
-    display_name: &str,
-    attempt_count: i32,
-) -> i64 {
-    let now = Utc::now();
-    let task = aster_yggdrasil::db::repository::background_task_repo::create(
-        state.writer_db(),
-        background_task::ActiveModel {
-            kind: Set(BackgroundTaskKind::SystemRuntime),
-            status: Set(BackgroundTaskStatus::Failed),
-            creator_user_id: Set(None),
-            display_name: Set(display_name.to_string()),
-            payload_json: Set(StoredTaskPayload(
-                serde_json::json!({ "task_name": "task-retry-audit" }).to_string(),
-            )),
-            result_json: Set(None),
-            runtime_json: Set(None),
-            steps_json: Set(None),
-            progress_current: Set(0),
-            progress_total: Set(1),
-            status_text: Set(None),
-            attempt_count: Set(attempt_count),
-            max_attempts: Set(3),
-            next_run_at: Set(now),
-            processing_token: Set(0),
-            processing_started_at: Set(None),
-            last_heartbeat_at: Set(None),
-            lease_expires_at: Set(None),
-            started_at: Set(Some(now - Duration::minutes(5))),
-            finished_at: Set(Some(now - Duration::minutes(1))),
-            last_error: Set(Some("retry audit failure".to_string())),
-            failure_can_retry: Set(Some(true)),
-            expires_at: Set(now + Duration::hours(24)),
-            created_at: Set(now - Duration::minutes(5)),
-            updated_at: Set(now - Duration::minutes(1)),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("test background task should insert");
-    task.id
-}
-
 struct FailingMailSender;
 
 #[async_trait]
 impl MailSender for FailingMailSender {
     async fn send(&self, _message: MailMessage) -> MailSendResult<()> {
-        Err(MailDeliveryError::Delivery("smtp unavailable".to_string()))
+        Err(MailDeliveryError::TimedOut {
+            timeout: MailSendTimeout::DEFAULT,
+        })
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-fn mail_outbox_model(payload_json: StoredMailPayload) -> aster_forge_db::MailOutboxCreate {
-    let now = Utc::now();
-    aster_forge_db::MailOutboxCreate {
-        template_code: MailTemplateCode::RegisterActivation,
-        to_address: "audit-mail@example.com".to_string(),
-        to_name: Some("Audit Mail".to_string()),
-        payload_json,
-        next_attempt_at: now,
-        now,
+    fn send_timeout(&self) -> MailSendTimeout {
+        MailSendTimeout::DEFAULT
     }
 }
 
-async fn create_mail_outbox_row_with_attempt_count(
-    state: &AppState,
-    attempt_count: i32,
-    payload_json: StoredMailPayload,
-) -> aster_forge_db::mail_outbox::Model {
-    let row =
-        aster_forge_db::create_mail_outbox_row(state.writer_db(), mail_outbox_model(payload_json))
-            .await
-            .expect("mail outbox row should insert");
-    if attempt_count == 0 {
-        return row;
-    }
-
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-    aster_forge_db::mail_outbox::Entity::update_many()
-        .col_expr(
-            aster_forge_db::mail_outbox::Column::AttemptCount,
-            sea_orm::sea_query::Expr::value(attempt_count),
-        )
-        .filter(aster_forge_db::mail_outbox::Column::Id.eq(row.id))
-        .exec(state.writer_db())
+/// Queues an activation mail to `audit-mail@example.com` in its own transaction; returns the
+/// row id.
+async fn queue_activation_mail(state: &AppState, key: &str, token: &str) -> i64 {
+    let request =
+        MailTemplatePayload::register_activation("alice", "alice", token, "AsterYggdrasil")
+            .outbox_create(
+                IdempotencyKey::parse(key).expect("the test key should parse"),
+                "audit-mail@example.com",
+                Some("Audit Mail"),
+                MailSupersede::Never,
+            )
+            .expect("the outbox request should build");
+    let txn = aster_forge_db::transaction::begin_write(state.writer_db())
         .await
-        .expect("mail outbox attempt count should update");
-
-    aster_forge_db::mail_outbox::Entity::find_by_id(row.id)
-        .one(state.writer_db())
+        .expect("the test transaction should begin");
+    let outcome = state
+        .mail_outbox_store()
+        .create_in(&txn, request)
         .await
-        .expect("mail outbox row should reload")
-        .expect("mail outbox row should exist")
+        .expect("the mail should queue");
+    aster_forge_db::transaction::commit(txn)
+        .await
+        .expect("the test transaction should commit");
+    outcome.entry().id
 }
 
-async fn latest_audit_entry(
-    state: &AppState,
-    action: audit_service::AuditAction,
-) -> audit_log::Model {
-    audit_log::Entity::find()
-        .filter(audit_log::Column::Action.eq(action))
-        .order_by_desc(audit_log::Column::Id)
-        .one(state.writer_db())
+/// The newest audit entry recorded with `action`.
+async fn latest_audit_entry(state: &AppState, action: audit::AuditAction) -> audit::AuditLogEntry {
+    common::audit_entries(state, action)
         .await
-        .expect("audit log query should succeed")
+        .into_iter()
+        .next()
         .expect("audit log entry should exist")
 }
 
 async fn user_id_by_username(state: &AppState, username: &str) -> i64 {
-    user_repo::find_by_username(state.reader_db(), username)
+    common::accounts::account_by_identifier(state, username)
         .await
-        .expect("user query should succeed")
         .unwrap_or_else(|| panic!("test user {username} should exist"))
-        .id
+        .id()
 }
 
+/// Records one account audit entry dated `created_at`: the store dates it by `clock`, set to
+/// that time for the write and put back afterwards. Returns the entry's id.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a test fixture naming every column the account audit filters read"
+)]
 async fn insert_account_audit_entry(
     state: &AppState,
+    clock: &ManualClock,
     user_id: i64,
-    action: audit_service::AuditAction,
-    entity_type: audit_service::AuditEntityType,
+    action: audit::AuditAction,
+    entity_type: audit::AuditEntityType,
     entity_id: i64,
     entity_name: &str,
     created_at: chrono::DateTime<Utc>,
 ) -> i64 {
-    aster_forge_db::create_audit_log_row(
-        state.writer_db(),
-        aster_forge_db::AuditLogCreate {
-            user_id,
-            action: action.as_str().to_string(),
-            entity_type: entity_type.as_str().to_string(),
-            entity_id: Some(entity_id),
-            entity_name: Some(entity_name.to_string()),
-            details: Some(
-                serde_json::json!({
-                    "entity_name": entity_name,
-                    "source": "account-audit-test",
-                })
-                .to_string(),
-            ),
-            ip_address: Some("127.0.0.1".to_string()),
-            user_agent: Some("account-audit-test".to_string()),
-            created_at,
-        },
-    )
-    .await
-    .expect("test audit log should insert")
-    .id
+    let now = aster_forge_db::clock::Clock::new(std::sync::Arc::new(clock.clone()))
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the manual clock should read");
+    clock.set(created_at);
+    let request = AuditLogCreate {
+        idempotency_key: IdempotencyKey::parse(&format!(
+            "account-audit-test:{user_id}:{entity_name}:{}",
+            action.as_str()
+        ))
+        .expect("the test key should parse"),
+        user_id,
+        action: action.as_str().to_string(),
+        entity_type: entity_type.as_str().to_string(),
+        entity_id: Some(entity_id),
+        entity_name: Some(entity_name.to_string()),
+        details: Some(
+            serde_json::json!({
+                "entity_name": entity_name,
+                "source": "account-audit-test",
+            })
+            .to_string(),
+        ),
+        ip_address: Some("127.0.0.1".to_string()),
+        user_agent: Some("account-audit-test".to_string()),
+    };
+    let txn = aster_forge_db::transaction::begin_write(state.writer_db())
+        .await
+        .expect("the test transaction should begin");
+    let id = state
+        .audit_store()
+        .create_in(&txn, request)
+        .await
+        .expect("test audit log should insert")
+        .entry()
+        .id;
+    aster_forge_db::transaction::commit(txn)
+        .await
+        .expect("the test transaction should commit");
+    clock.set(now);
+    id
 }
 
 #[actix_web::test]
 async fn audit_log_persists_external_auth_provider_entry() {
     let state = common::setup().await;
 
-    audit_service::log(
+    audit::log(
         &state,
-        &audit_service::AuditContext {
+        &audit::AuditContext {
             user_id: 42,
             ip_address: None,
             user_agent: None,
         },
-        audit_service::AuditAction::AdminTestExternalAuthProvider,
-        audit_service::AuditEntityType::ExternalAuthProvider,
+        audit::AuditAction::AdminTestExternalAuthProvider,
+        audit::AuditEntityType::ExternalAuthProvider,
         None,
         Some("draft"),
         Some(serde_json::json!({
@@ -224,17 +186,13 @@ async fn audit_log_persists_external_auth_provider_entry() {
             .expect("audit writer flush should succeed");
     }
 
-    let entry = audit_log::Entity::find()
-        .filter(
-            audit_log::Column::Action.eq(audit_service::AuditAction::AdminTestExternalAuthProvider),
-        )
-        .one(state.writer_db())
-        .await
-        .expect("audit log query should succeed")
-        .expect("audit log should persist");
+    let entry = latest_audit_entry(&state, audit::AuditAction::AdminTestExternalAuthProvider).await;
 
     assert_eq!(entry.user_id, 42);
-    assert_eq!(entry.entity_type, "external_auth_provider");
+    assert_eq!(
+        entry.entity_type,
+        audit::AuditEntityType::ExternalAuthProvider
+    );
     assert_eq!(entry.entity_name.as_deref(), Some("draft"));
     let details: Value = serde_json::from_str(entry.details.as_deref().unwrap()).unwrap();
     assert_eq!(details["provider_kind"], "oidc");
@@ -245,17 +203,16 @@ async fn audit_log_persists_external_auth_provider_entry() {
 #[actix_web::test]
 async fn admin_audit_logs_are_admin_only() {
     let state = common::setup().await;
-    common::disable_registration_activation(&state);
     let app = create_test_app!(state);
     let _admin_token = setup_admin!(app);
     let user_token = register_user!(app, "audit-user", "audit-user@example.com", "password1234");
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/audit-logs")
         .to_request();
     assert_service_status!(app, req, 401);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/audit-logs")
         .insert_header(common::bearer_header(user_token))
         .to_request();
@@ -265,7 +222,7 @@ async fn admin_audit_logs_are_admin_only() {
 #[actix_web::test]
 async fn account_audit_logs_are_limited_to_current_user() {
     let state = common::setup().await;
-    common::disable_registration_activation(&state);
+    let audit_writer = state.audit_writer().clone();
     let app = create_test_app!(state);
     let _admin_token = setup_admin!(app);
     let alice_token = register_user!(
@@ -276,12 +233,17 @@ async fn account_audit_logs_are_limited_to_current_user() {
     );
     let bob_token = register_user!(app, "audit-bob", "audit-bob@example.com", "password1234");
 
-    let req = test::TestRequest::get()
+    // Account audit queries rely on eventual visibility of the buffered
+    // writer; flush explicitly so this test exercises the permission
+    // boundary against already-committed records.
+    audit::flush_audit_writer(&audit_writer).await;
+
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs")
         .to_request();
     assert_service_status!(app, req, 401);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs?limit=20")
         .insert_header(common::bearer_header(&alice_token))
         .to_request();
@@ -299,7 +261,7 @@ async fn account_audit_logs_are_limited_to_current_user() {
         "account audit endpoint must not expose other users: {items:?}"
     );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs?limit=20")
         .insert_header(common::bearer_header(&bob_token))
         .to_request();
@@ -319,8 +281,16 @@ async fn account_audit_logs_are_limited_to_current_user() {
 
 #[actix_web::test]
 async fn account_audit_logs_clamp_limit_and_apply_offset() {
-    let state = common::setup().await;
-    common::disable_registration_activation(&state);
+    let clock = ManualClock::new(
+        aster_yggdrasil::runtime::clock::system_clock()
+            .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+            .expect("the system clock should read"),
+    );
+    let state = common::setup_with_clock(
+        &clock,
+        aster_forge_mail::testing::MemoryMailSender::default().sender(),
+    )
+    .await;
     let state_for_insert = state.clone();
     let app = create_test_app!(state);
     let _admin_token = setup_admin!(app);
@@ -338,9 +308,10 @@ async fn account_audit_logs_clamp_limit_and_apply_offset() {
     for index in 0..105 {
         insert_account_audit_entry(
             &state_for_insert,
+            &clock,
             user_id,
-            audit_service::AuditAction::MinecraftProfileCreate,
-            audit_service::AuditEntityType::MinecraftProfile,
+            audit::AuditAction::MinecraftProfileCreate,
+            audit::AuditEntityType::MinecraftProfile,
             10_000 + index,
             &format!("PagedProfile{index:03}"),
             base + Duration::seconds(index),
@@ -348,7 +319,7 @@ async fn account_audit_logs_clamp_limit_and_apply_offset() {
         .await;
     }
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs?action=minecraft_profile_create&limit=9999")
         .insert_header(common::bearer_header(&token))
         .to_request();
@@ -368,7 +339,7 @@ async fn account_audit_logs_clamp_limit_and_apply_offset() {
     let cursor_value = cursor["value"].as_str().unwrap();
     let cursor_id = cursor["id"].as_i64().unwrap();
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!(
             "/api/v1/account/audit-logs?action=minecraft_profile_create&limit=9999&after_created_at={cursor_value}&after_id={cursor_id}",
         ))
@@ -389,8 +360,16 @@ async fn account_audit_logs_clamp_limit_and_apply_offset() {
 
 #[actix_web::test]
 async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
-    let state = common::setup().await;
-    common::disable_registration_activation(&state);
+    let clock = ManualClock::new(
+        aster_yggdrasil::runtime::clock::system_clock()
+            .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+            .expect("the system clock should read"),
+    );
+    let state = common::setup_with_clock(
+        &clock,
+        aster_forge_mail::testing::MemoryMailSender::default().sender(),
+    )
+    .await;
     let state_for_insert = state.clone();
     let app = create_test_app!(state);
     let _admin_token = setup_admin!(app);
@@ -406,9 +385,10 @@ async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
         .with_timezone(&Utc);
     let before_match_id = insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         user_id,
-        audit_service::AuditAction::MinecraftTextureUpload,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureUpload,
+        audit::AuditEntityType::MinecraftTexture,
         20_001,
         "BoundaryBefore",
         base,
@@ -416,9 +396,10 @@ async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
     .await;
     let lower_bound_id = insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         user_id,
-        audit_service::AuditAction::MinecraftTextureUpload,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureUpload,
+        audit::AuditEntityType::MinecraftTexture,
         20_002,
         "BoundaryLower",
         base + Duration::minutes(1),
@@ -426,9 +407,10 @@ async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
     .await;
     let upper_bound_id = insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         user_id,
-        audit_service::AuditAction::MinecraftTextureUpload,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureUpload,
+        audit::AuditEntityType::MinecraftTexture,
         20_003,
         "BoundaryUpper",
         base + Duration::minutes(2),
@@ -436,9 +418,10 @@ async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
     .await;
     let after_match_id = insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         user_id,
-        audit_service::AuditAction::MinecraftTextureUpload,
-        audit_service::AuditEntityType::MinecraftTexture,
+        audit::AuditAction::MinecraftTextureUpload,
+        audit::AuditEntityType::MinecraftTexture,
         20_004,
         "BoundaryAfter",
         base + Duration::minutes(3),
@@ -446,16 +429,17 @@ async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
     .await;
     insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         user_id,
-        audit_service::AuditAction::MinecraftProfileCreate,
-        audit_service::AuditEntityType::MinecraftProfile,
+        audit::AuditAction::MinecraftProfileCreate,
+        audit::AuditEntityType::MinecraftProfile,
         20_002,
         "WrongAction",
         base + Duration::minutes(1),
     )
     .await;
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs?action=minecraft_texture_upload&entity_type=minecraft_texture&after=2035-02-01T00:01:00Z&before=2035-02-01T00:02:00Z&limit=20")
         .insert_header(common::bearer_header(&token))
         .to_request();
@@ -475,7 +459,7 @@ async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
         "RFC3339 bounds should be inclusive and exclude values outside the window"
     );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs?action=minecraft_texture_upload&entity_type=minecraft_texture&entity_id=20002&limit=20")
         .insert_header(common::bearer_header(token))
         .to_request();
@@ -488,8 +472,16 @@ async fn account_audit_logs_filter_by_rfc3339_bounds_and_entity_fields() {
 
 #[actix_web::test]
 async fn account_audit_logs_accept_admin_shape_sort_query() {
-    let state = common::setup().await;
-    common::disable_registration_activation(&state);
+    let clock = ManualClock::new(
+        aster_yggdrasil::runtime::clock::system_clock()
+            .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+            .expect("the system clock should read"),
+    );
+    let state = common::setup_with_clock(
+        &clock,
+        aster_forge_mail::testing::MemoryMailSender::default().sender(),
+    )
+    .await;
     let state_for_insert = state.clone();
     let app = create_test_app!(state);
     let _admin_token = setup_admin!(app);
@@ -513,9 +505,10 @@ async fn account_audit_logs_accept_admin_shape_sort_query() {
 
     insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         user_id,
-        audit_service::AuditAction::UserLogout,
-        audit_service::AuditEntityType::AuthSession,
+        audit::AuditAction::UserLogout,
+        audit::AuditEntityType::AuthSession,
         40_001,
         "SortLogout",
         base,
@@ -523,9 +516,10 @@ async fn account_audit_logs_accept_admin_shape_sort_query() {
     .await;
     insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         user_id,
-        audit_service::AuditAction::MinecraftProfileCreate,
-        audit_service::AuditEntityType::MinecraftProfile,
+        audit::AuditAction::MinecraftProfileCreate,
+        audit::AuditEntityType::MinecraftProfile,
         40_002,
         "SortProfile",
         base + Duration::seconds(1),
@@ -533,16 +527,17 @@ async fn account_audit_logs_accept_admin_shape_sort_query() {
     .await;
     insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         other_user_id,
-        audit_service::AuditAction::ConfigUpdate,
-        audit_service::AuditEntityType::SystemConfig,
+        audit::AuditAction::ConfigUpdate,
+        audit::AuditEntityType::SystemConfig,
         40_003,
         "OtherUserConfig",
         base + Duration::seconds(2),
     )
     .await;
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs?limit=20")
         .insert_header(common::bearer_header(&token))
         .to_request();
@@ -566,7 +561,7 @@ async fn account_audit_logs_accept_admin_shape_sort_query() {
         "query must not bypass current-user scoping: {actions:?}"
     );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/audit-logs?limit=20")
         .insert_header(common::bearer_header(other_token))
         .to_request();
@@ -577,12 +572,13 @@ async fn account_audit_logs_accept_admin_shape_sort_query() {
 #[actix_web::test]
 async fn account_overview_returns_recent_current_user_activity() {
     let state = common::setup().await;
-    common::disable_registration_activation(&state);
-    // Allow 2 profiles per user so the test can create two profiles.
-    state.runtime_config.apply(common::system_config_model(
-        aster_yggdrasil::config::definitions::YGGDRASIL_MAX_PROFILES_PER_USER_KEY,
-        "2",
-    ));
+    common::store_setting(
+        &state,
+        aster_yggdrasil::config::yggdrasil::YGGDRASIL_MAX_PROFILES_PER_USER.key(),
+        "10",
+    )
+    .await;
+    let audit_writer = state.audit_writer().clone();
     let app = create_test_app!(state);
     let _admin_token = setup_admin!(app);
     let token = register_user!(
@@ -594,7 +590,7 @@ async fn account_overview_returns_recent_current_user_activity() {
     let _login_token = login_user!(app, "overview-user", "password1234");
 
     for name in ["OverviewOne", "OverviewTwo"] {
-        let req = test::TestRequest::post()
+        let req = crate::common::request::post()
             .uri("/api/v1/profiles/minecraft")
             .insert_header(common::bearer_header(&token))
             .set_json(serde_json::json!({ "name": name }))
@@ -603,7 +599,12 @@ async fn account_overview_returns_recent_current_user_activity() {
         assert_eq!(resp.status(), 200, "profile {name} should be created");
     }
 
-    let req = test::TestRequest::get()
+    // Account overview activity relies on eventual visibility of the
+    // buffered writer; flush explicitly so the slice reflects the
+    // operations performed above.
+    audit::flush_audit_writer(&audit_writer).await;
+
+    let req = crate::common::request::get()
         .uri("/api/v1/account/overview")
         .insert_header(common::bearer_header(&token))
         .to_request();
@@ -629,8 +630,16 @@ async fn account_overview_returns_recent_current_user_activity() {
 
 #[actix_web::test]
 async fn account_overview_returns_latest_five_current_user_activities() {
-    let state = common::setup().await;
-    common::disable_registration_activation(&state);
+    let clock = ManualClock::new(
+        aster_yggdrasil::runtime::clock::system_clock()
+            .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+            .expect("the system clock should read"),
+    );
+    let state = common::setup_with_clock(
+        &clock,
+        aster_forge_mail::testing::MemoryMailSender::default().sender(),
+    )
+    .await;
     let state_for_insert = state.clone();
     let app = create_test_app!(state);
     let _admin_token = setup_admin!(app);
@@ -656,9 +665,10 @@ async fn account_overview_returns_latest_five_current_user_activities() {
     for index in 0..7 {
         let id = insert_account_audit_entry(
             &state_for_insert,
+            &clock,
             user_id,
-            audit_service::AuditAction::MinecraftTextureBind,
-            audit_service::AuditEntityType::MinecraftProfile,
+            audit::AuditAction::MinecraftTextureBind,
+            audit::AuditEntityType::MinecraftProfile,
             30_000 + index,
             &format!("OverviewProfile{index}"),
             base + Duration::seconds(index),
@@ -668,16 +678,17 @@ async fn account_overview_returns_latest_five_current_user_activities() {
     }
     let other_user_latest_id = insert_account_audit_entry(
         &state_for_insert,
+        &clock,
         other_user_id,
-        audit_service::AuditAction::MinecraftTextureBind,
-        audit_service::AuditEntityType::MinecraftProfile,
+        audit::AuditAction::MinecraftTextureBind,
+        audit::AuditEntityType::MinecraftProfile,
         39_999,
         "OtherUserLatest",
         base + Duration::minutes(10),
     )
     .await;
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/overview")
         .insert_header(common::bearer_header(&token))
         .to_request();
@@ -702,7 +713,7 @@ async fn account_overview_returns_latest_five_current_user_activities() {
         "overview must not leak newer activity from another user"
     );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/overview")
         .insert_header(common::bearer_header(other_token))
         .to_request();
@@ -726,8 +737,8 @@ async fn admin_can_list_filter_and_page_audit_logs() {
 
     let _login_token = login_user!(app, "admin", "password1234");
 
-    let req = test::TestRequest::put()
-        .uri(&format!("/api/v1/admin/config/{BRANDING_TITLE_KEY}"))
+    let req = crate::common::request::put()
+        .uri(&format!("/api/v1/admin/config/{}", BRANDING_TITLE.key()))
         .insert_header(common::bearer_header(&token))
         .set_json(serde_json::json!({
             "value": "Audit Test Title"
@@ -736,7 +747,7 @@ async fn admin_can_list_filter_and_page_audit_logs() {
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/audit-logs?limit=50")
         .insert_header(common::bearer_header(&token))
         .to_request();
@@ -774,18 +785,18 @@ async fn admin_can_list_filter_and_page_audit_logs() {
 
     let config = find_action(items, "config_update");
     assert_eq!(config["entity_type"], "system_config");
-    assert_eq!(config["entity_name"], BRANDING_TITLE_KEY);
+    assert_eq!(config["entity_name"], BRANDING_TITLE.key());
     assert_eq!(config["presentation"]["summary"]["code"], "config_update");
     assert_eq!(
         config["presentation"]["summary"]["params"]["key"],
-        BRANDING_TITLE_KEY
+        BRANDING_TITLE.key()
     );
     assert_eq!(
         config["presentation"]["detail"]["code"],
         "config_value_updated"
     );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/audit-logs?action=config_update&limit=1")
         .insert_header(common::bearer_header(&token))
         .to_request();
@@ -794,9 +805,12 @@ async fn admin_can_list_filter_and_page_audit_logs() {
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(body["data"]["total"], 1);
     assert_eq!(body["data"]["items"][0]["action"], "config_update");
-    assert_eq!(body["data"]["items"][0]["entity_name"], BRANDING_TITLE_KEY);
+    assert_eq!(
+        body["data"]["items"][0]["entity_name"],
+        BRANDING_TITLE.key()
+    );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/audit-logs?limit=9999")
         .insert_header(common::bearer_header(token))
         .to_request();
@@ -806,26 +820,72 @@ async fn admin_can_list_filter_and_page_audit_logs() {
     assert_eq!(body["data"]["limit"], 200);
 }
 
+/// The listing reads its filters and its cursor from one query string, as two queries.
+#[actix_web::test]
+async fn admin_audit_logs_page_with_the_cursor_and_the_filters_together() {
+    let state = common::setup().await;
+    let app = create_test_app!(state);
+    let token = setup_admin!(app);
+    for value in ["First Title", "Second Title"] {
+        let req = crate::common::request::put()
+            .uri(&format!("/api/v1/admin/config/{}", BRANDING_TITLE.key()))
+            .insert_header(common::bearer_header(&token))
+            .set_json(serde_json::json!({ "value": value }))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), 200);
+    }
+
+    let page = |query: String| {
+        crate::common::request::get()
+            .uri(&format!(
+                "/api/v1/admin/audit-logs?action=config_update&limit=1{query}"
+            ))
+            .insert_header(common::bearer_header(&token))
+            .to_request()
+    };
+    let body: Value =
+        test::read_body_json(test::call_service(&app, page(String::new())).await).await;
+    assert_eq!(body["data"]["total"], 2);
+    let first = body["data"]["items"][0]["id"].as_i64().unwrap();
+    let cursor = &body["data"]["next_cursor"];
+    let query = format!(
+        "&after_created_at={}&after_id={}",
+        cursor["value"].as_str().unwrap().replace('+', "%2B"),
+        cursor["id"].as_i64().unwrap()
+    );
+
+    let body: Value = test::read_body_json(test::call_service(&app, page(query)).await).await;
+    let items = body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "the second page holds the other update");
+    assert_eq!(
+        items[0]["action"], "config_update",
+        "the filter still applies"
+    );
+    assert_ne!(items[0]["id"].as_i64().unwrap(), first);
+}
+
 #[actix_web::test]
 async fn admin_task_cleanup_records_audit_log() {
     let state = common::setup().await;
     let app = create_test_app!(state);
     let token = setup_admin!(app);
-    let finished_before = chrono::Utc::now();
+    let finished_before = aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read");
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri("/api/v1/admin/tasks/cleanup")
         .insert_header(common::bearer_header(&token))
         .set_json(serde_json::json!({
             "finished_before": finished_before,
-            "kind": "system_runtime",
+            "kind": "texture_preview_generate",
             "status": "failed",
         }))
         .to_request();
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/audit-logs?action=admin_cleanup_tasks&limit=1")
         .insert_header(common::bearer_header(token))
         .to_request();
@@ -844,7 +904,7 @@ async fn admin_task_cleanup_records_audit_log() {
     let details: Value = serde_json::from_str(cleanup_entry["details"].as_str().unwrap()).unwrap();
     assert_eq!(details["removed"], 0);
     assert!(details["finished_before"].is_string());
-    assert_eq!(details["kind"], "system_runtime");
+    assert_eq!(details["kind"], "texture_preview_generate");
     assert_eq!(details["status"], "failed");
 }
 
@@ -854,16 +914,16 @@ async fn admin_task_retry_records_audit_log() {
     let state_for_insert = state.clone();
     let app = create_test_app!(state);
     let token = setup_admin!(app);
-    let task_id = insert_failed_retryable_task(&state_for_insert, "Retry audit task", 2).await;
+    let task_id = common::failed_retryable_task(&state_for_insert, "Retry audit task", 2).await;
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/tasks/{task_id}/retry"))
         .insert_header(common::bearer_header(&token))
         .to_request();
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/audit-logs?action=task_retry&limit=1")
         .insert_header(common::bearer_header(token))
         .to_request();
@@ -882,69 +942,73 @@ async fn admin_task_retry_records_audit_log() {
         "task_retry_scheduled"
     );
     let details: Value = serde_json::from_str(retry_entry["details"].as_str().unwrap()).unwrap();
-    assert_eq!(details["kind"], "system_runtime");
+    assert_eq!(details["kind"], "texture_preview_generate");
     assert_eq!(details["previous_attempt_count"], 2);
 }
 
 #[actix_web::test]
 async fn mail_outbox_dispatch_records_delivery_audit_logs() {
-    let state = common::setup().await;
-    let payload =
-        aster_yggdrasil::services::mail_template::MailTemplatePayload::register_activation(
-            "alice",
-            "token-123",
-            "AsterYggdrasil",
-        )
-        .to_stored()
-        .expect("mail payload should serialize");
-    let sent_row = create_mail_outbox_row_with_attempt_count(&state, 0, payload).await;
+    let (state, _mailbox) = common::setup_with_mailbox().await;
+    let sent_id = queue_activation_mail(&state, "audit-mail-sent", "token-123").await;
 
-    let stats = mail_outbox_service::dispatch_due(&state)
+    let stats = state
+        .mail_outbox()
+        .dispatch_pass()
         .await
         .expect("mail outbox dispatch should succeed");
 
     assert_eq!(stats.claimed, 1);
     assert_eq!(stats.sent, 1);
-    let sent_entry = latest_audit_entry(&state, audit_service::AuditAction::MailSend).await;
+    let sent_entry = latest_audit_entry(&state, audit::AuditAction::MailSend).await;
     assert_eq!(sent_entry.user_id, 0);
-    assert_eq!(sent_entry.entity_type, "mail");
-    assert_eq!(sent_entry.entity_id, Some(sent_row.id));
+    assert_eq!(sent_entry.entity_type, audit::AuditEntityType::Mail);
+    assert_eq!(sent_entry.entity_id, Some(sent_id));
     assert_eq!(sent_entry.entity_name.as_deref(), Some("mail"));
     let sent_details: Value = serde_json::from_str(sent_entry.details.as_deref().unwrap()).unwrap();
     assert_eq!(sent_details["to_address"], "audit-mail@example.com");
     assert_eq!(sent_details["template_code"], "register_activation");
     assert_eq!(sent_details["to_name"], "Audit Mail");
-    assert_eq!(sent_details["outbox_id"], sent_row.id);
+    assert_eq!(sent_details["outbox_id"], sent_id);
     assert_eq!(sent_details["attempt_count"], 1);
 
-    let payload =
-        aster_yggdrasil::services::mail_template::MailTemplatePayload::register_activation(
-            "alice",
-            "token-456",
-            "AsterYggdrasil",
-        )
-        .to_stored()
-        .expect("mail payload should serialize");
-    let failed_row = create_mail_outbox_row_with_attempt_count(&state, 5, payload).await;
-    let sender: Arc<dyn MailSender> = Arc::new(FailingMailSender);
-
-    let stats =
-        mail_outbox_service::dispatch_due_with(state.writer_db(), &state.runtime_config, &sender)
+    // A mail whose every delivery fails is retried until its sixth attempt fails it for good;
+    // the store's clock moves past each retry delay.
+    let clock = ManualClock::new(
+        aster_yggdrasil::runtime::clock::system_clock()
+            .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+            .expect("the system clock should read"),
+    );
+    let state = common::setup_with_clock(&clock, Arc::new(FailingMailSender)).await;
+    let failed_id = queue_activation_mail(&state, "audit-mail-failed", "token-456").await;
+    let mut failed = 0;
+    for attempt in 1..=6 {
+        let stats = state
+            .mail_outbox()
+            .dispatch_pass()
             .await
-            .expect("mail outbox dispatch should handle final delivery failure");
+            .expect("mail outbox dispatch should handle a delivery failure");
+        assert_eq!(stats.claimed, 1, "attempt {attempt} claims the mail");
+        failed += stats.failed;
+        clock.advance(chrono::TimeDelta::hours(2));
+    }
+    assert_eq!(failed, 1, "only the last attempt fails the mail for good");
+    let stored = state
+        .mail_outbox_store()
+        .find(failed_id)
+        .await
+        .expect("the row should read")
+        .expect("the row should exist");
+    assert_eq!(stored.status, MailOutboxStatus::Failed);
 
-    assert_eq!(stats.claimed, 1);
-    assert_eq!(stats.failed, 1);
-    let failed_entry =
-        latest_audit_entry(&state, audit_service::AuditAction::MailDeliveryFailed).await;
+    let failed_entry = latest_audit_entry(&state, audit::AuditAction::MailDeliveryFailed).await;
     assert_eq!(failed_entry.user_id, 0);
-    assert_eq!(failed_entry.entity_type, "mail");
-    assert_eq!(failed_entry.entity_id, Some(failed_row.id));
+    assert_eq!(failed_entry.entity_type, audit::AuditEntityType::Mail);
+    assert_eq!(failed_entry.entity_id, Some(failed_id));
     let failed_details: Value =
         serde_json::from_str(failed_entry.details.as_deref().unwrap()).unwrap();
     assert_eq!(failed_details["to_address"], "audit-mail@example.com");
     assert_eq!(failed_details["template_code"], "register_activation");
-    assert_eq!(failed_details["outbox_id"], failed_row.id);
+    assert_eq!(failed_details["outbox_id"], failed_id);
     assert_eq!(failed_details["attempt_count"], 6);
-    assert_eq!(failed_details["error"], "smtp unavailable");
+    assert!(failed_details["error"].is_string());
 }

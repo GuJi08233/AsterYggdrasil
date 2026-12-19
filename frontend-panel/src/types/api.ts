@@ -4,9 +4,9 @@
 import type {
 	operations as ApiOperations,
 	components,
-} from "@/types/api.generated";
+} from "@/services/api.generated";
 
-export type { operations, paths } from "@/types/api.generated";
+export type { operations, paths } from "@/services/api.generated";
 
 type OperationJsonContent<
 	Operation extends keyof ApiOperations,
@@ -89,6 +89,7 @@ export type PublicFrontendConfig =
 	components["schemas"]["PublicFrontendConfig"];
 
 export type AdminAuditLogQuery = OperationQuery<"list_audit_logs">;
+export type AdminAuditLogExportQuery = OperationQuery<"export_audit_logs">;
 export type AccountAuditLogQuery = OperationQuery<"list_account_audit_logs">;
 export type AccountAuditLogPage = OperationData<"list_account_audit_logs">;
 export type AccountOverview = OperationData<"get_account_overview">;
@@ -107,7 +108,16 @@ export type ChangePasswordRequest = components["schemas"]["ChangePasswordReq"];
 export type SetLocalPasswordRequest =
 	components["schemas"]["SetLocalPasswordReq"];
 export type RegisterResponse = components["schemas"]["RegisterResponse"];
+export type ActivateAccountRequest = OperationRequestBody<"activate_account">;
+export type PasswordResetPreview =
+	components["schemas"]["PasswordResetPreview"];
+export type EmailChangeRequested =
+	components["schemas"]["EmailChangeRequested"];
+export type EmailChangeConfirmed =
+	components["schemas"]["EmailChangeConfirmed"];
+export type UserEmailStanding = components["schemas"]["UserEmailStanding"];
 export type AuthUserInfo = components["schemas"]["AuthUserInfo"];
+export type CurrentUserInfo = components["schemas"]["CurrentUserInfo"];
 export type AdminUserInfo = components["schemas"]["AdminUserInfo"];
 export type AdminUserListQuery = OperationQuery<"admin_list_users">;
 export type AdminUserPage = OperationData<"admin_list_users">;
@@ -122,7 +132,6 @@ export type UpdateUserBanRequest =
 export type UserBanEventInfo = components["schemas"]["UserBanEventInfo"];
 export type UserBanEventType = components["schemas"]["UserBanEventType"];
 export type UserBanInfo = components["schemas"]["UserBanInfo"];
-export type UserBanScope = components["schemas"]["UserBanScope"];
 export type UserBanStatus = components["schemas"]["UserBanStatus"];
 export type AdminUserInvitationInfo =
 	components["schemas"]["AdminUserInvitationInfo"];
@@ -147,7 +156,11 @@ export type AdminOverviewTrendPoint =
 	components["schemas"]["AdminOverviewTrendPoint"];
 export type UserInvitationStatus =
 	components["schemas"]["UserInvitationStatus"];
-export type OperatorScope = components["schemas"]["OperatorScope"];
+export type PermissionId = components["schemas"]["PermissionId"];
+export type PermissionKind = components["schemas"]["PermissionKind"];
+export type AdminPermissionInfo = components["schemas"]["AdminPermissionInfo"];
+export type PermissionLocalizationBundle =
+	OperationData<"list_permission_localizations">;
 export type PublicUserInvitationInfo =
 	components["schemas"]["PublicUserInvitationInfo"];
 export type AcceptUserInvitationRequest =
@@ -234,18 +247,27 @@ export type ExternalAuthStartLoginRequest =
 	components["schemas"]["StartExternalAuthReq"];
 export type ExternalAuthStartLoginResponse =
 	components["schemas"]["ExternalAuthStartLoginResponse"];
-export type ExternalAuthEmailVerificationStartRequest =
-	components["schemas"]["ExternalAuthEmailVerificationStartRequest"];
-export type ExternalAuthEmailVerificationStartResponse =
-	OperationData<"auth_external_auth_start_email_verification">;
-export type ExternalAuthFinishLoginResponse =
-	components["schemas"]["ExternalAuthFinishLoginResponse"];
-export type ExternalAuthPasswordLinkRequest =
-	components["schemas"]["ExternalAuthPasswordLinkRequest"];
+export type DeviceCodeCheckRequest =
+	components["schemas"]["DeviceCodeCheckRequest"];
+export type DeviceCodeCheckResponse =
+	components["schemas"]["DeviceCodeCheckResponse"];
+export type ExternalAuthMailStepRequest =
+	components["schemas"]["ExternalAuthMailStepRequest"];
+export type ExternalAuthMailStepConfirmRequest =
+	components["schemas"]["ExternalAuthMailStepConfirmRequest"];
+export type ExternalAuthMailStepConfirmResponse =
+	components["schemas"]["ExternalMailStepConfirmResponse"];
+export type ExternalAuthMailStepStatus =
+	components["schemas"]["ExternalMailStepStatus"];
+export type ExternalAuthPendingSignInRequest =
+	components["schemas"]["ExternalAuthPendingSignInRequest"];
+export type ExternalAuthLinkDescription =
+	components["schemas"]["ExternalLinkDescription"];
+export type ExternalAuthLinkResponse =
+	components["schemas"]["ExternalLinkResponse"];
 export type HealthResponse = components["schemas"]["HealthResponse"];
 export type SystemInfoResponse = components["schemas"]["SystemInfoResponse"];
 export type LoginRequest = components["schemas"]["LoginReq"];
-export type LogoutRequest = components["schemas"]["LogoutReq"];
 export type LogoutResponse = components["schemas"]["LogoutResp"];
 export type PasswordResetConfirmRequest =
 	OperationRequestBody<"confirm_password_reset">;
@@ -266,6 +288,7 @@ export type MinecraftTextureVisibility =
 export type TextureTagSearchMethod =
 	components["schemas"]["TextureTagSearchMethod"];
 export type DateTimeIdCursor = components["schemas"]["DateTimeIdCursor"];
+export type TextureListCursor = components["schemas"]["TextureListCursor"];
 export type IdCursor = components["schemas"]["IdCursor"];
 export type MinecraftWardrobeTextureMetadata =
 	components["schemas"]["MinecraftWardrobeTextureMetadata"];
@@ -326,7 +349,6 @@ export type CreateMinecraftProfileRequest =
 	components["schemas"]["CreateMinecraftProfileReq"];
 export type RenameMinecraftProfileRequest =
 	components["schemas"]["RenameMinecraftProfileReq"];
-export type RefreshRequest = components["schemas"]["RefreshReq"];
 export type RegisterRequest = components["schemas"]["RegisterReq"];
 export type RemovedCountResponse =
 	components["schemas"]["RemovedCountResponse"];
@@ -347,6 +369,7 @@ export type TemplateVariableGroup =
 export type TemplateVariableItem =
 	components["schemas"]["TemplateVariableItem"];
 export type TaskInfo = components["schemas"]["TaskInfo"];
+export type AdminTaskEntry = components["schemas"]["AdminTaskEntry"];
 export type TaskCreatorSummary = components["schemas"]["TaskCreatorSummary"];
 export type TaskPresentation = components["schemas"]["TaskPresentation"];
 export type TaskPresentationCode =
@@ -382,6 +405,8 @@ export type PasskeyRegisterFinishRequest =
 export type PasskeyLoginStartRequest =
 	OperationRequestBody<"start_passkey_login">;
 export type PasskeyLoginStartResponse = OperationData<"start_passkey_login">;
+export type PasskeyReverifyStartResponse =
+	OperationData<"start_passkey_reverify">;
 export type PatchPasskeyRequest = OperationRequestBody<"rename_passkey">;
 export type RevokeOtherAuthSessionsResponse =
 	OperationData<"revoke_other_auth_sessions">;

@@ -5,25 +5,33 @@ use std::str::FromStr;
 
 macro_rules! define_error_codes {
     ($($variant:ident => $value:literal),+ $(,)?) => {
+        /// Stable public API error codes carried in the envelope `code` field.
+        ///
+        /// Wire values are dot-separated snake_case strings; new codes may be
+        /// added but existing values never change.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         pub enum AsterErrorCode {
             $(
+                #[doc = concat!("Stable wire code: `", $value, "`.")]
                 #[serde(rename = $value)]
                 $variant,
             )+
         }
 
         impl AsterErrorCode {
+            /// Every defined error code in declaration order.
             pub const ALL: &'static [Self] = &[
                 $(Self::$variant,)+
             ];
 
+            /// Returns the stable wire value of this code.
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $value,)+
                 }
             }
 
+            /// Parses a stable wire value back into a code.
             pub fn parse(value: &str) -> Option<Self> {
                 match value {
                     $($value => Some(Self::$variant),)+
@@ -83,16 +91,18 @@ define_error_codes! {
     AuthUserDisabled => "auth.user_disabled",
     AuthPendingActivation => "auth.pending_activation",
     AuthPasswordChangeRequired => "auth.password_change_required",
+    AuthAccessReviewRequired => "auth.access_review_required",
+    AuthAccessReviewNotDue => "auth.access_review_not_due",
+    // A first factor (password, passkey, linked provider) while the account's access review is
+    // due: only the session the password reset signed in may go on (409).
+    AuthAccessReviewPending => "auth.access_review_pending",
+    AuthRecentSignInRequired => "auth.recent_sign_in_required",
     AuthPasskeyLoginDisabled => "auth.passkey_login_disabled",
     AuthCaptchaRequired => "auth.captcha_required",
     AuthCaptchaInvalid => "auth.captcha_invalid",
     AuthCaptchaExpired => "auth.captcha_expired",
     ContactVerificationInvalid => "auth.contact_verification_invalid",
     ContactVerificationExpired => "auth.contact_verification_expired",
-    AuthInvitationInvalid => "auth.invitation_invalid",
-    AuthInvitationExpired => "auth.invitation_expired",
-    AuthInvitationAccepted => "auth.invitation_accepted",
-    AuthInvitationRevoked => "auth.invitation_revoked",
     MailNotConfigured => "mail.not_configured",
     MailDeliveryFailed => "mail.delivery_failed",
 
@@ -100,10 +110,17 @@ define_error_codes! {
     AuthTokenExpired => "auth.token_expired",
     AuthTokenInvalid => "auth.token_invalid",
     AuthSessionNotFound => "auth.session_not_found",
+    AuthSignInAgain => "auth.sign_in_again",
+    AuthLinkNotValid => "auth.link_not_valid",
+    AuthEmailChangeLimited => "auth.email_change_limited",
+    AuthEmailChangeNotPending => "auth.email_change_not_pending",
     AuthSessionRevocationFailed => "auth.session_revocation_failed",
     AuthCsrfMissing => "auth.csrf_missing",
     AuthCsrfInvalid => "auth.csrf_invalid",
     AuthAdminRequired => "auth.admin_required",
+    // The first account (the one first-run setup created) keeps its proven address: the proof is
+    // the instance's recovery anchor, so it may be proven but never unproven (403).
+    AuthInitialAdminEmailStandingBlocked => "auth.initial_admin_email_standing_blocked",
     Forbidden => "forbidden",
 
     // External authentication provider and login-flow errors.
@@ -127,6 +144,7 @@ define_error_codes! {
     ConfigNotFound => "config.not_found",
     ConfigReadOnly => "config.read_only",
     ConfigValidationFailed => "config.validation_failed",
+    ConfigValueTooLarge => "config.value_too_large",
     ConfigActionNotFound => "config.action_not_found",
     ConfigActionInvalid => "config.action_invalid",
     ConfigActionFailed => "config.action_failed",
@@ -152,6 +170,9 @@ define_error_codes! {
     MinecraftProfileRenameLimitExceeded => "minecraft_profile.rename_limit_exceeded",
     MinecraftProfileOfficialNameReadonly => "minecraft_profile.official_name_readonly",
 
+    // Permission registry errors.
+    PermissionNotRegistered => "permission.not_registered",
+
     // User capability ban errors.
     UserBanNotFound => "user_ban.not_found",
     UserBanAlreadyActive => "user_ban.already_active",
@@ -169,7 +190,7 @@ define_error_codes! {
     MinecraftTextureInvalidModel => "minecraft_texture.invalid_model",
     MinecraftTextureUnsupportedMime => "minecraft_texture.unsupported_mime",
     MinecraftTextureTooLarge => "minecraft_texture.too_large",
-    MinecraftObjectStorageFailed => "minecraft_texture.storage_failed",
+    MinecraftTextureStoreFailed => "minecraft_texture.storage_failed",
     MinecraftTextureBindConflict => "minecraft_texture.bind_conflict",
 
     // Wardrobe-specific texture library errors.
@@ -179,6 +200,7 @@ define_error_codes! {
     WardrobeTextureEditConflict => "wardrobe.texture_edit_conflict",
     WardrobeTextureNameInvalid => "wardrobe.texture_name_invalid",
     WardrobeTextureNameTaken => "wardrobe.texture_name_taken",
+    WardrobeTextureDuplicate => "wardrobe.texture_duplicate",
     TextureLibraryTagNotFound => "texture_library.tag_not_found",
     TextureLibraryTagNameInvalid => "texture_library.tag_name_invalid",
     TextureLibraryTagColorInvalid => "texture_library.tag_color_invalid",
@@ -229,6 +251,7 @@ impl std::fmt::Display for AsterErrorCode {
     }
 }
 
+/// Error returned when a string is not a known stable error code wire value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseAsterErrorCodeError;
 

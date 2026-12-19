@@ -7,7 +7,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/ui/select";
-import type { OperatorScope, UserRole, UserStatus } from "@/types/api";
+import type { PermissionId, UserRole, UserStatus } from "@/types/api";
 import {
 	AdminScopePolicyNote,
 	OperatorScopeSelector,
@@ -18,26 +18,27 @@ import { RoleBadge, StatusBadge } from "./UsersTable";
 export function UserDetailAccountSection({
 	email,
 	operatorScopes,
+	rightsLocked,
 	role,
-	roleStatusLocked,
 	savingProfile,
 	status,
 	username,
 	onEmailChange,
-	onOperatorScopesChange,
+	onPermissionIdsChange,
 	onRoleChange,
 	onStatusChange,
 	onUsernameChange,
 }: {
 	email: string;
-	operatorScopes: OperatorScope[];
+	operatorScopes: PermissionId[];
+	/** Roles and permissions are the administrators' to change. */
+	rightsLocked: boolean;
 	role: UserRole;
-	roleStatusLocked: boolean;
 	savingProfile: boolean;
 	status: UserStatus;
 	username: string;
 	onEmailChange: (value: string) => void;
-	onOperatorScopesChange: (value: OperatorScope[]) => void;
+	onPermissionIdsChange: (value: PermissionId[]) => void;
 	onRoleChange: (value: UserRole) => void;
 	onStatusChange: (value: UserStatus) => void;
 	onUsernameChange: (value: string) => void;
@@ -79,7 +80,7 @@ export function UserDetailAccountSection({
 					>
 						<SelectTrigger
 							aria-label={t("admin.users.roleLabel")}
-							disabled={savingProfile || roleStatusLocked}
+							disabled={savingProfile || rightsLocked}
 						>
 							<SelectValue>
 								{(value: UserRole | null) => (
@@ -107,7 +108,7 @@ export function UserDetailAccountSection({
 					>
 						<SelectTrigger
 							aria-label={t("admin.users.statusLabel")}
-							disabled={savingProfile || roleStatusLocked}
+							disabled={savingProfile}
 						>
 							<SelectValue>
 								{(value: UserStatus | null) => (
@@ -130,9 +131,9 @@ export function UserDetailAccountSection({
 				{role === "operator" ? (
 					<div className="md:col-span-2">
 						<OperatorScopeSelector
-							disabled={savingProfile || roleStatusLocked}
+							disabled={savingProfile || rightsLocked}
 							value={operatorScopes}
-							onChange={onOperatorScopesChange}
+							onChange={onPermissionIdsChange}
 						/>
 					</div>
 				) : null}

@@ -8,13 +8,18 @@ use actix_web::{
 use futures::future::{LocalBoxFuture, Ready, ok};
 use std::rc::Rc;
 
-use crate::api::middleware::csrf;
-use crate::api::request_auth::access_cookie_token;
 use crate::errors::AsterError;
 use crate::runtime::AppState;
-use crate::services::auth_service;
-use aster_forge_middleware::actix::csrf::{RequestSourceMode, is_unsafe_method};
+use crate::services::auth::local;
 
+/// Authentication middleware that resolves the request's session (the access
+/// cookie or a bearer token, through Forge's browser session transport) into an
+/// authenticated user for the wrapped routes.
+///
+/// With the access cookie, an unsafe method passes only from a trusted source
+/// with the double-submit token (Forge's checks). The resolved user is stored in
+/// the request extensions; routes without a valid session fail with the mapped
+/// auth error.
 pub struct JwtAuth;
 
 impl<S, B> Transform<S, ServiceRequest> for JwtAuth
@@ -35,6 +40,7 @@ where
     }
 }
 
+/// Service produced by [`JwtAuth`]; performs the per-request authentication.
 pub struct JwtAuthMiddleware<S> {
     service: Rc<S>,
 }
@@ -57,16 +63,8 @@ where
             let state = req
                 .app_data::<web::Data<AppState>>()
                 .ok_or_else(|| AsterError::internal_error("AppState not found"))?;
-            if access_cookie_token(req.request()).is_some() && is_unsafe_method(req.method()) {
-                csrf::ensure_service_request_source_allowed(
-                    &req,
-                    state.get_ref().runtime_config(),
-                    RequestSourceMode::OptionalWhenPresent,
-                )?;
-                csrf::ensure_service_double_submit_token(&req)?;
-            }
-            let user = auth_service::current_user(state.get_ref(), req.request()).await?;
-            let user = auth_service::auth_request_user_info(state.get_ref(), user).await?;
+            let signed_in = local::current_user(state.get_ref(), req.request()).await?;
+            let user = local::auth_request_user_info(state.get_ref(), signed_in.user()).await?;
 
             tracing::Span::current().record("user_id", user.id);
             req.extensions_mut().insert(user);

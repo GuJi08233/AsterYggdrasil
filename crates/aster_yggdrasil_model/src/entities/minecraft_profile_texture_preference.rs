@@ -13,26 +13,36 @@ use utoipa::ToSchema;
     schema(as = MinecraftProfileTexturePreferenceModelEntity)
 )]
 #[sea_orm(table_name = "minecraft_profile_texture_preferences")]
+/// Saved local texture preference for a Minecraft profile slot, preserved when toggling between official Mojang and local textures.
 pub struct Model {
+    /// Auto-incrementing primary key.
     #[sea_orm(primary_key)]
     pub id: i64,
+    /// Owning Minecraft profile id.
     pub profile_id: i64,
+    /// Texture slot type (`skin` or `cape`).
     pub texture_type: MinecraftTextureType,
+    /// Referenced local Minecraft texture id.
     pub texture_id: i64,
+    /// When the preference was created.
     #[cfg_attr(all(debug_assertions, feature = "openapi"), schema(value_type = String))]
     pub created_at: DateTimeUtc,
+    /// When the preference was last updated.
     #[cfg_attr(all(debug_assertions, feature = "openapi"), schema(value_type = String))]
     pub updated_at: DateTimeUtc,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+/// Relations from a texture preference to its profile and texture.
 pub enum Relation {
+    /// Owning Minecraft profile.
     #[sea_orm(
         belongs_to = "super::minecraft_profile::Entity",
         from = "Column::ProfileId",
         to = "super::minecraft_profile::Column::Id"
     )]
     MinecraftProfile,
+    /// Referenced local texture.
     #[sea_orm(
         belongs_to = "super::minecraft_texture::Entity",
         from = "Column::TextureId",

@@ -1,0 +1,147 @@
+use crate::runtime::{AuditRuntimeState, RuntimeConfigRuntimeState};
+use crate::services::ops::audit::{self, AuditContext};
+
+const MAIL_ENTITY_NAME: &str = "mail";
+const MAX_AUDIT_FIELD_LEN: usize = 1024;
+
+#[derive(Debug, Clone, Copy)]
+/// Fields recorded in a mail audit entry. Variable-length strings are
+/// truncated before serialization so oversized content cannot bloat the log.
+pub struct MailAuditInput<'a> {
+    /// Account that triggered the send (requester or affected user).
+    pub actor_user_id: i64,
+    /// Requester IP at trigger time, when known.
+    pub ip_address: Option<&'a str>,
+    /// Requester user agent at trigger time, when known.
+    pub user_agent: Option<&'a str>,
+    /// Recipient address.
+    pub to_address: &'a str,
+    /// Recipient display name, when the template carried one.
+    pub to_name: Option<&'a str>,
+    /// Mail template code that produced the message.
+    pub template_code: &'a str,
+    /// Subject line, when the sender supplied one.
+    pub subject: Option<&'a str>,
+    /// Outbox row the send/delivery attempt belongs to, when persisted.
+    pub outbox_id: Option<i64>,
+    /// Delivery attempt number for failure records.
+    pub attempt_count: Option<i32>,
+    /// Failure detail for delivery-failure records.
+    pub error: Option<&'a str>,
+    /// The outbox row's idempotency key, linking the entry to the request entry that queued
+    /// the mail; `None` for direct sends.
+    pub correlation_id: Option<&'a str>,
+}
+
+/// Records a mail-send audit entry through the best-effort audit writer.
+pub async fn log_send(
+    state: &(impl AuditRuntimeState + RuntimeConfigRuntimeState),
+    input: MailAuditInput<'_>,
+) {
+    log_mail(state, audit::AuditAction::MailSend, input).await;
+}
+
+/// Records a mail-delivery-failure audit entry through the best-effort audit
+/// writer; `input.error` carries the cause.
+pub async fn log_delivery_failed(
+    state: &(impl AuditRuntimeState + RuntimeConfigRuntimeState),
+    input: MailAuditInput<'_>,
+) {
+    log_mail(state, audit::AuditAction::MailDeliveryFailed, input).await;
+}
+
+async fn log_mail(
+    state: &(impl AuditRuntimeState + RuntimeConfigRuntimeState),
+    action: audit::AuditAction,
+    input: MailAuditInput<'_>,
+) {
+    let ctx = AuditContext {
+        user_id: input.actor_user_id,
+        ip_address: input.ip_address.map(str::to_string),
+        user_agent: input.user_agent.map(str::to_string),
+    };
+    audit::log_with_details(
+        state,
+        &ctx,
+        action,
+        audit::AuditEntityType::Mail,
+        input.outbox_id,
+        Some(MAIL_ENTITY_NAME),
+        || mail_details(input),
+    )
+    .await;
+}
+
+fn mail_details(input: MailAuditInput<'_>) -> Option<serde_json::Value> {
+    let to_name = truncate_audit_field(input.to_name);
+    let subject = truncate_audit_field(input.subject);
+    let error = truncate_audit_field(input.error);
+
+    audit::details(audit::MailAuditDetails {
+        to_address: input.to_address,
+        template_code: input.template_code,
+        to_name: to_name.as_deref(),
+        subject: subject.as_deref(),
+        outbox_id: input.outbox_id,
+        attempt_count: input.attempt_count,
+        error: error.as_deref(),
+        correlation_id: input.correlation_id,
+    })
+}
+
+fn truncate_audit_field(value: Option<&str>) -> Option<String> {
+    value.map(|raw| raw.chars().take(MAX_AUDIT_FIELD_LEN).collect())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Test-only code: assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_details_truncates_variable_fields_without_splitting_utf8() {
+        let long_value = "界".repeat(MAX_AUDIT_FIELD_LEN + 1);
+        let details = mail_details(MailAuditInput {
+            actor_user_id: 1,
+            ip_address: None,
+            user_agent: None,
+            to_address: "alice@example.com",
+            to_name: Some(&long_value),
+            template_code: "smtp_test",
+            subject: Some(&long_value),
+            outbox_id: None,
+            attempt_count: None,
+            error: Some(&long_value),
+            correlation_id: None,
+        })
+        .expect("mail audit details should serialize");
+
+        assert_eq!(
+            details["to_name"]
+                .as_str()
+                .expect("to_name should be string")
+                .chars()
+                .count(),
+            MAX_AUDIT_FIELD_LEN
+        );
+        assert_eq!(
+            details["subject"]
+                .as_str()
+                .expect("subject should be string")
+                .chars()
+                .count(),
+            MAX_AUDIT_FIELD_LEN
+        );
+        assert_eq!(
+            details["error"]
+                .as_str()
+                .expect("error should be string")
+                .chars()
+                .count(),
+            MAX_AUDIT_FIELD_LEN
+        );
+    }
+}

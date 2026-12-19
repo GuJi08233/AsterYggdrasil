@@ -1,5 +1,10 @@
 //! Add one-shot external auth binding flows for current-user account linking.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "historical fork migration whose DDL is frozen as shipped"
+)]
+
 use sea_orm_migration::prelude::*;
 
 use crate::time::utc_date_time_column;

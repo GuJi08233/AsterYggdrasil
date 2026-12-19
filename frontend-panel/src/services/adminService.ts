@@ -1,5 +1,6 @@
 import { withQuery } from "@/lib/query";
 import type {
+	AdminAuditLogExportQuery,
 	AdminAuditLogQuery,
 	AdminExternalAuthProviderInfo,
 	AdminExternalAuthProviderListQuery,
@@ -62,18 +63,23 @@ import type {
 	UpdateYggdrasilSessionForwardServerRequest,
 	YggdrasilProfilePage,
 } from "@/types/api";
-import { api } from "./http";
+import { api, downloadFile } from "./http";
 
 type AdminConfigPath = OperationPath<"get_config">;
 type AdminExternalAuthProviderPath =
 	OperationPath<"admin_get_external_auth_provider">;
 type AdminRetryTaskPath = OperationPath<"admin_retry_task">;
+type AdminCancelTaskPath = OperationPath<"admin_cancel_task">;
 type AdminUserPath = OperationPath<"admin_get_user">;
 type AdminUserBanPath = OperationPath<"admin_get_user_ban">;
 type AdminTextureLibraryTagPath =
 	OperationPath<"admin_update_texture_library_tag">;
 type AdminTextureLibraryTexturePath =
 	OperationPath<"admin_get_texture_library_texture">;
+// Review decisions are addressed to the texture's current review round
+// (`library_round_id` on the metadata), not to the texture row itself.
+type AdminTextureLibraryRoundPath =
+	OperationPath<"admin_approve_texture_library_texture">;
 type AdminTextureReportPath = OperationPath<"admin_get_texture_library_report">;
 type AdminYggdrasilSessionForwardServerPath =
 	OperationPath<"admin_get_yggdrasil_session_forward_server">;
@@ -92,6 +98,18 @@ export const adminAuditService = {
 				after_created_at: params.after_created_at,
 				after_id: params.after_id,
 			}),
+		),
+	export: (params: AdminAuditLogExportQuery = {}) =>
+		downloadFile(
+			withQuery("/admin/audit-logs/export", {
+				user_id: params.user_id,
+				action: params.action,
+				entity_type: params.entity_type,
+				entity_id: params.entity_id,
+				after: params.after,
+				before: params.before,
+			}),
+			"asteryggdrasil-audit.csv",
 		),
 };
 
@@ -162,7 +180,6 @@ export const adminTaskService = {
 				limit: params.limit,
 				kind: params.kind,
 				status: params.status,
-				after_updated_at: params.after_updated_at,
 				after_id: params.after_id,
 			}),
 		),
@@ -173,6 +190,8 @@ export const adminTaskService = {
 		),
 	retry: (id: AdminRetryTaskPath["id"]) =>
 		api.post<OperationData<"admin_retry_task">>(`/admin/tasks/${id}/retry`),
+	cancel: (id: AdminCancelTaskPath["id"]) =>
+		api.post<OperationData<"admin_cancel_task">>(`/admin/tasks/${id}/cancel`),
 };
 
 export const adminTextureLibraryService = {
@@ -182,6 +201,8 @@ export const adminTextureLibraryService = {
 				limit: params.limit,
 				after_updated_at: params.after_updated_at,
 				after_id: params.after_id,
+				after_rank: params.after_rank,
+				q: params.q,
 				keyword: params.keyword,
 				texture_type: params.texture_type,
 				visibility: params.visibility,
@@ -198,29 +219,29 @@ export const adminTextureLibraryService = {
 	deleteTexture: (textureId: AdminTextureLibraryTexturePath["texture_id"]) =>
 		api.delete<void>(`/admin/texture-library/textures/${textureId}`),
 	approveTexture: (
-		textureId: AdminTextureLibraryTexturePath["texture_id"],
+		roundId: AdminTextureLibraryRoundPath["round_id"],
 		data: ReviewTextureLibraryTextureRequest = {},
 	) =>
 		api.post<
 			OperationData<"admin_approve_texture_library_texture">,
 			OperationRequestBody<"admin_approve_texture_library_texture">
-		>(`/admin/texture-library/textures/${textureId}/approve`, data),
+		>(`/admin/texture-library/rounds/${roundId}/approve`, data),
 	rejectTexture: (
-		textureId: AdminTextureLibraryTexturePath["texture_id"],
+		roundId: AdminTextureLibraryRoundPath["round_id"],
 		data: ReviewTextureLibraryTextureRequest,
 	) =>
 		api.post<
 			OperationData<"admin_reject_texture_library_texture">,
 			OperationRequestBody<"admin_reject_texture_library_texture">
-		>(`/admin/texture-library/textures/${textureId}/reject`, data),
+		>(`/admin/texture-library/rounds/${roundId}/reject`, data),
 	unpublishTexture: (
-		textureId: AdminTextureLibraryTexturePath["texture_id"],
+		roundId: AdminTextureLibraryRoundPath["round_id"],
 		data: ReviewTextureLibraryTextureRequest = {},
 	) =>
 		api.post<
 			OperationData<"admin_unpublish_texture_library_texture">,
 			OperationRequestBody<"admin_unpublish_texture_library_texture">
-		>(`/admin/texture-library/textures/${textureId}/unpublish`, data),
+		>(`/admin/texture-library/rounds/${roundId}/unpublish`, data),
 	listReports: (params: AdminTextureReportQuery = {}) =>
 		api.get<AdminTextureReportPage>(
 			withQuery("/admin/texture-library/reports", {

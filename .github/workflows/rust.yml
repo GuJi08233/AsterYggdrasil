@@ -4,30 +4,176 @@ on:
   push:
     paths:
       - '**/*.rs'
+      - 'tests/fixtures/cli_terminal.py'
+      - 'tests/fixtures/database_migration.sql'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.config/nextest.toml'
+      - 'frontend-panel/package.json'
+      - 'frontend-panel/src/services/api.generated.ts'
       - 'scripts/coverage-summary.mjs'
+      - 'scripts/check-texture-deletion-gateway.py'
+      - 'scripts/check-crates-alone.py'
       - '.github/workflows/rust.yml'
     branches: [master]
   pull_request:
     paths:
       - '**/*.rs'
+      - 'tests/fixtures/cli_terminal.py'
+      - 'tests/fixtures/database_migration.sql'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.config/nextest.toml'
+      - 'frontend-panel/package.json'
+      - 'frontend-panel/src/services/api.generated.ts'
       - 'scripts/coverage-summary.mjs'
+      - 'scripts/check-texture-deletion-gateway.py'
+      - 'scripts/check-crates-alone.py'
       - '.github/workflows/rust.yml'
     branches: [master, develop]
 
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # CI runners perform one clean build per job. Incremental artifacts consume
+  # substantial disk without providing the local edit-compile feedback benefit.
+  CARGO_INCREMENTAL: "0"
+  # The local dev profile favors maximum parallel code generation. CI runners
+  # have fewer cores, so keep test artifacts smaller and cheaper to link.
+  CARGO_PROFILE_TEST_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  format-and-clippy:
+    name: Format and Clippy
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy-v1
+
+      - name: Format check
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Guard texture deletion gateway
+        run: |
+          python3 scripts/check-texture-deletion-gateway.py --self-test
+          python3 scripts/check-texture-deletion-gateway.py
+
+  crates-alone:
+    # `--workspace` unifies features across members, so a crate that forgets a feature it uses
+    # still builds there. Check every crate on its own: default features, none, and each feature
+    # alone, as a crate depending on it would build it.
+    name: Each crate on its own
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crates-alone-v1
+
+      - name: Check each crate on its own
+        run: python3 scripts/check-crates-alone.py --locked
+
+  cli-feature-matrix:
+    name: CLI (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            args: ''
+            operations-cli: 'true'
+          - name: server-only
+            args: --no-default-features --features server
+            operations-cli: 'false'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.143
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cli-${{ matrix.name }}-v1
+      - name: Test CLI and build identity
+        env:
+          ASTER_TEST_EXPECT_OPERATIONS_CLI: ${{ matrix.operations-cli }}
+        run: >-
+          cargo nextest run --locked --profile ci ${{ matrix.args }}
+          --lib --test test_cli --test test_build_identity
+          -E 'binary(test_cli) | binary(test_build_identity) | test(cli::) | test(operations_cli_tests::)'
+
+  openapi-sdk-drift:
+    name: OpenAPI and generated SDK drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.143
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: openapi-v1
+
+      - name: Generate OpenAPI specification
+        run: cargo nextest run --profile ci --features openapi --test generate_openapi
+
+      - name: Setup bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install frontend dependencies
+        working-directory: frontend-panel
+        run: bun install --frozen-lockfile
+
+      - name: Generate TypeScript SDK
+        working-directory: frontend-panel
+        run: bun run generate-api
+
+      - name: Verify generated files are up to date
+        run: |
+          git diff --exit-code -- \
+            frontend-panel/generated/openapi.json \
+            frontend-panel/src/services/api.generated.ts
+
+  coverage:
+    name: Tests and coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
 
@@ -41,28 +187,36 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.143
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Build
-        run: cargo build --verbose
-
-      - name: Format check
-        run: cargo fmt -- --check
-
-      - name: Prepare coverage output directory
-        run: mkdir -p coverage/rust
 
       - name: Setup bun
         uses: oven-sh/setup-bun@v2
 
+      # The backend embeds frontend-panel/dist at compile time (rust-embed) and
+      # several lib tests assert against the embedded assets, so the frontend
+      # must be built before tests run.
+      - name: Install frontend dependencies
+        working-directory: frontend-panel
+        run: bun install --frozen-lockfile
+
+      - name: Build frontend
+        working-directory: frontend-panel
+        run: bun run build
+
+      - name: Prepare coverage output directory
+        run: mkdir -p coverage/rust
+
+      # Single feature-complete run, matching AsterDrive's coverage job.
       - name: Run tests with coverage
-        run: >
-          cargo llvm-cov --workspace --no-fail-fast --verbose --lcov
-          --output-path coverage/rust/lcov.info
-          --
-          --skip test_postgres_smoke_foundation_contracts
-          --skip test_mysql_smoke_foundation_contracts
+        env:
+          NEXTEST_PROFILE: ci
+        run: cargo llvm-cov nextest --workspace --no-fail-fast --no-default-features --features full --lcov --output-path coverage/rust/lcov.info
 
       - name: Generate HTML coverage report
         if: success()
@@ -80,7 +234,7 @@ jobs:
           flags: rust
           name: rust-backend
           token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
+          fail_ci_if_error: true
           verbose: true
 
       - name: Upload coverage artifacts
@@ -91,13 +245,10 @@ jobs:
           if-no-files-found: ignore
           path: coverage/rust
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
   integration-backends:
     name: Integration tests (${{ matrix.backend }})
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -112,20 +263,34 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.143
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: integration-${{ matrix.backend }}
           shared-key: integration
 
+      - name: Setup bun
+        uses: oven-sh/setup-bun@v2
+
+      # cargo nextest run --tests 会连 lib 单元测试一起执行，而 lib 内嵌的
+      # frontend-panel/dist 需要构建产物（frontend asset 相关断言）
+      - name: Install frontend dependencies
+        working-directory: frontend-panel
+        run: bun install --frozen-lockfile
+
+      - name: Build frontend
+        working-directory: frontend-panel
+        run: bun run build
+
       # testcontainers 使用的 Docker 在 ubuntu-latest 上预装
       - name: Verify Docker availability
         run: docker version
 
-      # 跨库矩阵只跑对应后端的 smoke；完整集成测试已在 build job 中覆盖。
-      - name: Run integration tests against ${{ matrix.backend }}
-        run: >
-          cargo test --verbose --test test_database_backends
-          test_${{ matrix.backend }}_smoke_foundation_contracts
-          --
-          --exact
+      # 覆盖 tests/ 下的集成测试和 lib 单元测试（进程隔离），数据库后端由 ASTER_TEST_DATABASE_BACKEND 选择
+      - name: Run tests against ${{ matrix.backend }}
+        run: cargo nextest run --profile database --tests

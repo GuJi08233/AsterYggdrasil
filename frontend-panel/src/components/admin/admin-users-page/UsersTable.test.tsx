@@ -1,25 +1,18 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/i18n";
 import {
 	UsersTableHeader,
 	UsersTableRow,
 } from "@/components/admin/admin-users-page/UsersTable";
+import { setAuthenticatedUser } from "@/test/authState";
+import { createAdminUser, createAuthUser } from "@/test/fixtures";
 import type { AdminUserInfo } from "@/types/api";
 
 function user(overrides: Partial<AdminUserInfo> = {}): AdminUserInfo {
-	return {
+	return createAdminUser({
 		id: 2,
-		username: "alex",
-		email: "alex@example.com",
-		pending_email: null,
-		operator_scopes: [],
-		role: "user",
-		status: "active",
-		must_change_password: false,
-		session_version: 1,
 		profile_count: 1,
-		active_session_count: 2,
 		profile: {
 			display_name: "Display Cat",
 			avatar: {
@@ -29,11 +22,8 @@ function user(overrides: Partial<AdminUserInfo> = {}): AdminUserInfo {
 				version: 3,
 			},
 		},
-		email_verified_at: "2026-06-18T00:00:00Z",
-		created_at: "2026-06-18T00:00:00Z",
-		updated_at: "2026-06-18T01:00:00Z",
 		...overrides,
-	};
+	});
 }
 
 function renderRow(target: AdminUserInfo = user()) {
@@ -58,6 +48,23 @@ function renderRow(target: AdminUserInfo = user()) {
 }
 
 describe("UsersTableRow", () => {
+	beforeEach(() => {
+		setAuthenticatedUser(createAuthUser({ id: 1, role: "admin" }));
+	});
+
+	it("offers an operator the actions on an ordinary user only", () => {
+		setAuthenticatedUser(createAuthUser({ id: 9, role: "operator" }));
+		const { unmount } = renderRow(user({ role: "admin" }));
+		expect(screen.getByRole("button", { name: "Delete user" })).toBeDisabled();
+		expect(
+			screen.getByRole("button", { name: "Revoke sessions" }),
+		).toBeDisabled();
+		unmount();
+
+		renderRow(user({ role: "user" }));
+		expect(screen.getByRole("button", { name: "Delete user" })).toBeEnabled();
+	});
+
 	it("renders the user id in the first table cell", () => {
 		renderRow(user({ id: 42 }));
 
@@ -126,11 +133,10 @@ describe("UsersTableRow", () => {
 		expect(onDelete).toHaveBeenCalledTimes(1);
 	});
 
-	it("disables revoke when no sessions exist and blocks deleting initial admin", () => {
+	it("keeps revoke available and lets the first account be deleted", () => {
 		renderRow(
 			user({
 				id: 1,
-				active_session_count: 0,
 				username: "root",
 				email: "root@example.com",
 			}),
@@ -138,8 +144,19 @@ describe("UsersTableRow", () => {
 
 		expect(
 			screen.getByRole("button", { name: "Revoke sessions" }),
-		).toBeDisabled();
-		expect(screen.getByRole("button", { name: "Delete user" })).toBeDisabled();
+		).toBeEnabled();
+		expect(screen.getByRole("button", { name: "Delete user" })).toBeEnabled();
+	});
+
+	it.each([
+		["proven", "Email confirmed"],
+		["assumed", "Email assumed"],
+		["unchecked", "Email unchecked"],
+		["awaiting_activation", "Awaiting activation"],
+	] as const)("shows the %s email standing", (standing, label) => {
+		renderRow(user({ email_standing: standing }));
+
+		expect(screen.getByText(label)).toBeInTheDocument();
 	});
 
 	it("shows deleting and revoking spinner states", () => {

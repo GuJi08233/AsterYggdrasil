@@ -7,11 +7,12 @@ use crate::api::dto::{
 use crate::api::response::ApiResponse;
 use crate::errors::{AsterError, Result};
 use crate::runtime::AppState;
-use crate::services::audit_service;
-use crate::services::auth_service::AuthUserInfo;
-use crate::services::external_auth_service::{
-    self as external_auth_service, AdminExternalAuthProviderInfo, ExternalAuthProviderAuditDetails,
+use crate::services::auth::external::{
+    self, AdminExternalAuthProviderInfo, ExternalAuthProviderAuditDetails,
 };
+use crate::services::auth::local::AuthUserInfo;
+use crate::services::auth::request::request_origin;
+use crate::services::ops::audit;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
 #[cfg(all(debug_assertions, feature = "openapi"))]
 use aster_forge_api::{CursorPage, StringIdCursor};
@@ -23,8 +24,12 @@ use serde::Deserialize;
     all(debug_assertions, feature = "openapi"),
     derive(utoipa::IntoParams, utoipa::ToSchema)
 )]
+/// Cursor pagination query for external auth provider listing, addressing
+/// entries after the given display name and ID.
 pub struct AdminExternalAuthProviderCursorQuery {
+    /// Display name to start after for the next page.
     pub after_display_name: Option<String>,
+    /// Provider ID to start after for the next page.
     pub after_id: Option<i64>,
 }
 
@@ -38,15 +43,13 @@ fn current_admin_user_id(req: &HttpRequest) -> Result<i64> {
 fn external_auth_provider_audit_details(
     provider: &AdminExternalAuthProviderInfo,
 ) -> Option<serde_json::Value> {
-    audit_service::details(ExternalAuthProviderAuditDetails {
+    audit::details(ExternalAuthProviderAuditDetails {
         key: &provider.key,
         kind: provider.provider_kind,
         icon_url: provider.icon_url.as_deref(),
         issuer_url: provider.issuer_url.as_deref(),
         enabled: provider.enabled,
-        auto_provision_enabled: provider.auto_provision_enabled,
-        auto_link_verified_email_enabled: provider.auto_link_verified_email_enabled,
-        require_email_verified: provider.require_email_verified,
+        account_creation: provider.account_creation,
     })
 }
 
@@ -57,14 +60,17 @@ fn external_auth_provider_audit_details(
     operation_id = "admin_list_external_auth_providers",
     params(LimitQuery, AdminExternalAuthProviderCursorQuery),
     responses(
-        (status = 200, description = "External auth providers", body = inline(ApiResponse<CursorPage<external_auth_service::AdminExternalAuthProviderInfo, StringIdCursor>>)),
+        (status = 200, description = "External auth providers", body = inline(ApiResponse<CursorPage<external::AdminExternalAuthProviderInfo, StringIdCursor>>)),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
     ),
     security(("bearer" = [])),
 )]
+/// Lists configured external auth providers with limit and display-name/ID
+/// cursor pagination.
 pub async fn list_external_auth_providers(
     state: web::Data<AppState>,
+    req: HttpRequest,
     page: web::Query<LimitQuery>,
     cursor: web::Query<AdminExternalAuthProviderCursorQuery>,
 ) -> Result<HttpResponse> {
@@ -73,9 +79,13 @@ pub async fn list_external_auth_providers(
         cursor.after_id,
         "external auth provider",
     )?;
-    let providers =
-        external_auth_service::list_admin_providers(state.get_ref(), page.limit_or(50, 100), after)
-            .await?;
+    let providers = external::list_admin_providers(
+        state.get_ref(),
+        &request_origin(&req)?,
+        page.limit_or(50, 100),
+        after,
+    )
+    .await?;
     Ok(HttpResponse::Ok().json(ApiResponse::ok(providers)))
 }
 
@@ -85,14 +95,16 @@ pub async fn list_external_auth_providers(
     tag = "admin",
     operation_id = "admin_list_external_auth_provider_kinds",
     responses(
-        (status = 200, description = "Supported external auth provider kinds", body = inline(ApiResponse<Vec<external_auth_service::ExternalAuthProviderKindInfo>>)),
+        (status = 200, description = "Supported external auth provider kinds", body = inline(ApiResponse<Vec<external::ExternalAuthProviderKindInfo>>)),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
     ),
     security(("bearer" = [])),
 )]
+/// Returns the external auth provider kinds supported by this deployment,
+/// for building the provider creation form.
 pub async fn list_external_auth_provider_kinds() -> Result<HttpResponse> {
-    Ok(HttpResponse::Ok().json(ApiResponse::ok(external_auth_service::list_provider_kinds())))
+    Ok(HttpResponse::Ok().json(ApiResponse::ok(external::list_provider_kinds())))
 }
 
 #[aster_forge_api_docs_macros::path(
@@ -102,13 +114,15 @@ pub async fn list_external_auth_provider_kinds() -> Result<HttpResponse> {
     operation_id = "admin_create_external_auth_provider",
     request_body = CreateExternalAuthProviderReq,
     responses(
-        (status = 201, description = "External auth provider created", body = inline(ApiResponse<external_auth_service::AdminExternalAuthProviderInfo>)),
+        (status = 201, description = "External auth provider created", body = inline(ApiResponse<external::AdminExternalAuthProviderInfo>)),
         (status = 400, description = "Invalid provider configuration"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
     ),
     security(("bearer" = [])),
 )]
+/// Creates an external auth provider configuration (issuer, enabled flags,
+/// auto-provision/auto-link behavior) and records it in the audit log.
 pub async fn create_external_auth_provider(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -116,13 +130,14 @@ pub async fn create_external_auth_provider(
 ) -> Result<HttpResponse> {
     let body = body.into_inner();
     validate_request(&body)?;
-    let provider = external_auth_service::create_provider(state.get_ref(), body.into()).await?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
-    audit_service::log_with_details(
+    let provider =
+        external::create_provider(state.get_ref(), &request_origin(&req)?, body.into()).await?;
+    let ctx = audit::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::AdminCreateExternalAuthProvider,
-        audit_service::AuditEntityType::ExternalAuthProvider,
+        audit::AuditAction::AdminCreateExternalAuthProvider,
+        audit::AuditEntityType::ExternalAuthProvider,
         Some(provider.id),
         Some(&provider.key),
         || external_auth_provider_audit_details(&provider),
@@ -138,18 +153,21 @@ pub async fn create_external_auth_provider(
     operation_id = "admin_get_external_auth_provider",
     params(("id" = i64, Path, description = "External auth provider ID")),
     responses(
-        (status = 200, description = "External auth provider", body = inline(ApiResponse<external_auth_service::AdminExternalAuthProviderInfo>)),
+        (status = 200, description = "External auth provider", body = inline(ApiResponse<external::AdminExternalAuthProviderInfo>)),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "External auth provider not found"),
     ),
     security(("bearer" = [])),
 )]
+/// Returns a single external auth provider configuration by ID.
 pub async fn get_external_auth_provider(
     state: web::Data<AppState>,
+    req: HttpRequest,
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
-    let provider = external_auth_service::get_admin_provider(state.get_ref(), *path).await?;
+    let provider =
+        external::get_admin_provider(state.get_ref(), &request_origin(&req)?, *path).await?;
     Ok(HttpResponse::Ok().json(ApiResponse::ok(provider)))
 }
 
@@ -161,7 +179,7 @@ pub async fn get_external_auth_provider(
     params(("id" = i64, Path, description = "External auth provider ID")),
     request_body = UpdateExternalAuthProviderReq,
     responses(
-        (status = 200, description = "External auth provider updated", body = inline(ApiResponse<external_auth_service::AdminExternalAuthProviderInfo>)),
+        (status = 200, description = "External auth provider updated", body = inline(ApiResponse<external::AdminExternalAuthProviderInfo>)),
         (status = 400, description = "Invalid provider configuration"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
@@ -169,6 +187,8 @@ pub async fn get_external_auth_provider(
     ),
     security(("bearer" = [])),
 )]
+/// Updates an external auth provider's configuration and records the change
+/// in the audit log.
 pub async fn update_external_auth_provider(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -178,13 +198,14 @@ pub async fn update_external_auth_provider(
     let body = body.into_inner();
     validate_request(&body)?;
     let provider =
-        external_auth_service::update_provider(state.get_ref(), *path, body.into()).await?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
-    audit_service::log_with_details(
+        external::update_provider(state.get_ref(), &request_origin(&req)?, *path, body.into())
+            .await?;
+    let ctx = audit::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::AdminUpdateExternalAuthProvider,
-        audit_service::AuditEntityType::ExternalAuthProvider,
+        audit::AuditAction::AdminUpdateExternalAuthProvider,
+        audit::AuditEntityType::ExternalAuthProvider,
         Some(provider.id),
         Some(&provider.key),
         || external_auth_provider_audit_details(&provider),
@@ -207,19 +228,22 @@ pub async fn update_external_auth_provider(
     ),
     security(("bearer" = [])),
 )]
+/// Deletes an external auth provider configuration and records the removed
+/// provider details in the audit log.
 pub async fn delete_external_auth_provider(
     state: web::Data<AppState>,
     req: HttpRequest,
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
-    let provider = external_auth_service::get_admin_provider(state.get_ref(), *path).await?;
-    external_auth_service::delete_provider(state.get_ref(), *path).await?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
-    audit_service::log_with_details(
+    let provider =
+        external::get_admin_provider(state.get_ref(), &request_origin(&req)?, *path).await?;
+    external::delete_provider(state.get_ref(), *path).await?;
+    let ctx = audit::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::AdminDeleteExternalAuthProvider,
-        audit_service::AuditEntityType::ExternalAuthProvider,
+        audit::AuditAction::AdminDeleteExternalAuthProvider,
+        audit::AuditEntityType::ExternalAuthProvider,
         Some(provider.id),
         Some(&provider.key),
         || external_auth_provider_audit_details(&provider),
@@ -235,13 +259,15 @@ pub async fn delete_external_auth_provider(
     operation_id = "admin_test_external_auth_provider_params",
     request_body = ExternalAuthProviderTestParamsReq,
     responses(
-        (status = 200, description = "External auth provider parameters tested", body = inline(ApiResponse<external_auth_service::ExternalAuthProviderTestResult>)),
+        (status = 200, description = "External auth provider parameters tested", body = inline(ApiResponse<external::ExternalAuthProviderTestResult>)),
         (status = 400, description = "Validation failed"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
     ),
     security(("bearer" = [])),
 )]
+/// Tests a draft external auth provider configuration (before it is saved)
+/// by probing its endpoints, auditing the attempt without persisting it.
 pub async fn test_external_auth_provider_params(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -249,18 +275,18 @@ pub async fn test_external_auth_provider_params(
 ) -> Result<HttpResponse> {
     let body = body.into_inner();
     validate_request(&body)?;
-    let result = external_auth_service::test_provider_params(state.get_ref(), body.into()).await;
+    let result = external::test_provider_params(state.get_ref(), body.into()).await;
     let success = result.is_ok();
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
-    audit_service::log_with_details(
+    let ctx = audit::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::AdminTestExternalAuthProvider,
-        audit_service::AuditEntityType::ExternalAuthProvider,
+        audit::AuditAction::AdminTestExternalAuthProvider,
+        audit::AuditEntityType::ExternalAuthProvider,
         None,
         Some("draft"),
         || {
-            audit_service::details(audit_service::ExternalAuthProviderTestParamsAuditDetails {
+            audit::details(audit::ExternalAuthProviderTestParamsAuditDetails {
                 provider: "draft",
                 key: "draft",
                 success,
@@ -278,7 +304,7 @@ pub async fn test_external_auth_provider_params(
     operation_id = "admin_test_external_auth_provider",
     params(("id" = i64, Path, description = "External auth provider ID")),
     responses(
-        (status = 200, description = "External auth provider tested", body = inline(ApiResponse<external_auth_service::ExternalAuthProviderTestResult>)),
+        (status = 200, description = "External auth provider tested", body = inline(ApiResponse<external::ExternalAuthProviderTestResult>)),
         (status = 400, description = "Validation failed"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
@@ -286,19 +312,22 @@ pub async fn test_external_auth_provider_params(
     ),
     security(("bearer" = [])),
 )]
+/// Tests a saved external auth provider by probing its endpoints and
+/// auditing the result.
 pub async fn test_external_auth_provider(
     state: web::Data<AppState>,
     req: HttpRequest,
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
-    let provider = external_auth_service::get_admin_provider(state.get_ref(), *path).await?;
-    let result = external_auth_service::test_provider(state.get_ref(), *path).await?;
-    let ctx = audit_service::AuditContext::from_request(&req, current_admin_user_id(&req)?);
-    audit_service::log_with_details(
+    let provider =
+        external::get_admin_provider(state.get_ref(), &request_origin(&req)?, *path).await?;
+    let result = external::test_provider(state.get_ref(), *path).await?;
+    let ctx = audit::AuditContext::from_request(&req, current_admin_user_id(&req)?);
+    audit::log_with_details(
         state.get_ref(),
         &ctx,
-        audit_service::AuditAction::AdminTestExternalAuthProvider,
-        audit_service::AuditEntityType::ExternalAuthProvider,
+        audit::AuditAction::AdminTestExternalAuthProvider,
+        audit::AuditEntityType::ExternalAuthProvider,
         Some(provider.id),
         Some(&provider.key),
         || external_auth_provider_audit_details(&provider),
