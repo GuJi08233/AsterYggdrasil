@@ -186,6 +186,7 @@ const ACTION_FIXTURES: &[(&str, AuditAction)] = &[
         "minecraft_texture_upload",
         AuditAction::MinecraftTextureUpload,
     ),
+    ("minecraft_texture_edit", AuditAction::MinecraftTextureEdit),
     ("minecraft_texture_bind", AuditAction::MinecraftTextureBind),
     (
         "minecraft_texture_delete",

@@ -1,7 +1,9 @@
 import { test } from "@playwright/test";
 import {
+	apiPut,
 	ensureAccountViaApi,
 	ensureInitializedViaApi,
+	expectOk,
 	loginViaApi,
 	seedAccountStates,
 } from "./api";
@@ -15,6 +17,12 @@ import {
 
 const OPERATOR_SCOPES = [
 	"com.astercosm.yggdrasil.permission.admin.users",
+] as const;
+
+const E2E_RUNTIME_CONFIG = [
+	["yggdrasil_max_profiles_per_user", "100"],
+	["yggdrasil_max_profile_renames", "100"],
+	["yggdrasil_mojang_name_check_enabled", "false"],
 ] as const;
 
 /**
@@ -32,6 +40,9 @@ test("seed instance accounts and storage states", async ({ request }) => {
 	await ensureInitializedViaApi(request, e2eBaseURL());
 
 	await loginViaApi(request, ADMIN.username, ADMIN.password);
+	for (const [key, value] of E2E_RUNTIME_CONFIG) {
+		expectOk(await apiPut(request, `/api/v1/admin/config/${key}`, { value }));
+	}
 	await ensureAccountViaApi(request, {
 		email: PLAYER.email,
 		password: PLAYER.password,

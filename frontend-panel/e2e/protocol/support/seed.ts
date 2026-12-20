@@ -74,6 +74,17 @@ export async function seedProtocolFixtures(
 		},
 	);
 	expect(rotateAction.status(), "signature key rotation").toBe(200);
+	for (const [key, value] of [
+		["yggdrasil_max_profiles_per_user", "100"],
+		["yggdrasil_max_profile_renames", "100"],
+		["yggdrasil_mojang_name_check_enabled", "false"],
+	] as const) {
+		const updateResponse = await request.put(`/api/v1/admin/config/${key}`, {
+			headers: await csrfHeadersFor(request),
+			data: { value },
+		});
+		expect(updateResponse.status(), `set ${key}`).toBe(200);
+	}
 
 	// 2. Admin session: create the player when it does not exist yet.
 	const baseURL = protocolBaseURL();

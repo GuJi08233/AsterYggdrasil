@@ -41,8 +41,6 @@ pub enum MojangProfileNameLookup {
 struct MojangProfileResponse {
     id: Option<String>,
     name: Option<String>,
-    #[serde(rename = "errorMessage")]
-    error_message: Option<String>,
 }
 
 /// Official skin and cape textures extracted from a Mojang profile payload.
@@ -114,13 +112,6 @@ where
         tracing::warn!(error = %error, profile_name = %name, "Mojang profile name lookup response parse failed");
         mojang_lookup_failed_error()
     })?;
-    if let Some(message) = body.error_message.as_deref()
-        && message
-            .to_ascii_lowercase()
-            .contains("couldn't find any profile")
-    {
-        return Ok(MojangProfileNameLookup::NotFound);
-    }
     let (Some(id), Some(name)) = (body.id, body.name) else {
         return Err(mojang_lookup_failed_error());
     };
