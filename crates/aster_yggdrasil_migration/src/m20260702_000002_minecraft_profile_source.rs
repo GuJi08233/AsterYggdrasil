@@ -1,5 +1,10 @@
 //! Track whether a Minecraft profile is local or bound to an official Microsoft account.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "historical fork migration whose DDL is frozen as shipped"
+)]
+
 use sea_orm_migration::prelude::*;
 
 const MINECRAFT_IDENTITY_NAMESPACE: &str = "https://api.minecraftservices.com/minecraft/profile";

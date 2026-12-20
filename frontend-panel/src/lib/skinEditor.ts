@@ -45,12 +45,7 @@ export type SkinEditorHistoryRestoreResult = {
 	stateId: number;
 };
 export type SkinPart =
-	| "head"
-	| "body"
-	| "rightArm"
-	| "leftArm"
-	| "rightLeg"
-	| "leftLeg";
+	"head" | "body" | "rightArm" | "leftArm" | "rightLeg" | "leftLeg";
 export type SkinFace = "top" | "bottom" | "right" | "front" | "left" | "back";
 export type SkinRect = readonly [
 	x: number,

@@ -1,0 +1,188 @@
+//! The external identities linked to an account (Forge's identity store): the account's list and
+//! an unlink under the account's lock. Expired sign-ins are Forge's upkeep (`ExternalStores::upkeep`).
+
+use aster_forge_api::{CursorPage, DateTimeIdCursor, PageLimit};
+use aster_forge_auth::AccountId;
+use aster_forge_auth::AuthConnection;
+use aster_forge_auth::external::store::{ExternalIdentity, IdentityCursor, IdentityId, Unlink};
+use aster_forge_auth::sessions::{Recency, SessionLock, SessionProof};
+use aster_forge_db::transaction::with_transaction;
+use aster_yggdrasil_model::entities::external_auth_provider;
+
+use crate::db::repository::external_auth_provider_repo;
+use crate::errors::Result;
+use crate::runtime::SharedRuntimeState;
+
+use super::provider_config::stored_product_options;
+use super::{ExternalAuthLinkInfo, MINECRAFT_IDENTITY_NAMESPACE};
+use crate::api::error_code::AsterErrorCode;
+use crate::errors::AsterError;
+use aster_yggdrasil_model::types::external_auth::ExternalAuthProviderKind;
+
+/// The identities linked to `account`, oldest link first, `limit` per page (the handler's; Forge
+/// cuts it to its own maximum), after `cursor` (the previous page's `next_cursor`). `total` counts the account's
+/// identities (at most one per provider), read with the page. An identity whose provider row is
+/// gone is left out of the page.
+///
+/// # Errors
+///
+/// The store's or repository's database error.
+pub async fn list_links_paginated(
+    state: &impl SharedRuntimeState,
+    account: i64,
+    limit: PageLimit,
+    cursor: Option<(chrono::DateTime<chrono::Utc>, i64)>,
+) -> Result<CursorPage<ExternalAuthLinkInfo, DateTimeIdCursor>> {
+    let cursor = cursor.map(|(created_at, id)| IdentityCursor {
+        created_at,
+        id: IdentityId::new(id),
+    });
+    let page = state
+        .accounts()
+        .external_identities()
+        .list_for_account(AccountId::new(account), limit, cursor.as_ref())
+        .await?;
+    let provider_ids = page
+        .items
+        .iter()
+        .map(|identity| identity.provider.get())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let providers =
+        external_auth_provider_repo::find_by_ids(state.writer_db(), &provider_ids).await?;
+    let provider_lookup = providers
+        .into_iter()
+        .map(|provider| (provider.id, provider))
+        .collect::<std::collections::HashMap<_, _>>();
+    let next_cursor = page.next_cursor.map(|next| DateTimeIdCursor {
+        value: next.created_at,
+        id: next.id.get(),
+    });
+    let items = page
+        .items
+        .into_iter()
+        .filter_map(|identity| {
+            let provider = provider_lookup.get(&identity.provider.get())?;
+            Some(link_to_info(identity, provider))
+        })
+        .collect::<Vec<_>>();
+    Ok(CursorPage::new(items, page.total, page.limit, next_cursor))
+}
+
+fn external_auth_identity_can_unlink(
+    provider_kind: ExternalAuthProviderKind,
+    identity_namespace: &str,
+    provider_allows_unlink: bool,
+) -> bool {
+    if matches!(
+        provider_kind,
+        ExternalAuthProviderKind::Microsoft | ExternalAuthProviderKind::LinuxDo
+    ) {
+        return false;
+    }
+    identity_namespace != MINECRAFT_IDENTITY_NAMESPACE && provider_allows_unlink
+}
+
+fn link_to_info(
+    identity: ExternalIdentity,
+    provider: &external_auth_provider::Model,
+) -> ExternalAuthLinkInfo {
+    let provider_allows_unlink =
+        stored_product_options(provider).map_or(true, |options| options.allow_unlink);
+    let allow_unlink = external_auth_identity_can_unlink(
+        provider.provider_kind,
+        identity.namespace.as_str(),
+        provider_allows_unlink,
+    );
+    ExternalAuthLinkInfo {
+        id: identity.id.get(),
+        provider_id: identity.provider.get(),
+        provider_key: provider.key.clone(),
+        provider_kind: provider.provider_kind,
+        provider_display_name: provider.display_name.clone(),
+        provider_icon_url: provider.icon_url.clone(),
+        issuer: identity.namespace.as_str().to_owned(),
+        subject: identity.subject.as_str().to_owned(),
+        email_snapshot: identity.email_snapshot,
+        display_name_snapshot: identity.display_name_snapshot,
+        created_at: identity.created_at,
+        updated_at: identity.updated_at,
+        last_login_at: identity.last_login_at,
+        allow_unlink,
+    }
+}
+
+async fn find_account_identity(
+    state: &impl SharedRuntimeState,
+    account: AccountId,
+    target_id: i64,
+) -> Result<Option<ExternalIdentity>> {
+    let mut cursor: Option<IdentityCursor> = None;
+    loop {
+        let page = state
+            .accounts()
+            .external_identities()
+            .list_for_account(account, PageLimit::new(100, 100), cursor.as_ref())
+            .await?;
+        if let Some(found) = page
+            .items
+            .into_iter()
+            .find(|item| item.id.get() == target_id)
+        {
+            return Ok(Some(found));
+        }
+        let Some(next) = page.next_cursor else {
+            return Ok(None);
+        };
+        cursor = Some(next);
+    }
+}
+
+/// Unlinks the identity `id` from the account of the session `by`, under the account's lock.
+/// [`Unlink::NotLinked`] when the session ended or the identity is not that account's.
+///
+/// # Errors
+///
+/// `ExternalAuthProviderUnlinkDisabled` when unlinking this provider/identity is disallowed,
+/// or the store's database error.
+pub async fn delete_link<S: SharedRuntimeState>(
+    state: &S,
+    by: &SessionProof,
+    id: i64,
+) -> Result<Unlink> {
+    if let Some(identity) = find_account_identity(state, by.account(), id).await? {
+        let provider =
+            external_auth_provider_repo::find_by_id(state.writer_db(), identity.provider.get())
+                .await?;
+        let provider_allows_unlink = stored_product_options(&provider)?.allow_unlink;
+        if !external_auth_identity_can_unlink(
+            provider.provider_kind,
+            identity.namespace.as_str(),
+            provider_allows_unlink,
+        ) {
+            return Err(AsterError::auth_forbidden_code(
+                AsterErrorCode::ExternalAuthProviderUnlinkDisabled,
+                "external auth identity cannot be unlinked",
+            ));
+        }
+    }
+    let kernel = state.accounts();
+    with_transaction(
+        &AuthConnection::new(state.writer_db()),
+        async |auth| -> Result<Unlink> {
+            let SessionLock::Held(held) = kernel
+                .accounts()
+                .lock_session(auth, by, Recency::Any)
+                .await?
+            else {
+                return Ok(Unlink::NotLinked);
+            };
+            Ok(kernel
+                .external_identities()
+                .unlink_in(held.into_held(), IdentityId::new(id))
+                .await?)
+        },
+    )
+    .await
+}

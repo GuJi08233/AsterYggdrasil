@@ -1,8 +1,8 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { AuthUserMenu } from "@/components/common/AuthUserMenu";
+import { RefreshButton } from "@/components/common/RefreshButton";
 import { AppFooter } from "@/components/layout/AppFooter";
 import { PublicEntryShell } from "@/components/layout/PublicEntryShell";
 import { Badge } from "@/components/ui/badge";
@@ -26,17 +26,16 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { PublicTextureHeaderActions } from "@/components/yggdrasil/PublicTextureHeaderActions";
 import { usePageTitle } from "@/hooks/usePageTitle";
 import { usePublicSession } from "@/hooks/usePublicSession";
 import { formatBytes } from "@/lib/numberUnit";
 import { cn } from "@/lib/utils";
-import {
-	formatTextureKind,
-	PublicTextureCopyDialog,
-	PublicTextureDetail,
-	TextureLibraryDisabledPanel,
-} from "@/pages/PublicTextureLibraryPage";
-import { publicPaths } from "@/routes/routePaths";
+import { PublicTextureCopyDialog } from "@/pages/public-texture-library/PublicTextureCopyDialog";
+import { PublicTextureDetail } from "@/pages/public-texture-library/PublicTextureDetail";
+import { TextureLibraryDisabledPanel } from "@/pages/public-texture-library/TextureLibraryDisabledPanel";
+import { formatTextureKind } from "@/pages/public-texture-library/textureKind";
+import { loginPathWithReturn, publicPaths } from "@/router/routePaths";
 import { formatUnknownError } from "@/services/http";
 import { yggdrasilService } from "@/services/yggdrasilService";
 import { useFrontendConfigStore } from "@/stores/frontendConfigStore";
@@ -58,6 +57,7 @@ const TEXTURE_REPORT_REASONS = [
 export default function PublicTextureDetailPage() {
 	const { textureId } = useParams();
 	const navigate = useNavigate();
+	const location = useLocation();
 	const { t } = useTranslation();
 	const branding = useFrontendConfigStore((state) => state.branding);
 	const textureLibraryEnabled = useFrontendConfigStore(
@@ -118,25 +118,11 @@ export default function PublicTextureDetailPage() {
 			variant="home"
 			hideLanguageOnMobile
 			headerActions={
-				isAuthenticated && user ? (
-					<AuthUserMenu
-						user={user}
-						scope="public"
-						className="border-black/10 bg-white/64 text-[#102118] shadow-lg shadow-black/12 backdrop-blur hover:bg-white/80 aria-expanded:bg-white/80 dark:border-white/14 dark:bg-white/8 dark:text-white dark:shadow-black/20 dark:hover:bg-white/14 dark:aria-expanded:bg-white/14"
-						onLogout={() => void logout()}
-					/>
-				) : (
-					<Link
-						to={publicPaths.login}
-						className={cn(
-							buttonVariants({ variant: "default", size: "sm" }),
-							"h-10 rounded-lg border-emerald-300/24 bg-emerald-500 px-3 text-white shadow-lg shadow-emerald-950/35 hover:bg-emerald-400 sm:px-4",
-						)}
-					>
-						<Icon name="SignIn" className="size-4" />
-						<span className="hidden sm:inline">{t("home.loginRegister")}</span>
-					</Link>
-				)
+				<PublicTextureHeaderActions
+					isAuthenticated={isAuthenticated}
+					user={user}
+					onLogout={() => void logout()}
+				/>
 			}
 			footer={<AppFooter />}
 		>
@@ -171,10 +157,11 @@ export default function PublicTextureDetailPage() {
 									{error ?? t("library.detailNotFound")}
 								</p>
 								<div className="mt-5 flex flex-wrap justify-center gap-2">
-									<Button type="button" onClick={() => void loadTexture()}>
-										<Icon name="RefreshCw" className="size-4" />
-										{t("common.refresh")}
-									</Button>
+									<RefreshButton
+										variant="default"
+										size="default"
+										onClick={() => void loadTexture()}
+									/>
 									<Link
 										to={publicPaths.textureLibrary}
 										className={buttonVariants({ variant: "outline" })}
@@ -211,7 +198,11 @@ export default function PublicTextureDetailPage() {
 										variant="outline"
 										onClick={() => {
 											if (!isAuthenticated) {
-												navigate(publicPaths.login);
+												navigate(
+													loginPathWithReturn(
+														`${location.pathname}${location.search}`,
+													),
+												);
 												return;
 											}
 											setReportDialogOpen(true);

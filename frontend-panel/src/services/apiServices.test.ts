@@ -1,4 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	createAdminInvitation,
+	createAdminUser,
+	createUserBan,
+	createUserBanEvent,
+} from "@/test/fixtures";
 
 const apiMock = vi.hoisted(() => {
 	const get = vi.fn();
@@ -6,12 +12,14 @@ const apiMock = vi.hoisted(() => {
 	const put = vi.fn();
 	const patch = vi.fn();
 	const deleteRequest = vi.fn();
+	const downloadFile = vi.fn();
 	const rootClientGet = vi.fn();
 	const rootClientRequest = vi.fn();
 	const rootGet = vi.fn();
 
 	return {
 		deleteRequest,
+		downloadFile,
 		get,
 		patch,
 		post,
@@ -26,6 +34,7 @@ vi.mock("./http", async () => {
 	const actual = await vi.importActual<typeof import("./http")>("./http");
 	return {
 		...actual,
+		downloadFile: apiMock.downloadFile,
 		api: {
 			delete: apiMock.deleteRequest,
 			get: apiMock.get,
@@ -78,7 +87,6 @@ function authSession(
 		is_current: true,
 		last_seen_at: "2026-06-15T00:00:00Z",
 		refresh_expires_at: "2026-06-16T00:00:00Z",
-		revoked: false,
 		user_agent: "Chrome",
 		...overrides,
 	} satisfies import("@/types/api").AuthSessionInfo;
@@ -304,6 +312,30 @@ describe("authService", () => {
 		expect(refreshed.username).toBe("alex");
 	});
 
+	it("records the recent window /auth/me answers and caches only the account", async () => {
+		const now = new Date();
+		apiMock.get.mockResolvedValueOnce({
+			...authUser(),
+			now: now.toISOString(),
+			recent_until: new Date(now.getTime() + 300_000).toISOString(),
+		});
+		const { authService, invalidateAuthServiceCaches, invalidateMeCache } =
+			await import("./authService");
+		const { needsRecentSignIn } = await import("@/lib/recentSignIn");
+
+		const user = await authService.me({ force: true });
+
+		expect(user).not.toHaveProperty("now");
+		expect(user).not.toHaveProperty("recent_until");
+		expect(needsRecentSignIn()).toBe(false);
+		// A profile edit drops the cached account only: the window stays.
+		invalidateMeCache();
+		expect(needsRecentSignIn()).toBe(false);
+		// A sign-in, sign-out or password change may hand the session over.
+		invalidateAuthServiceCaches();
+		expect(needsRecentSignIn()).toBe(true);
+	});
+
 	it("deduplicates pending session requests and invalidates them after revocation", async () => {
 		let resolveSessions:
 			| ((sessions: CursorPageFixture<ReturnType<typeof authSession>>) => void)
@@ -396,7 +428,7 @@ describe("accountService", () => {
 			after_id: 11,
 			effective_only: true,
 			limit: 8,
-			scope: "texture_upload",
+			scope: "com.astercosm.yggdrasil.capability.texture.upload",
 			status: "active",
 		});
 
@@ -406,7 +438,7 @@ describe("accountService", () => {
 		);
 		expect(apiMock.get).toHaveBeenNthCalledWith(
 			2,
-			"/account/bans?limit=8&scope=texture_upload&status=active&effective_only=true&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=11",
+			"/account/bans?limit=8&scope=com.astercosm.yggdrasil.capability.texture.upload&status=active&effective_only=true&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=11",
 		);
 	});
 });
@@ -445,20 +477,7 @@ describe("admin services", () => {
 	});
 
 	it("uses admin user invitation endpoints", async () => {
-		const invitation = {
-			accepted_at: null,
-			accepted_user_id: null,
-			created_at: "2026-06-18T00:00:00Z",
-			email: "invitee@example.com",
-			expires_at: "2026-06-25T00:00:00Z",
-			id: 42,
-			invitation_url: "http://localhost:3300/invite/token",
-			invited_by: 1,
-			mail_queued: true,
-			revoked_at: null,
-			status: "pending" as const,
-			updated_at: "2026-06-18T00:00:00Z",
-		} satisfies import("@/types/api").AdminUserInvitationInfo;
+		const invitation = createAdminInvitation({ id: 42 });
 		apiMock.get.mockResolvedValueOnce(cursorPage([invitation], 10, 0, 1));
 		apiMock.post
 			.mockResolvedValueOnce(invitation)
@@ -488,14 +507,8 @@ describe("admin services", () => {
 	});
 
 	it("uses admin user account endpoints including deletion", async () => {
-		const user = {
-			active_session_count: 0,
-			created_at: "2026-06-18T00:00:00Z",
-			email: "alex@example.com",
+		const user = createAdminUser({
 			email_verified_at: null,
-			id: 7,
-			must_change_password: false,
-			pending_email: null,
 			profile: {
 				display_name: "Alex",
 				avatar: {
@@ -505,13 +518,7 @@ describe("admin services", () => {
 					version: 0,
 				},
 			},
-			profile_count: 0,
-			role: "user",
-			session_version: 1,
-			status: "active",
-			updated_at: "2026-06-18T00:00:00Z",
-			username: "alex",
-		} satisfies import("@/types/api").AdminUserInfo;
+		});
 		apiMock.get.mockResolvedValueOnce(cursorPage([user], 0, 20, 1));
 		apiMock.get.mockResolvedValueOnce(user);
 		apiMock.post.mockResolvedValueOnce({
@@ -562,25 +569,12 @@ describe("admin services", () => {
 	});
 
 	it("uses admin user capability ban endpoints", async () => {
-		const ban = {
+		const ban = createUserBan({
 			admin_note: "internal",
-			created_at: "2026-06-18T00:00:00Z",
-			created_by_user_id: 1,
-			effective: true,
-			effective_status: "active",
-			expires_at: null,
-			id: 11,
 			public_reason: "policy",
 			reason: "spam",
-			revoke_note: null,
-			revoked_at: null,
-			revoked_by_user_id: null,
-			scopes: ["texture_upload"],
 			starts_at: "2026-06-18T00:00:00Z",
-			status: "active",
-			updated_at: "2026-06-18T00:00:00Z",
-			user_id: 7,
-		} satisfies import("@/types/api").UserBanInfo;
+		});
 		apiMock.get.mockResolvedValueOnce({
 			items: [ban],
 			limit: 20,
@@ -591,21 +585,8 @@ describe("admin services", () => {
 		apiMock.patch.mockResolvedValueOnce({ ...ban, reason: "abuse" });
 		apiMock.post.mockResolvedValueOnce({ ...ban, status: "revoked" });
 		apiMock.get.mockResolvedValueOnce([
-			{
-				actor_user_id: 1,
-				ban_id: 11,
-				created_at: "2026-06-18T00:00:00Z",
-				event_type: "created",
-				id: 21,
-				next_expires_at: null,
-				next_scopes: ["texture_upload"],
-				next_status: "active",
-				note: "spam",
-				previous_expires_at: null,
-				previous_scopes: null,
-				previous_status: null,
-			},
-		] satisfies import("@/types/api").UserBanEventInfo[]);
+			createUserBanEvent({ id: 21, note: "spam" }),
+		]);
 		const { adminUserService } = await import("./adminService");
 
 		await adminUserService.listBans({
@@ -613,7 +594,7 @@ describe("admin services", () => {
 			after_id: 11,
 			effective_only: true,
 			limit: 20,
-			scope: "texture_upload",
+			scope: "com.astercosm.yggdrasil.capability.texture.upload",
 			user_id: 7,
 		});
 		await adminUserService.createBan(7, {
@@ -621,7 +602,7 @@ describe("admin services", () => {
 			expires_at: null,
 			public_reason: "policy",
 			reason: "spam",
-			scopes: ["texture_upload"],
+			scopes: ["com.astercosm.yggdrasil.capability.texture.upload"],
 			starts_at: null,
 		});
 		await adminUserService.updateBan(11, { reason: "abuse" });
@@ -630,14 +611,14 @@ describe("admin services", () => {
 
 		expect(apiMock.get).toHaveBeenNthCalledWith(
 			1,
-			"/admin/user-bans?limit=20&user_id=7&scope=texture_upload&effective_only=true&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=11",
+			"/admin/user-bans?limit=20&user_id=7&scope=com.astercosm.yggdrasil.capability.texture.upload&effective_only=true&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=11",
 		);
 		expect(apiMock.post).toHaveBeenNthCalledWith(1, "/admin/users/7/bans", {
 			admin_note: "internal",
 			expires_at: null,
 			public_reason: "policy",
 			reason: "spam",
-			scopes: ["texture_upload"],
+			scopes: ["com.astercosm.yggdrasil.capability.texture.upload"],
 			starts_at: null,
 		});
 		expect(apiMock.patch).toHaveBeenCalledWith("/admin/user-bans/11", {
@@ -785,6 +766,30 @@ describe("admin services", () => {
 		await adminTaskService.retry(42);
 
 		expect(apiMock.post).toHaveBeenCalledWith("/admin/tasks/42/retry");
+	});
+
+	it("downloads the filtered audit log export without page parameters", async () => {
+		apiMock.downloadFile.mockResolvedValue(undefined);
+		const { adminAuditService } = await import("./adminService");
+
+		await adminAuditService.export({
+			action: "config_update",
+			entity_type: "system_config",
+		});
+
+		expect(apiMock.downloadFile).toHaveBeenCalledWith(
+			"/admin/audit-logs/export?action=config_update&entity_type=system_config",
+			"asteryggdrasil-audit.csv",
+		);
+	});
+
+	it("requests a task cancellation through its own operation", async () => {
+		apiMock.post.mockResolvedValue({ id: 42, status: "canceling" });
+		const { adminTaskService } = await import("./adminService");
+
+		await adminTaskService.cancel(42);
+
+		expect(apiMock.post).toHaveBeenCalledWith("/admin/tasks/42/cancel");
 	});
 
 	it("manages texture library tags through administrator APIs", async () => {
@@ -945,6 +950,7 @@ describe("admin services", () => {
 			id: 12,
 			library_review_note: null,
 			library_reviewed_at: "2026-06-15T01:00:00Z",
+			library_round_id: 34,
 			library_status: "pending_review",
 			library_submitted_at: "2026-06-15T00:30:00Z",
 			mime_type: "image/png",
@@ -978,6 +984,7 @@ describe("admin services", () => {
 			id: 12,
 			library_review_note: "ok",
 			library_reviewed_at: "2026-06-15T01:00:00Z",
+			library_round_id: 34,
 			library_status: "published",
 			library_submitted_at: "2026-06-15T00:30:00Z",
 			mime_type: "image/png",
@@ -1018,14 +1025,14 @@ describe("admin services", () => {
 		});
 		await adminTextureLibraryService.getTexture(12);
 		await adminTextureLibraryService.deleteTexture(12);
-		await adminTextureLibraryService.approveTexture(12, {
+		await adminTextureLibraryService.approveTexture(34, {
 			review_note: "ok",
 			tag_ids: [3],
 		});
-		await adminTextureLibraryService.rejectTexture(12, {
+		await adminTextureLibraryService.rejectTexture(34, {
 			review_note: "bad dimensions",
 		});
-		await adminTextureLibraryService.unpublishTexture(12, {
+		await adminTextureLibraryService.unpublishTexture(34, {
 			review_note: null,
 		});
 		await adminTextureLibraryService.listReports({
@@ -1065,17 +1072,17 @@ describe("admin services", () => {
 		);
 		expect(apiMock.post).toHaveBeenNthCalledWith(
 			1,
-			"/admin/texture-library/textures/12/approve",
+			"/admin/texture-library/rounds/34/approve",
 			{ review_note: "ok", tag_ids: [3] },
 		);
 		expect(apiMock.post).toHaveBeenNthCalledWith(
 			2,
-			"/admin/texture-library/textures/12/reject",
+			"/admin/texture-library/rounds/34/reject",
 			{ review_note: "bad dimensions" },
 		);
 		expect(apiMock.post).toHaveBeenNthCalledWith(
 			3,
-			"/admin/texture-library/textures/12/unpublish",
+			"/admin/texture-library/rounds/34/unpublish",
 			{ review_note: null },
 		);
 		expect(apiMock.post).toHaveBeenNthCalledWith(
@@ -1312,21 +1319,46 @@ describe("externalAuthService", () => {
 		);
 	});
 
-	it("reflects the auth namespace callback operation", async () => {
+	it("posts the mail step and the link page of a pending sign-in", async () => {
+		apiMock.post.mockResolvedValue(undefined);
 		apiMock.get.mockResolvedValue(undefined);
 		const { externalAuthService } = await import("./externalAuthService");
 
-		await expect(
-			externalAuthService.finishAuthAlias(
-				"github",
-				"github",
-				"state-1",
-				"code-1",
-			),
-		).resolves.toBeUndefined();
+		await externalAuthService.requestMailStep({
+			pending: "pending-1",
+			email: "alex@example.com",
+		});
+		await externalAuthService.confirmMailStep({
+			pending: "pending-1",
+			token: "token-1",
+		});
+		await externalAuthService.describeLink("pending 1");
+		await externalAuthService.completeLink("pending-1");
+		await externalAuthService.declineLink("pending-1");
 
+		expect(apiMock.post).toHaveBeenNthCalledWith(
+			1,
+			"/auth/external-auth/email-verification/start",
+			{ pending: "pending-1", email: "alex@example.com" },
+		);
+		expect(apiMock.post).toHaveBeenNthCalledWith(
+			2,
+			"/auth/external-auth/email-verification/confirm",
+			{ pending: "pending-1", token: "token-1" },
+		);
 		expect(apiMock.get).toHaveBeenCalledWith(
-			"/auth/external-auth/github/github/callback?state=state-1&code=code-1",
+			"/auth/external-auth/link?pending=pending+1",
+			{ signal: undefined },
+		);
+		expect(apiMock.post).toHaveBeenNthCalledWith(
+			3,
+			"/auth/external-auth/link",
+			{ pending: "pending-1" },
+		);
+		expect(apiMock.post).toHaveBeenNthCalledWith(
+			4,
+			"/auth/external-auth/link/decline",
+			{ pending: "pending-1" },
 		);
 	});
 });
@@ -1340,6 +1372,27 @@ describe("yggdrasilService", () => {
 				public_base_urls: ["https://skin.example.test/api/yggdrasil"],
 			}),
 		).toBe("https://skin.example.test/api/yggdrasil");
+	});
+
+	it("passes the cursor-list abort signal through list and wardrobe reads", async () => {
+		const controller = new AbortController();
+		const { yggdrasilService } = await import("./yggdrasilService");
+		apiMock.get.mockResolvedValue({ items: [], next_cursor: null, total: 0 });
+
+		await yggdrasilService.listProfiles({ limit: 5 }, controller.signal);
+		await yggdrasilService.listWardrobeTextures(
+			{ limit: 10 },
+			controller.signal,
+		);
+
+		expect(apiMock.get).toHaveBeenCalledWith(
+			expect.stringContaining("/profiles/minecraft"),
+			{ signal: controller.signal },
+		);
+		expect(apiMock.get).toHaveBeenCalledWith(
+			expect.stringContaining("/wardrobe/textures"),
+			{ signal: controller.signal },
+		);
 	});
 
 	it("loads protocol metadata using the generated protocol response type", async () => {
@@ -1417,91 +1470,8 @@ describe("yggdrasilService", () => {
 		);
 	});
 
-	it("loads current-page profile skin avatar URLs through project texture APIs", async () => {
-		apiMock.get.mockImplementation((path: string) => {
-			if (path === "/profiles/minecraft/profile-one/textures") {
-				return Promise.resolve([
-					{
-						source: "bound",
-						texture_type: "skin",
-						url: "/textures/profile-one-skin.png",
-					},
-					{
-						source: "bound",
-						texture_type: "cape",
-						url: "/textures/profile-one-cape.png",
-					},
-				]);
-			}
-			if (path === "/profiles/minecraft/profile-two/textures") {
-				return Promise.resolve([
-					{
-						source: "default",
-						texture_type: "skin",
-						url: "/textures/default-skin.png",
-					},
-				]);
-			}
-			return Promise.reject(new Error(`unexpected path: ${path}`));
-		});
-		const { yggdrasilService } = await import("./yggdrasilService");
-
-		await expect(
-			yggdrasilService.listProfileSkinTextureUrls([
-				"profile-one",
-				"profile-two",
-			]),
-		).resolves.toEqual({
-			"profile-one": "/textures/profile-one-skin.png",
-			"profile-two": null,
-		});
-
-		expect(apiMock.get).toHaveBeenCalledWith(
-			"/profiles/minecraft/profile-one/textures",
-		);
-		expect(apiMock.get).toHaveBeenCalledWith(
-			"/profiles/minecraft/profile-two/textures",
-		);
-		expect(apiMock.rootClientGet).not.toHaveBeenCalled();
-		expect(apiMock.rootClientRequest).not.toHaveBeenCalled();
-	});
-
-	it("reuses concurrent current-user profile texture requests for the same uuid", async () => {
-		apiMock.get.mockImplementation((path: string) => {
-			if (path === "/profiles/minecraft/profile-one/textures") {
-				return Promise.resolve([
-					{
-						source: "bound",
-						texture_type: "skin",
-						url: "/textures/profile-one-skin.png",
-					},
-				]);
-			}
-			if (path === "/profiles/minecraft/profile-two/textures") {
-				return Promise.resolve([]);
-			}
-			return Promise.reject(new Error(`unexpected path: ${path}`));
-		});
-		const { yggdrasilService } = await import("./yggdrasilService");
-
-		await Promise.all([
-			yggdrasilService.listProfileTextures("profile-one"),
-			yggdrasilService.listProfileSkinTextureUrls([
-				"profile-one",
-				"profile-two",
-			]),
-		]);
-
-		expect(apiMock.get).toHaveBeenCalledTimes(2);
-		expect(
-			apiMock.get.mock.calls.filter(
-				([path]) => path === "/profiles/minecraft/profile-one/textures",
-			),
-		).toHaveLength(1);
-		expect(apiMock.get).toHaveBeenCalledWith(
-			"/profiles/minecraft/profile-two/textures",
-		);
-	});
+	// Skin avatar extraction moved to profileTextureStore
+	// (src/stores/profileTextureStore.test.ts).
 
 	it("renames admin Minecraft profiles through the admin API", async () => {
 		apiMock.put.mockResolvedValue({
@@ -1694,7 +1664,7 @@ describe("yggdrasilService", () => {
 		);
 	});
 
-	it("lists current user texture tags and replaces wardrobe texture tags", async () => {
+	it("replaces wardrobe texture tags", async () => {
 		apiMock.get.mockResolvedValueOnce({
 			items: [
 				{
@@ -1730,70 +1700,13 @@ describe("yggdrasilService", () => {
 		});
 		const { yggdrasilService } = await import("./yggdrasilService");
 
-		await expect(yggdrasilService.listTextureLibraryTags()).resolves.toEqual([
-			{
-				color: "#228855",
-				created_at: "2026-06-15T00:00:00Z",
-				id: 3,
-				name: "Featured",
-				sort_order: 10,
-				updated_at: "2026-06-15T00:00:00Z",
-			},
-		]);
-		await yggdrasilService.listTextureLibraryTags();
 		await yggdrasilService.replaceWardrobeTextureTags(12, {
 			tag_ids: [3, 4],
 		});
 
-		expect(apiMock.get).toHaveBeenCalledTimes(1);
-		expect(apiMock.get).toHaveBeenCalledWith("/wardrobe/tags?limit=30");
 		expect(apiMock.put).toHaveBeenCalledWith("/wardrobe/textures/12/tags", {
 			tag_ids: [3, 4],
 		});
-	});
-
-	it("loads current user texture tags page by page when cache is refreshed", async () => {
-		apiMock.get
-			.mockResolvedValueOnce({
-				items: Array.from({ length: 30 }, (_, index) => ({
-					color: "#228855",
-					created_at: "2026-06-15T00:00:00Z",
-					id: index + 1,
-					name: `Tag ${index + 1}`,
-					sort_order: index,
-					updated_at: "2026-06-15T00:00:00Z",
-				})),
-				limit: 30,
-				next_cursor: {
-					id: 30,
-					name: "Tag 30",
-					sort_order: 29,
-				},
-				total: 51,
-			})
-			.mockResolvedValueOnce({
-				items: Array.from({ length: 21 }, (_, index) => ({
-					color: "#334455",
-					created_at: "2026-06-15T00:00:00Z",
-					id: index + 31,
-					name: `Tag ${index + 31}`,
-					sort_order: index + 31,
-					updated_at: "2026-06-15T00:00:00Z",
-				})),
-				limit: 30,
-				next_cursor: null,
-				total: 51,
-			});
-		const { yggdrasilService } = await import("./yggdrasilService");
-
-		const tags = await yggdrasilService.listTextureLibraryTags({ force: true });
-
-		expect(tags).toHaveLength(51);
-		expect(apiMock.get).toHaveBeenNthCalledWith(1, "/wardrobe/tags?limit=30");
-		expect(apiMock.get).toHaveBeenNthCalledWith(
-			2,
-			"/wardrobe/tags?limit=30&after_sort_order=29&after_name=Tag+30&after_id=30",
-		);
 	});
 
 	it("maps generated Yggdrasil error bodies to protocol errors", async () => {

@@ -1,9 +1,9 @@
 //! Administrator shared avatar media routes.
 
-use crate::api::cache::conditional_bytes_response;
+use crate::api::cache::{conditional_response, weak_etag_for_bytes};
 use crate::errors::Result;
 use crate::runtime::AppState;
-use crate::services::profile_service;
+use crate::services::user;
 use actix_web::{HttpRequest, HttpResponse, web};
 
 #[aster_forge_api_docs_macros::path(
@@ -23,6 +23,8 @@ use actix_web::{HttpRequest, HttpResponse, web};
     ),
     security(("bearer" = [])),
 )]
+/// Serves a user's avatar image (WebP) at the requested size with
+/// conditional-request caching, for administrative inspection.
 pub async fn get_user_avatar(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -30,17 +32,19 @@ pub async fn get_user_avatar(
 ) -> Result<HttpResponse> {
     let (user_id, size) = path.into_inner();
     tracing::debug!(user_id, size, "admin loading user avatar");
-    let bytes = profile_service::get_avatar_bytes(state.get_ref(), user_id, size).await?;
+    let bytes = user::profile::get_avatar_bytes(state.get_ref(), user_id, size).await?;
     tracing::debug!(
         user_id,
         size,
         bytes = bytes.len(),
         "admin loaded user avatar"
     );
-    Ok(conditional_bytes_response(
+    let etag = weak_etag_for_bytes(&bytes);
+    Ok(conditional_response(
         &req,
-        bytes,
-        profile_service::AVATAR_CONTENT_TYPE,
-        profile_service::AVATAR_CACHE_CONTROL,
+        bytes.into(),
+        &etag,
+        user::profile::AVATAR_CONTENT_TYPE,
+        user::profile::AVATAR_CACHE_CONTROL,
     ))
 }

@@ -14,9 +14,9 @@
 | `src/services/mail_service.rs` | SMTP sender、内存 sender、测试邮件、lettre transport。 |
 | `src/entities/mail_outbox.rs` | `mail_outbox` SeaORM 实体。 |
 | `src/db/repository/mail_outbox_repo.rs` | outbox claim、mark sent、retry、failed 查询和更新。 |
-| `src/services/mail_outbox_service.rs` | enqueue、dispatch due、重试退避、成功/失败 audit。 |
+| `src/services/mail/outbox.rs` | enqueue、dispatch due、重试退避、成功/失败 audit。 |
 | `src/services/mail_audit_service.rs` | 邮件审计 details 和写入入口。 |
-| `src/tasks/runtime.rs` | `mail-outbox-dispatch` scheduled runtime task 注册。 |
+| `src/runtime/tasks.rs` | `mail-outbox-dispatch` scheduled runtime task 注册。 |
 | `src/runtime/startup/` | runtime 组装 SMTP sender、mail outbox drain 和 shutdown 依赖。 |
 
 ## 运行时配置
@@ -72,7 +72,7 @@ login_email_code
 AsterYggdrasil 业务流程不要直接在请求路径里发 SMTP。应该调用：
 
 ```text
-mail_outbox_service::enqueue(...)
+mail::outbox::enqueue(...)
 ```
 
 这样可以把外部副作用移到 background runtime，避免请求阻塞和瞬时 SMTP 故障导致业务状态不可恢复。
@@ -89,17 +89,10 @@ mail_outbox_service::enqueue(...)
 
 ## Runtime 集成
 
-`mail-outbox-dispatch` 是 `SystemRuntimeTaskKind::MailOutboxDispatch`，presentation code 是 `runtime_task_mail_outbox_dispatch`。
-
-注册点：
-
-- `src/services/task_service/runtime.rs`
-- `src/services/task_service/types.rs`
-- `src/tasks/runtime.rs`
-- `frontend-panel/src/lib/presentation.ts`
-
-它由 Forge runtime lease 和 scheduled task catalog 协调，只有拿到 lease 的实例会执行本轮
-dispatch。邮件投递是外部副作用，不能绕过这层多实例保护。
+邮件投递跑在 AsterForge 的邮件 outbox 组件(`mail_outbox`)上，不是后台任务。消费任务的角色在
+`src/services/mail/outbox_runtime.rs` 里挂载它,`src/services/mail/outbox.rs` 的 `OutboxMailHandler`
+发送每一条被认领的记录。Forge 的 outbox store 每次只把一条记录交给一个认领它的实例，所以多个实例可以同时投递。邮件投递是外部
+副作用，不要绕过 outbox 直接发送。
 
 ## Admin action 和 OpenAPI
 
@@ -159,9 +152,9 @@ error
 常用命令：
 
 ```bash
-cargo test mail_template
-cargo test --test test_audit mail_outbox_dispatch_records_delivery_audit_logs
-cargo test --features openapi --test generate_openapi
+cargo nextest run --profile ci mail_template
+cargo nextest run --profile ci --test test_audit mail_outbox_dispatch_records_delivery_audit_logs
+cargo nextest run --profile ci --features openapi --test generate_openapi
 
 cd frontend-panel
 bun run generate-api

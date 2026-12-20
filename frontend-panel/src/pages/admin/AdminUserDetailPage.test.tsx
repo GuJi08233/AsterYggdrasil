@@ -1,9 +1,14 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/i18n";
 import { i18next } from "@/i18n";
-import type { AdminUserInfo } from "@/types/api";
+import { useAuthStore } from "@/stores/authStore";
+import {
+	createAdminUser,
+	createAuthUser,
+	createUserBanPage,
+} from "@/test/fixtures";
 import AdminUserDetailPage from "./AdminUserDetailPage";
 
 const adminUserServiceMock = vi.hoisted(() => ({
@@ -27,32 +32,40 @@ vi.mock("@/services/adminService", async (importOriginal) => {
 	};
 });
 
-const user: AdminUserInfo = {
-	active_session_count: 0,
-	created_at: "2026-06-18T00:00:00.000Z",
-	email: "esaps@esaps.net",
-	email_verified_at: null,
+vi.mock("@/services/permissionService", () => ({
+	permissionService: {
+		list: vi.fn().mockImplementation(async () => {
+			const { REGISTRY_PERMISSIONS } = await import("@/test/permissions");
+			return { permissions: REGISTRY_PERMISSIONS };
+		}),
+		localizations: vi.fn().mockImplementation(async (locale: string) => {
+			const { permissionLocalizationBundle } = await import(
+				"@/test/permissions"
+			);
+			return permissionLocalizationBundle(locale);
+		}),
+	},
+}));
+
+const user = createAdminUser({
 	id: 1,
-	must_change_password: false,
-	pending_email: null,
+	username: "esap",
+	email: "esap@example.com",
+	email_verified_at: null,
+	role: "admin",
+	profile_count: 1,
 	profile: {
 		avatar: { source: "none", url_1024: null, url_512: null, version: 0 },
 		display_name: "AptS:1547",
 	},
-	profile_count: 1,
-	role: "admin",
-	session_version: 1,
-	status: "active",
-	updated_at: "2026-06-18T00:00:00.000Z",
-	username: "esap",
-};
+});
 
 function renderPage() {
 	return render(
-		<MemoryRouter initialEntries={["/admin/users/1"]}>
+		<MemoryRouter initialEntries={["/app/admin/users/1"]}>
 			<Routes>
-				<Route path="/admin/users/:id" element={<AdminUserDetailPage />} />
-				<Route path="/admin/users" element={<div>users page</div>} />
+				<Route path="/app/admin/users/:id" element={<AdminUserDetailPage />} />
+				<Route path="/app/admin/users" element={<div>users page</div>} />
 			</Routes>
 		</MemoryRouter>,
 	);
@@ -63,13 +76,10 @@ describe("AdminUserDetailPage", () => {
 		vi.clearAllMocks();
 		await i18next.changeLanguage("zh-CN");
 		adminUserServiceMock.get.mockResolvedValue(user);
-		adminUserServiceMock.listBans.mockResolvedValue({
-			items: [],
-			limit: 50,
-			next_cursor: null,
-			total: 0,
+		adminUserServiceMock.listBans.mockResolvedValue(createUserBanPage([]));
+		adminUserServiceMock.revokeSessions.mockResolvedValue({
+			message: "Every session of the user ended",
 		});
-		adminUserServiceMock.revokeSessions.mockResolvedValue({ removed: 0 });
 		adminUserServiceMock.update.mockResolvedValue(user);
 		adminMinecraftProfileServiceMock.listByUserPage.mockResolvedValue({
 			items: [],
@@ -85,6 +95,146 @@ describe("AdminUserDetailPage", () => {
 			await screen.findByRole("heading", { name: "用户 esap" }),
 		).toBeInTheDocument();
 		expect(screen.getByText("AptS:1547")).toBeInTheDocument();
-		expect(screen.getByText("@esap · esaps@esaps.net")).toBeInTheDocument();
+		expect(screen.getByText("@esap · esap@example.com")).toBeInTheDocument();
+	});
+
+	it("shows when the address was proven beside the standing badge", async () => {
+		adminUserServiceMock.get.mockResolvedValue(
+			createAdminUser({
+				id: 1,
+				username: "esap",
+				email: "esap@example.com",
+				email_standing: "proven",
+				email_verified_at: "2026-06-18T00:00:00.000Z",
+				role: "admin",
+				profile_count: 1,
+				profile: {
+					avatar: { source: "none", url_1024: null, url_512: null, version: 0 },
+					display_name: "AptS:1547",
+				},
+			}),
+		);
+		renderPage();
+
+		expect(await screen.findByText("邮箱确认时间")).toBeInTheDocument();
+		expect(screen.getByText("邮箱已确认")).toBeInTheDocument();
+		// DateTimeText renders the localized text and keeps the ISO value as
+		// the title; assert within the metric so the created time cannot satisfy it.
+		const metric = screen.getByText("邮箱确认时间").closest("div");
+		expect(metric).not.toBeNull();
+		expect(
+			within(metric as HTMLElement).getByTitle("2026-06-18T00:00:00.000Z"),
+		).toBeInTheDocument();
+	});
+
+	it("offers prove for an unproven address and sends the explicit action", async () => {
+		useAuthStore.setState({ user: createAuthUser({ role: "admin" }) });
+		adminUserServiceMock.get.mockResolvedValue(
+			createAdminUser({
+				id: 7,
+				username: "alex",
+				email: "alex@example.com",
+				email_standing: "assumed",
+				email_verified_at: null,
+				role: "user",
+				profile_count: 0,
+			}),
+		);
+		renderPage();
+
+		const prove = await screen.findByRole("button", { name: "确认邮箱" });
+		expect(prove).toBeEnabled();
+		expect(screen.getByRole("button", { name: "撤销邮箱确认" })).toBeDisabled();
+		fireEvent.click(prove);
+
+		expect(adminUserServiceMock.update).toHaveBeenCalledWith(7, {
+			email_standing: "prove",
+		});
+	});
+
+	it("offers the withdrawal for a proven address", async () => {
+		useAuthStore.setState({ user: createAuthUser({ role: "admin" }) });
+		adminUserServiceMock.get.mockResolvedValue(
+			createAdminUser({
+				id: 7,
+				username: "alex",
+				email: "alex@example.com",
+				email_standing: "proven",
+				email_verified_at: "2026-06-18T00:00:00.000Z",
+				role: "user",
+				profile_count: 0,
+			}),
+		);
+		renderPage();
+
+		const unprove = await screen.findByRole("button", {
+			name: "撤销邮箱确认",
+		});
+		expect(unprove).toBeEnabled();
+		expect(screen.getByRole("button", { name: "确认邮箱" })).toBeDisabled();
+		fireEvent.click(unprove);
+
+		// The withdrawal is destructive (every session ends): it commits only
+		// after the destructive ConfirmDialog's own confirm button is pressed.
+		const dialog = await screen.findByRole("dialog");
+		fireEvent.click(
+			within(dialog).getByRole("button", { name: "撤销邮箱确认" }),
+		);
+
+		expect(adminUserServiceMock.update).toHaveBeenCalledWith(7, {
+			email_standing: "unprove",
+		});
+	});
+
+	it("disables the withdrawal for the initial administrator", async () => {
+		useAuthStore.setState({ user: createAuthUser({ role: "admin" }) });
+		adminUserServiceMock.get.mockResolvedValue(
+			createAdminUser({
+				id: 1,
+				username: "esap",
+				email: "esap@example.com",
+				email_standing: "proven",
+				email_verified_at: "2026-06-18T00:00:00.000Z",
+				role: "admin",
+				profile_count: 1,
+				profile: {
+					avatar: { source: "none", url_1024: null, url_512: null, version: 0 },
+					display_name: "AptS:1547",
+				},
+			}),
+		);
+		renderPage();
+
+		expect(
+			await screen.findByRole("button", { name: "撤销邮箱确认" }),
+		).toBeDisabled();
+		expect(
+			screen.getByText("初始管理员的邮箱确认不可撤销：它是找回实例的锚点。"),
+		).toBeInTheDocument();
+	});
+
+	it("omits the verification time for an unproven address", async () => {
+		adminUserServiceMock.get.mockResolvedValue(
+			createAdminUser({
+				id: 1,
+				username: "esap",
+				email: "esap@example.com",
+				email_standing: "assumed",
+				email_verified_at: null,
+				role: "admin",
+				profile_count: 1,
+				profile: {
+					avatar: { source: "none", url_1024: null, url_512: null, version: 0 },
+					display_name: "AptS:1547",
+				},
+			}),
+		);
+		renderPage();
+
+		expect(
+			await screen.findByRole("heading", { name: "用户 esap" }),
+		).toBeInTheDocument();
+		expect(screen.getByText("邮箱默认可信")).toBeInTheDocument();
+		expect(screen.queryByText("邮箱确认时间")).not.toBeInTheDocument();
 	});
 });

@@ -1,5 +1,10 @@
 //! Track whether a Minecraft texture came from local upload or Mojang sync.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "historical fork migration whose DDL is frozen as shipped"
+)]
+
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]

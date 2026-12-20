@@ -1,28 +1,51 @@
 //! Minecraft profile repository.
 
 use crate::errors::{AsterError, MapAsterErr, Result};
-use aster_forge_api::CursorSlice;
+use aster_forge_api::{CursorPage, IdCursor, PageLimit};
+use aster_forge_db::lock::{Locked, LockedOne, LockingSelect};
 use aster_forge_db::search_query;
+use aster_forge_db::transaction::InTransaction;
+use aster_forge_validation::name_key::{FoldedName, NameKey};
 use aster_yggdrasil_model::entities::minecraft_profile::{self, Entity as MinecraftProfile};
 use aster_yggdrasil_model::types::yggdrasil::{MinecraftProfileSource, MinecraftTextureModel};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set, sea_query::Expr,
 };
 
+/// Optional filters for admin profile listing; all set filters combine with AND.
 #[derive(Debug, Clone, Default)]
 pub struct MinecraftProfileFilters {
+    /// Restricts results to profiles owned by this user.
     pub user_id: Option<i64>,
+    /// Profile name match ignoring letter case (as player names compare) when non-empty.
     pub name: Option<String>,
+    /// Exact profile UUID match when non-empty.
     pub uuid: Option<String>,
+    /// Case-insensitive substring match against name or UUID when non-empty.
     pub query: Option<String>,
 }
 
-pub fn normalize_profile_name(name: &str) -> String {
-    name.to_ascii_lowercase()
+/// The key a player name is stored and unique under: Forge's folding, the one the migration's
+/// fill wrote (`m20261212_000003_player_name_keys`). Every write of a name sets it from here.
+pub fn name_key(name: &str) -> NameKey {
+    FoldedName::new(name).key()
 }
 
+/// The player name a lookup asks for, folded once; every lookup by name goes through here.
+///
+/// Player names are 3 to 16 ASCII letters, digits and underscores
+/// (`minecraft_profile_name_is_valid`), for which Forge's folding is ASCII lowercase, so a lookup
+/// ignores ASCII letter case as Minecraft does. Any other spelling is no player's name and finds
+/// nothing (`None`): the folding goes beyond ASCII case (`ſ` folds to `s`), so `ſteve` would
+/// otherwise find `Steve`. [`find_by_name`] and [`list_by_names`] confirm a row found by key against
+/// its stored name.
+fn wanted_player_name(name: &str) -> Option<FoldedName> {
+    aster_yggdrasil_protocol::minecraft_profile_name_is_valid(name).then(|| FoldedName::new(name))
+}
+
+/// Inserts a new local Minecraft profile row, with its name's key.
 pub async fn create<C: ConnectionTrait>(
     db: &C,
     user_id: i64,
@@ -30,6 +53,7 @@ pub async fn create<C: ConnectionTrait>(
     name: &str,
     texture_model: MinecraftTextureModel,
     uploadable_textures: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<minecraft_profile::Model> {
     create_with_source(
         db,
@@ -39,10 +63,16 @@ pub async fn create<C: ConnectionTrait>(
         MinecraftProfileSource::Local,
         texture_model,
         uploadable_textures,
+        now,
     )
     .await
 }
 
+/// Inserts a new Minecraft profile row with an explicit origin (`local` or `microsoft`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit column values for creating a profile with an explicit source"
+)]
 pub async fn create_with_source<C: ConnectionTrait>(
     db: &C,
     user_id: i64,
@@ -51,25 +81,28 @@ pub async fn create_with_source<C: ConnectionTrait>(
     source: MinecraftProfileSource,
     texture_model: MinecraftTextureModel,
     uploadable_textures: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<minecraft_profile::Model> {
-    let now = chrono::Utc::now();
     minecraft_profile::ActiveModel {
         user_id: Set(user_id),
         uuid: Set(uuid.to_string()),
         name: Set(name.to_string()),
-        normalized_name: Set(normalize_profile_name(name)),
+        name_key: Set(name_key(name)),
         source: Set(source),
         texture_model: Set(texture_model),
         uploadable_textures: Set(uploadable_textures.to_string()),
+        rename_count: Set(0),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
     }
     .insert(db)
     .await
-    .map_aster_err(AsterError::database_operation)
+    // Keep the classified database error kind: callers map name collisions.
+    .map_err(AsterError::from)
 }
 
+/// Counts Minecraft profiles owned by `user_id`.
 pub async fn count_by_user<C: ConnectionTrait>(db: &C, user_id: i64) -> Result<u64> {
     MinecraftProfile::find()
         .filter(minecraft_profile::Column::UserId.eq(user_id))
@@ -78,6 +111,7 @@ pub async fn count_by_user<C: ConnectionTrait>(db: &C, user_id: i64) -> Result<u
         .map_aster_err(AsterError::database_operation)
 }
 
+/// Counts all Minecraft profiles.
 pub async fn count_all<C: ConnectionTrait>(db: &C) -> Result<u64> {
     MinecraftProfile::find()
         .count(db)
@@ -85,6 +119,7 @@ pub async fn count_all<C: ConnectionTrait>(db: &C) -> Result<u64> {
         .map_aster_err(AsterError::database_operation)
 }
 
+/// Counts profiles created in the `[start, end)` interval.
 pub async fn count_created_between<C: ConnectionTrait>(
     db: &C,
     start: DateTime<Utc>,
@@ -98,6 +133,9 @@ pub async fn count_created_between<C: ConnectionTrait>(
         .map_aster_err(AsterError::database_operation)
 }
 
+/// Loads a profile by id.
+///
+/// Returns `Err(record_not_found)` when no profile with that id exists.
 pub async fn find_by_id<C: ConnectionTrait>(db: &C, id: i64) -> Result<minecraft_profile::Model> {
     MinecraftProfile::find_by_id(id)
         .one(db)
@@ -106,6 +144,9 @@ pub async fn find_by_id<C: ConnectionTrait>(db: &C, id: i64) -> Result<minecraft
         .ok_or_else(|| AsterError::record_not_found(format!("minecraft profile #{id}")))
 }
 
+/// Loads a profile by its Minecraft UUID.
+///
+/// Returns `None` when no profile carries that UUID.
 pub async fn find_by_uuid<C: ConnectionTrait>(
     db: &C,
     uuid: &str,
@@ -117,6 +158,9 @@ pub async fn find_by_uuid<C: ConnectionTrait>(
         .map_aster_err(AsterError::database_operation)
 }
 
+/// Loads a profile by UUID scoped to its owner.
+///
+/// Returns `None` when the UUID is unknown or the profile belongs to a different user.
 pub async fn find_by_uuid_for_user<C: ConnectionTrait>(
     db: &C,
     uuid: &str,
@@ -130,17 +174,29 @@ pub async fn find_by_uuid_for_user<C: ConnectionTrait>(
         .map_aster_err(AsterError::database_operation)
 }
 
+/// Loads the profile whose name is `name`, ignoring letter case: by its key, confirmed against
+/// the stored name.
+///
+/// Returns `None` when no profile uses that name in any letter case.
 pub async fn find_by_name<C: ConnectionTrait>(
     db: &C,
     name: &str,
 ) -> Result<Option<minecraft_profile::Model>> {
-    MinecraftProfile::find()
-        .filter(minecraft_profile::Column::NormalizedName.eq(normalize_profile_name(name)))
+    let Some(wanted) = wanted_player_name(name) else {
+        return Ok(None);
+    };
+    Ok(MinecraftProfile::find()
+        .filter(minecraft_profile::Column::NameKey.eq(wanted.key()))
         .one(db)
         .await
-        .map_aster_err(AsterError::database_operation)
+        .map_aster_err(AsterError::database_operation)?
+        .filter(|profile| wanted.matches(&profile.name)))
 }
 
+/// Deletes a profile by id, returning the removed row.
+///
+/// Returns `None` when no profile with that id exists. Bound textures and tokens are not
+/// touched here; callers handle cleanup.
 pub async fn delete_by_id<C: ConnectionTrait>(
     db: &C,
     id: i64,
@@ -159,39 +215,50 @@ pub async fn delete_by_id<C: ConnectionTrait>(
     Ok(Some(existing))
 }
 
+/// Locks the profile row for the rest of the caller's transaction
+/// (`SELECT ... FOR UPDATE` on PostgreSQL/MySQL; a plain read on SQLite, where
+/// the single-writer model provides the same serialization). Returns `None`
+/// when the id is unknown.
+pub async fn lock_by_id<C: InTransaction>(
+    db: &C,
+    id: i64,
+) -> Result<Option<Locked<'_, minecraft_profile::Model>>> {
+    MinecraftProfile::find_by_id(id)
+        .one_for_update(db)
+        .await
+        .map(LockedOne::into_option)
+        .map_aster_err(AsterError::database_operation)
+}
+
+/// Renames a profile in place, incrementing `rename_count` and enforcing an optional
+/// `max_renames` limit atomically. Returns `None` when the profile is missing or the limit
+/// has already been reached.
 pub async fn update_name_by_id_with_limit<C: ConnectionTrait>(
     db: &C,
     id: i64,
     name: &str,
     max_renames: Option<i64>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<minecraft_profile::Model>> {
-    use sea_orm::sea_query::Expr;
-
     let mut query = MinecraftProfile::update_many()
         .col_expr(
             minecraft_profile::Column::Name,
             Expr::value(name.to_string()),
         )
         .col_expr(
-            minecraft_profile::Column::NormalizedName,
-            Expr::value(normalize_profile_name(name)),
+            minecraft_profile::Column::NameKey,
+            Expr::value(name_key(name)),
         )
         .col_expr(
             minecraft_profile::Column::RenameCount,
             Expr::col(minecraft_profile::Column::RenameCount).add(1),
         )
-        .col_expr(
-            minecraft_profile::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now()),
-        )
+        .col_expr(minecraft_profile::Column::UpdatedAt, Expr::value(now))
         .filter(minecraft_profile::Column::Id.eq(id));
     if let Some(max_renames) = max_renames {
         query = query.filter(minecraft_profile::Column::RenameCount.lt(max_renames));
     }
-    let result = query
-        .exec(db)
-        .await
-        .map_aster_err(AsterError::database_operation)?;
+    let result = query.exec(db).await.map_err(AsterError::from)?;
     if result.rows_affected == 0 {
         return Ok(None);
     }
@@ -201,17 +268,14 @@ pub async fn update_name_by_id_with_limit<C: ConnectionTrait>(
         .map_aster_err(AsterError::database_operation)
 }
 
+/// Renames a profile in place, stamping `updated_at`; the UUID stays fixed across renames.
+///
+/// Returns `None` when no profile with that id exists.
 pub async fn update_name_by_id<C: ConnectionTrait>(
     db: &C,
     id: i64,
     name: &str,
-) -> Result<Option<minecraft_profile::Model>> {
-    update_name_by_id_with_limit(db, id, name, None).await
-}
-
-pub async fn touch_by_id<C: ConnectionTrait>(
-    db: &C,
-    id: i64,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<minecraft_profile::Model>> {
     let Some(existing) = MinecraftProfile::find_by_id(id)
         .one(db)
@@ -221,14 +285,37 @@ pub async fn touch_by_id<C: ConnectionTrait>(
         return Ok(None);
     };
     let mut active: minecraft_profile::ActiveModel = existing.into();
-    active.updated_at = Set(chrono::Utc::now());
-    let updated = active
-        .update(db)
-        .await
-        .map_aster_err(AsterError::database_operation)?;
+    active.name = Set(name.to_string());
+    active.name_key = Set(name_key(name));
+    active.updated_at = Set(now);
+    // Keep the classified database error kind: callers map name collisions.
+    let updated = active.update(db).await.map_err(AsterError::from)?;
     Ok(Some(updated))
 }
 
+/// Refreshes only a profile's `updated_at`, returning the updated row.
+///
+/// Returns `None` when no profile with that id exists.
+pub async fn touch_by_id<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<minecraft_profile::Model>> {
+    let Some(existing) = MinecraftProfile::find_by_id(id)
+        .one(db)
+        .await
+        .map_aster_err(AsterError::database_operation)?
+    else {
+        return Ok(None);
+    };
+    let mut active: minecraft_profile::ActiveModel = existing.into();
+    active.updated_at = Set(now);
+    // Keep the classified database error kind: callers map name collisions.
+    let updated = active.update(db).await.map_err(AsterError::from)?;
+    Ok(Some(updated))
+}
+
+/// Lists all profiles owned by a user, ordered by id ascending.
 pub async fn list_by_user<C: ConnectionTrait>(
     db: &C,
     user_id: i64,
@@ -241,21 +328,22 @@ pub async fn list_by_user<C: ConnectionTrait>(
         .map_aster_err(AsterError::database_operation)
 }
 
+/// Paginates profiles using a keyset cursor over ascending id with the given filters.
+///
+/// The page carries the filtered total count; its next cursor is the last item's id (absent on
+/// the last page).
 pub async fn list_cursor<C: ConnectionTrait>(
     db: &C,
     filters: MinecraftProfileFilters,
-    limit: u64,
+    limit: PageLimit,
     after_id: Option<i64>,
-) -> Result<CursorSlice<minecraft_profile::Model>> {
+) -> Result<CursorPage<minecraft_profile::Model, IdCursor>> {
     let base = apply_filters(MinecraftProfile::find(), &filters);
     let total = base
         .clone()
         .count(db)
         .await
         .map_aster_err(AsterError::database_operation)?;
-    if total == 0 || limit == 0 {
-        return Ok(CursorSlice::empty(total));
-    }
 
     let mut query = base;
     if let Some(after_id) = after_id {
@@ -264,11 +352,13 @@ pub async fn list_cursor<C: ConnectionTrait>(
 
     let items = query
         .order_by_asc(minecraft_profile::Column::Id)
-        .limit(limit.saturating_add(1))
+        .limit(limit.overfetch())
         .all(db)
         .await
         .map_aster_err(AsterError::database_operation)?;
-    Ok(CursorSlice::from_overfetch(items, total, limit)?)
+    Ok(CursorPage::from_overfetch(items, total, limit, |profile| {
+        IdCursor { id: profile.id }
+    }))
 }
 
 fn apply_filters(
@@ -284,8 +374,10 @@ fn apply_filters(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        query = query
-            .filter(minecraft_profile::Column::NormalizedName.eq(normalize_profile_name(name)));
+        query = query.filter(match wanted_player_name(name) {
+            Some(wanted) => minecraft_profile::Column::NameKey.eq(wanted.key()),
+            None => Expr::value(false),
+        });
     }
     if let Some(uuid) = filters
         .uuid
@@ -310,23 +402,62 @@ fn apply_filters(
     query
 }
 
+/// Batch-loads profiles by name, ignoring letter case, ordered by id ascending.
+///
+/// Without a valid player name among `names` it returns an empty list without querying; names
+/// without a profile are simply absent from the result.
 pub async fn list_by_names<C: ConnectionTrait>(
     db: &C,
     names: &[String],
 ) -> Result<Vec<minecraft_profile::Model>> {
-    if names.is_empty() {
+    let wanted: Vec<FoldedName> = names
+        .iter()
+        .filter_map(|name| wanted_player_name(name))
+        .collect();
+    if wanted.is_empty() {
         return Ok(Vec::new());
     }
 
-    let normalized_names = names
-        .iter()
-        .map(|name| normalize_profile_name(name))
-        .collect::<Vec<_>>();
-
-    MinecraftProfile::find()
-        .filter(minecraft_profile::Column::NormalizedName.is_in(normalized_names))
+    let profiles = MinecraftProfile::find()
+        .filter(minecraft_profile::Column::NameKey.is_in(wanted.iter().map(FoldedName::key)))
         .order_by_asc(minecraft_profile::Column::Id)
         .all(db)
         .await
-        .map_aster_err(AsterError::database_operation)
+        .map_aster_err(AsterError::database_operation)?;
+    Ok(profiles
+        .into_iter()
+        .filter(|profile| wanted.contains(&FoldedName::new(&profile.name)))
+        .collect())
+}
+
+/// Counts Minecraft profiles per user in one grouped query.
+///
+/// Returns a map keyed by user id; users in `user_ids` without profiles are absent from the
+/// map, and an empty slice returns an empty map without querying.
+pub async fn count_by_user_ids<C: ConnectionTrait>(
+    db: &C,
+    user_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, u64>> {
+    if user_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+
+    let rows = MinecraftProfile::find()
+        .select_only()
+        .column(minecraft_profile::Column::UserId)
+        .column_as(minecraft_profile::Column::Id.count(), "profile_count")
+        .filter(minecraft_profile::Column::UserId.is_in(user_ids.iter().copied()))
+        .group_by(minecraft_profile::Column::UserId)
+        .into_tuple::<(i64, i64)>()
+        .all(db)
+        .await
+        .map_aster_err(AsterError::database_operation)?;
+
+    rows.into_iter()
+        .map(|(user_id, count)| {
+            aster_forge_utils::numbers::i64_to_u64(count, "profile count")
+                .map_err(AsterError::from)
+                .map(|count| (user_id, count))
+        })
+        .collect()
 }

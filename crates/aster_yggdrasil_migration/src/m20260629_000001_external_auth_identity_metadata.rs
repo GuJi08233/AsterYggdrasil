@@ -1,5 +1,10 @@
 //! Add metadata column to external_auth_identities for provider-specific data.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "historical fork migration whose DDL is frozen as shipped"
+)]
+
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]

@@ -1,405 +1,242 @@
-//! Runtime-editable system configuration cache.
+//! The runtime configuration: the cache of the stored system settings and the values derived
+//! from them.
+//!
+//! One read path: a setting is read with its typed key from [`RuntimeConfig::values`]
+//! (`KEY.read(runtime_config.values())`), and a value several handlers read on every request is
+//! a derived value built from those reads ([`DerivedConfig`]), which follows every change of the
+//! cache and keeps its last good value while a stored value is refused. One reload path: the
+//! reload subscription loads the stored rows into [`RuntimeConfig::values`]
+//! (`replace`/`apply`/`remove` on the cache); the derived values follow by themselves.
 
 use std::sync::Arc;
 
-use aster_forge_auth::{JwtPolicy, JwtSigner, JwtVerifier, PasswordHashRuntime};
-use aster_forge_config::{SyncConfigSnapshot, SyncRuntimeConfig};
-use parking_lot::RwLock;
-use sea_orm::ConnectionTrait;
+use aster_forge_config::system::{
+    ConfigReadError, ConfigSource, DerivedConfig, Loaded, SyncConfigSnapshot, SyncRuntimeConfig,
+    SystemConfigEntry,
+};
+use aster_forge_middleware::cors::RuntimeCorsPolicy;
+use aster_forge_utils::avatar::GravatarBaseUrl;
+use aster_forge_utils::url::PublicSiteOrigins;
 
-use crate::config::audit::{self, AuditLogRuntimeSettings};
-use crate::db::repository::system_config_repo;
+use crate::config::audit::AuditLogRuntimeSettings;
+use crate::config::auth_runtime::{
+    RuntimeAuthPolicy, RuntimeCaptchaPolicy, RuntimeEmailCodeLoginPolicy,
+};
+use crate::config::branding::SiteBranding;
+use crate::config::definitions::{CONFIG_REGISTRY, Product};
+use crate::config::local_email_policy::LocalEmailPolicy;
+use crate::config::mail::MailTemplates;
+use crate::config::operations::RuntimeOperationsPolicy;
+use crate::config::site_url::{GRAVATAR_BASE_URL, PUBLIC_SITE_URL};
+use crate::config::texture_library::RuntimeTextureLibraryPolicy;
+use crate::config::texture_preview::RuntimeTexturePreviewPolicy;
+use crate::config::yggdrasil::RuntimeYggdrasilPolicy;
+use crate::config::{cors, mail};
 use crate::errors::{AsterError, Result};
-use aster_forge_db::system_config;
 
+/// Fixed `iss` claim stamped into every JWT issued by this service.
 pub const JWT_ISSUER: &str = "aster_yggdrasil";
+/// Fixed `aud` claim stamped into every JWT issued by this service.
 pub const JWT_AUDIENCE: &str = "aster_yggdrasil";
-const PASSWORD_HASH_MAX_CONCURRENCY: usize = 8;
 
-/// Forge auth runtimes built from the static JWT secret and hot-reloadable TTLs.
-///
-/// TTL changes rebuild the signer/verifier policies on config apply; the secret
-/// is boot-time-only, so rotating it still requires a restart.
-pub struct AuthRuntimes {
-    jwt_key: aster_forge_auth::JwtKey,
-    jwt_signer: JwtSigner,
-    jwt_verifier: JwtVerifier,
-    password_hash_runtime: PasswordHashRuntime,
-    dummy_password_hash: Arc<String>,
-}
+/// The cache of the stored system settings, typed by the product's registry.
+pub type RuntimeValues = SyncRuntimeConfig<Product>;
 
-impl AuthRuntimes {
-    /// Builds the auth runtimes for a JWT secret and TTL snapshot.
-    ///
-    /// # Errors
-    /// Returns an error when the secret or the TTLs are invalid for Forge JWT,
-    /// or when the dummy hash cannot be produced.
-    pub async fn new(
-        jwt_secret: &str,
-        access_ttl_secs: u64,
-        refresh_ttl_secs: u64,
-    ) -> Result<Arc<Self>> {
-        use aster_forge_auth::JwtKey;
-
-        let key = JwtKey::hmac(jwt_secret)
-            .map_err(|error| AsterError::internal_error(format!("jwt key: {error}")))?;
-        let policy = JwtPolicy::new(JWT_ISSUER, JWT_AUDIENCE, access_ttl_secs, refresh_ttl_secs)
-            .map_err(|error| AsterError::internal_error(format!("jwt policy: {error}")))?;
-        let jwt_signer = JwtSigner::with_system_clock(key.clone(), policy.clone());
-        let jwt_verifier = JwtVerifier::with_system_clock(key.clone(), policy);
-        let password_hash_runtime = PasswordHashRuntime::new(PASSWORD_HASH_MAX_CONCURRENCY)
-            .map_err(|error| {
-                AsterError::internal_error(format!("password hash runtime: {error}"))
-            })?;
-        // Burned against unknown identifiers so login timing does not reveal
-        // whether an account exists.
-        let dummy_password = format!("dummy:{}", uuid::Uuid::new_v4());
-        let dummy_password_hash = Arc::new(
-            password_hash_runtime
-                .hash_password(&dummy_password)
-                .await
-                .map_err(|error| {
-                    AsterError::internal_error(format!("dummy password hash: {error}"))
-                })?,
-        );
-        Ok(Arc::new(Self {
-            jwt_key: key,
-            jwt_signer,
-            jwt_verifier,
-            password_hash_runtime,
-            dummy_password_hash,
-        }))
-    }
-
-    fn with_ttls(&self, access_ttl_secs: u64, refresh_ttl_secs: u64) -> Result<Arc<Self>> {
-        let policy = JwtPolicy::new(JWT_ISSUER, JWT_AUDIENCE, access_ttl_secs, refresh_ttl_secs)
-            .map_err(|error| AsterError::internal_error(format!("jwt policy: {error}")))?;
-        let jwt_signer = JwtSigner::with_system_clock(self.jwt_key.clone(), policy.clone());
-        let jwt_verifier = JwtVerifier::with_system_clock(self.jwt_key.clone(), policy);
-        Ok(Arc::new(Self {
-            jwt_key: self.jwt_key.clone(),
-            jwt_signer,
-            jwt_verifier,
-            password_hash_runtime: self.password_hash_runtime.clone(),
-            dummy_password_hash: Arc::clone(&self.dummy_password_hash),
-        }))
-    }
-
-    pub fn jwt_signer(&self) -> &JwtSigner {
-        &self.jwt_signer
-    }
-
-    pub fn jwt_verifier(&self) -> &JwtVerifier {
-        &self.jwt_verifier
-    }
-
-    pub fn password_hash_runtime(&self) -> &PasswordHashRuntime {
-        &self.password_hash_runtime
-    }
-
-    pub fn dummy_password_hash(&self) -> &str {
-        &self.dummy_password_hash
-    }
-}
-
+/// The stored system settings and every value derived from them.
 pub struct RuntimeConfig {
-    snapshot: SyncRuntimeConfig<system_config::Model>,
-    audit_log_settings: RwLock<AuditLogRuntimeSettings>,
-    auth_runtimes: RwLock<Option<Arc<AuthRuntimes>>>,
+    values: Arc<RuntimeValues>,
+    derived: Derived,
+}
+
+/// The values derived from the cache.
+struct Derived {
+    audit_log: DerivedConfig<AuditLogRuntimeSettings>,
+    auth: DerivedConfig<RuntimeAuthPolicy>,
+    email_code_login: DerivedConfig<RuntimeEmailCodeLoginPolicy>,
+    captcha: DerivedConfig<RuntimeCaptchaPolicy>,
+    local_email_policy: DerivedConfig<LocalEmailPolicy>,
+    cors: DerivedConfig<RuntimeCorsPolicy>,
+    mail_settings: DerivedConfig<mail::MailSettings>,
+    mail_templates: DerivedConfig<MailTemplates>,
+    yggdrasil: DerivedConfig<RuntimeYggdrasilPolicy>,
+    texture_library: DerivedConfig<RuntimeTextureLibraryPolicy>,
+    texture_preview: DerivedConfig<RuntimeTexturePreviewPolicy>,
+    branding: DerivedConfig<SiteBranding>,
+    public_site_origins: DerivedConfig<PublicSiteOrigins>,
+    gravatar_base_url: DerivedConfig<GravatarBaseUrl>,
+    operations: DerivedConfig<RuntimeOperationsPolicy>,
 }
 
 impl RuntimeConfig {
-    pub fn new() -> Self {
-        Self {
-            snapshot: SyncRuntimeConfig::new(),
-            audit_log_settings: RwLock::new(AuditLogRuntimeSettings::default()),
-            auth_runtimes: RwLock::new(None),
-        }
-    }
-
-    fn read_jwt_ttls(&self) -> (u64, u64) {
-        use crate::config::auth_runtime::{
-            AUTH_ACCESS_TOKEN_TTL_SECS_KEY, AUTH_REFRESH_TOKEN_TTL_SECS_KEY,
-            DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS, DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS,
-        };
-        let access_ttl_secs = u64::try_from(self.get_i64_or(
-            AUTH_ACCESS_TOKEN_TTL_SECS_KEY,
-            i64::try_from(DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS).unwrap_or(900),
-        ))
-        .ok()
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS);
-        let refresh_ttl_secs = u64::try_from(self.get_i64_or(
-            AUTH_REFRESH_TOKEN_TTL_SECS_KEY,
-            i64::try_from(DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS).unwrap_or(604_800),
-        ))
-        .ok()
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS);
-        (access_ttl_secs, refresh_ttl_secs)
-    }
-
-    fn rebuild_auth_runtimes_for_ttls(&self) {
-        let mut guard = self.auth_runtimes.write();
-        let Some(current) = guard.as_ref() else {
-            return;
-        };
-        let (access_ttl_secs, refresh_ttl_secs) = self.read_jwt_ttls();
-        match current.with_ttls(access_ttl_secs, refresh_ttl_secs) {
-            Ok(updated) => *guard = Some(updated),
-            Err(error) => {
-                tracing::warn!(
-                    access_ttl_secs,
-                    refresh_ttl_secs,
-                    error = %error,
-                    "failed to rebuild auth JWT runtimes after TTL config update"
-                );
-            }
-        }
-    }
-
-    /// Installs the auth runtimes after the runtime snapshot has been loaded,
-    /// reading the TTL values from it.
+    /// The runtime configuration of a starting instance, from the stored rows.
+    ///
+    /// Every stored value of a registered setting is checked as a write would check it (its
+    /// type and its cross-field rules), and every derived value is built: a stored value that
+    /// is refused refuses startup, naming its key and the rule, never the value. A link switch
+    /// stored on without a public site URL starts with an ERROR instead
+    /// ([`crate::config::link_switches`]).
     ///
     /// # Errors
-    /// Returns an error when the JWT secret or TTL snapshot values are invalid.
-    pub async fn install_auth_runtimes(&self, jwt_secret: &str) -> Result<()> {
-        let (access_ttl_secs, refresh_ttl_secs) = self.read_jwt_ttls();
-        *self.auth_runtimes.write() =
-            Some(AuthRuntimes::new(jwt_secret, access_ttl_secs, refresh_ttl_secs).await?);
-        Ok(())
+    /// Returns a config error for the first stored value that is refused.
+    pub fn load_at_startup(rows: Vec<SystemConfigEntry>) -> Result<Self> {
+        let registered: Vec<(String, String)> = rows
+            .iter()
+            .filter(|row| {
+                row.source == ConfigSource::System && CONFIG_REGISTRY.contains_key(&row.key)
+            })
+            .map(|row| (row.key.clone(), row.value.clone()))
+            .collect();
+        let loaded = RuntimeValues::load_at_startup(rows);
+        let derived = Derived::build(&loaded).map_err(AsterError::from)?;
+        let config = Self {
+            values: loaded.into_config(),
+            derived,
+        };
+        for (key, value) in &registered {
+            CONFIG_REGISTRY
+                .normalize_value(&*config.values, key, value)
+                .map_err(|error| {
+                    AsterError::config_error(format!(
+                        "the stored system setting {key} is refused: {error}"
+                    ))
+                })?;
+        }
+        // Not refused: an administrator repairs it on the settings page (`link_switches`).
+        crate::config::link_switches::log_unreachable_links(&*config.values);
+        Ok(config)
     }
 
-    /// Returns the installed Forge auth runtimes.
-    ///
-    /// # Errors
-    /// Returns an error when [`RuntimeConfig::install_auth_runtimes`] has not
-    /// run yet (miswired startup or test fixture).
-    pub fn auth_runtimes(&self) -> Result<Arc<AuthRuntimes>> {
-        self.auth_runtimes.read().clone().ok_or_else(|| {
-            AsterError::internal_error("auth runtimes are not installed in runtime config")
+    /// The cache of the stored settings: read a setting with its typed key
+    /// (`KEY.read(runtime_config.values())`), and load rows into it on a reload.
+    #[must_use]
+    pub fn values(&self) -> &Arc<RuntimeValues> {
+        &self.values
+    }
+
+    /// The audit log switch and the recorded actions.
+    #[must_use]
+    pub fn audit_log(&self) -> Arc<AuditLogRuntimeSettings> {
+        self.derived.audit_log.get()
+    }
+
+    /// The core account switches.
+    #[must_use]
+    pub fn auth(&self) -> Arc<RuntimeAuthPolicy> {
+        self.derived.auth.get()
+    }
+
+    /// The email-code sign-in settings.
+    #[must_use]
+    pub fn email_code_login(&self) -> Arc<RuntimeEmailCodeLoginPolicy> {
+        self.derived.email_code_login.get()
+    }
+
+    /// The CAPTCHA settings.
+    #[must_use]
+    pub fn captcha(&self) -> Arc<RuntimeCaptchaPolicy> {
+        self.derived.captcha.get()
+    }
+
+    /// The local account email allowlist and blocklist.
+    #[must_use]
+    pub fn local_email_policy(&self) -> Arc<LocalEmailPolicy> {
+        self.derived.local_email_policy.get()
+    }
+
+    /// The CORS policy, as Forge's CORS middleware takes it.
+    #[must_use]
+    pub fn cors_policy(&self) -> Arc<RuntimeCorsPolicy> {
+        self.derived.cors.get()
+    }
+
+    /// The SMTP settings, the password sealed.
+    #[must_use]
+    pub fn mail_settings(&self) -> Arc<mail::MailSettings> {
+        self.derived.mail_settings.get()
+    }
+
+    /// The mail templates' subjects and bodies.
+    #[must_use]
+    pub fn mail_templates(&self) -> Arc<MailTemplates> {
+        self.derived.mail_templates.get()
+    }
+
+    /// The Yggdrasil protocol policy.
+    #[must_use]
+    pub fn yggdrasil(&self) -> Arc<RuntimeYggdrasilPolicy> {
+        self.derived.yggdrasil.get()
+    }
+
+    /// The public texture library policy.
+    #[must_use]
+    pub fn texture_library(&self) -> Arc<RuntimeTextureLibraryPolicy> {
+        self.derived.texture_library.get()
+    }
+
+    /// The texture preview rendering policy.
+    #[must_use]
+    pub fn texture_preview(&self) -> Arc<RuntimeTexturePreviewPolicy> {
+        self.derived.texture_preview.get()
+    }
+
+    /// The branding, with the defaults in place of empty values.
+    #[must_use]
+    pub fn branding(&self) -> Arc<SiteBranding> {
+        self.derived.branding.get()
+    }
+
+    /// The public site origins (`public_site_url`), in order.
+    #[must_use]
+    pub fn public_site_origins(&self) -> Arc<PublicSiteOrigins> {
+        self.derived.public_site_origins.get()
+    }
+
+    /// The Gravatar base URL.
+    #[must_use]
+    pub fn gravatar_base_url(&self) -> Arc<GravatarBaseUrl> {
+        self.derived.gravatar_base_url.get()
+    }
+
+    /// The background work settings.
+    #[must_use]
+    pub fn operations(&self) -> Arc<RuntimeOperationsPolicy> {
+        self.derived.operations.get()
+    }
+}
+
+impl Derived {
+    fn build(loaded: &Loaded<Product>) -> std::result::Result<Self, ConfigReadError> {
+        Ok(Self {
+            audit_log: DerivedConfig::new(loaded, AuditLogRuntimeSettings::build)?,
+            auth: DerivedConfig::new(loaded, RuntimeAuthPolicy::build)?,
+            email_code_login: DerivedConfig::new(loaded, RuntimeEmailCodeLoginPolicy::build)?,
+            captcha: DerivedConfig::new(loaded, RuntimeCaptchaPolicy::build)?,
+            local_email_policy: DerivedConfig::new(loaded, LocalEmailPolicy::build)?,
+            cors: DerivedConfig::new(loaded, cors::build_cors_policy)?,
+            mail_settings: DerivedConfig::new(loaded, mail::build_mail_settings)?,
+            mail_templates: DerivedConfig::new(loaded, MailTemplates::build)?,
+            yggdrasil: DerivedConfig::new(loaded, RuntimeYggdrasilPolicy::build)?,
+            texture_library: DerivedConfig::new(loaded, RuntimeTextureLibraryPolicy::build)?,
+            texture_preview: DerivedConfig::new(loaded, RuntimeTexturePreviewPolicy::build)?,
+            branding: DerivedConfig::new(loaded, SiteBranding::build)?,
+            public_site_origins: DerivedConfig::new(loaded, public_site_origins)?,
+            gravatar_base_url: DerivedConfig::new(loaded, gravatar_base_url)?,
+            operations: DerivedConfig::new(loaded, RuntimeOperationsPolicy::build)?,
         })
     }
-
-    pub fn jwt_signer(&self) -> Result<Arc<AuthRuntimes>> {
-        self.auth_runtimes()
-    }
-
-    pub async fn reload<C: ConnectionTrait>(&self, db: &C) -> Result<()> {
-        let configs = system_config_repo::find_all(db).await?;
-        let next_snapshot = SyncConfigSnapshot::from_configs(configs.clone());
-        let audit_log_settings = build_audit_log_settings(&next_snapshot);
-        self.snapshot.replace(configs);
-        *self.audit_log_settings.write() = audit_log_settings;
-        self.rebuild_auth_runtimes_for_ttls();
-        Ok(())
-    }
-
-    pub fn get_model(&self, key: &str) -> Option<system_config::Model> {
-        self.snapshot.get_model(key)
-    }
-
-    pub fn get(&self, key: &str) -> Option<String> {
-        self.snapshot.get(key)
-    }
-
-    pub fn get_bool(&self, key: &str) -> Option<bool> {
-        self.snapshot.get_bool(key)
-    }
-
-    pub fn get_i64(&self, key: &str) -> Option<i64> {
-        self.snapshot.get_i64(key)
-    }
-
-    pub fn get_u64(&self, key: &str) -> Option<u64> {
-        self.snapshot.get_u64(key)
-    }
-
-    pub fn get_string_or(&self, key: &str, default: &str) -> String {
-        self.snapshot.get_string_or(key, default)
-    }
-
-    pub fn get_bool_or(&self, key: &str, default: bool) -> bool {
-        self.snapshot.get_bool_or(key, default)
-    }
-
-    pub fn should_record_audit_action(
-        &self,
-        action: aster_yggdrasil_model::types::audit::AuditAction,
-    ) -> bool {
-        self.audit_log_settings.read().should_record(action)
-    }
-
-    pub fn get_i64_or(&self, key: &str, default: i64) -> i64 {
-        self.snapshot.get_i64_or(key, default)
-    }
-
-    pub fn get_u64_or(&self, key: &str, default: u64) -> u64 {
-        self.snapshot.get_u64_or(key, default)
-    }
-
-    pub fn apply(&self, config: system_config::Model) {
-        let is_audit_runtime_key = audit::is_audit_runtime_key(&config.key);
-        let is_jwt_ttl_key = is_jwt_ttl_runtime_key(&config.key);
-        let changed = self.snapshot.apply(config).is_some();
-        if changed && is_audit_runtime_key {
-            *self.audit_log_settings.write() = build_audit_log_settings(&self.snapshot.snapshot());
-        }
-        if changed && is_jwt_ttl_key {
-            self.rebuild_auth_runtimes_for_ttls();
-        }
-    }
-
-    pub fn remove(&self, key: &str) {
-        let removed = self.snapshot.remove(key).is_some();
-        if removed && audit::is_audit_runtime_key(key) {
-            *self.audit_log_settings.write() = build_audit_log_settings(&self.snapshot.snapshot());
-        }
-        if removed && is_jwt_ttl_runtime_key(key) {
-            self.rebuild_auth_runtimes_for_ttls();
-        }
-    }
 }
 
-fn is_jwt_ttl_runtime_key(key: &str) -> bool {
-    matches!(
-        key,
-        crate::config::auth_runtime::AUTH_ACCESS_TOKEN_TTL_SECS_KEY
-            | crate::config::auth_runtime::AUTH_REFRESH_TOKEN_TTL_SECS_KEY
-    )
+fn public_site_origins(
+    values: &SyncConfigSnapshot<Product>,
+) -> std::result::Result<PublicSiteOrigins, ConfigReadError> {
+    PUBLIC_SITE_URL.read(values)
 }
 
-impl Default for RuntimeConfig {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn build_audit_log_settings(
-    snapshot: &SyncConfigSnapshot<system_config::Model>,
-) -> AuditLogRuntimeSettings {
-    let enabled = snapshot.get(audit::AUDIT_LOG_ENABLED_KEY);
-    let actions = snapshot.get(audit::AUDIT_LOG_RECORDED_ACTIONS_KEY);
-    AuditLogRuntimeSettings::from_raw_values(enabled, actions)
+fn gravatar_base_url(
+    values: &SyncConfigSnapshot<Product>,
+) -> std::result::Result<GravatarBaseUrl, ConfigReadError> {
+    GRAVATAR_BASE_URL.read(values)
 }
 
 #[cfg(test)]
-mod tests {
-    use chrono::Utc;
-
-    use super::RuntimeConfig;
-    use crate::config::DatabaseConfig;
-    use crate::config::audit;
-    use crate::config::definitions::{
-        AUTH_ACCESS_TOKEN_TTL_SECS_KEY, AUTH_COOKIE_SECURE_KEY, BRANDING_TITLE_KEY,
-        CONFIG_CATEGORY_SITE_BRANDING,
-    };
-    use crate::db;
-    use crate::db::repository::system_config_repo;
-    use aster_forge_config::{ConfigSource, ConfigValueType};
-    use aster_forge_db::system_config;
-    use aster_yggdrasil_model::types::audit::AuditAction;
-    async fn setup_db() -> sea_orm::DatabaseConnection {
-        let db = db::connect_with_metrics(
-            &DatabaseConfig {
-                url: "sqlite::memory:".into(),
-                pool_size: 1,
-                retry_count: 0,
-            },
-            aster_forge_metrics::NoopMetrics::arc(),
-        )
-        .await
-        .unwrap();
-        aster_yggdrasil_migration::Migrator::up(&db, None)
-            .await
-            .unwrap();
-        system_config_repo::ensure_defaults(&db).await.unwrap();
-        db
-    }
-
-    fn model(key: &str, value: &str, requires_restart: bool) -> system_config::Model {
-        system_config::Model {
-            id: 1,
-            key: key.to_string(),
-            value: value.to_string(),
-            value_type: ConfigValueType::String,
-            requires_restart,
-            is_sensitive: false,
-            source: ConfigSource::System,
-            visibility: aster_forge_config::ConfigVisibility::Private,
-            namespace: String::new(),
-            category: CONFIG_CATEGORY_SITE_BRANDING.to_string(),
-            description: "test".to_string(),
-            updated_at: Utc::now(),
-            updated_by: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn reload_loads_defaults_and_remove_hides_values() {
-        let db = setup_db().await;
-        let runtime_config = RuntimeConfig::new();
-
-        runtime_config.reload(&db).await.unwrap();
-        assert_eq!(runtime_config.get_bool(AUTH_COOKIE_SECURE_KEY), Some(true));
-        assert_eq!(
-            runtime_config.get_i64(AUTH_ACCESS_TOKEN_TTL_SECS_KEY),
-            Some(900)
-        );
-
-        runtime_config.remove(AUTH_COOKIE_SECURE_KEY);
-        assert_eq!(runtime_config.get(AUTH_COOKIE_SECURE_KEY), None);
-    }
-
-    #[tokio::test]
-    async fn apply_updates_existing_runtime_values() {
-        let db = setup_db().await;
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.reload(&db).await.unwrap();
-
-        let mut updated = system_config_repo::find_by_key(&db, BRANDING_TITLE_KEY)
-            .await
-            .unwrap()
-            .unwrap();
-        updated.value = "Custom Foundation".to_string();
-
-        runtime_config.apply(updated);
-
-        assert_eq!(
-            runtime_config.get(BRANDING_TITLE_KEY).as_deref(),
-            Some("Custom Foundation")
-        );
-    }
-
-    #[tokio::test]
-    async fn reload_and_apply_keep_precompiled_audit_scope_current() {
-        let db = setup_db().await;
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.reload(&db).await.unwrap();
-
-        assert!(runtime_config.should_record_audit_action(AuditAction::ConfigUpdate));
-
-        runtime_config.apply(model(
-            audit::AUDIT_LOG_RECORDED_ACTIONS_KEY,
-            r#"["user_login"]"#,
-            false,
-        ));
-        assert!(runtime_config.should_record_audit_action(AuditAction::UserLogin));
-        assert!(!runtime_config.should_record_audit_action(AuditAction::ConfigUpdate));
-
-        runtime_config.apply(model(audit::AUDIT_LOG_ENABLED_KEY, "false", false));
-        assert!(!runtime_config.should_record_audit_action(AuditAction::UserLogin));
-    }
-
-    #[tokio::test]
-    async fn apply_keeps_existing_value_when_config_requires_restart() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(model("test.requires_restart", "old", false));
-        runtime_config.apply(model("test.requires_restart", "new", true));
-
-        assert_eq!(
-            runtime_config.get("test.requires_restart").as_deref(),
-            Some("old")
-        );
-    }
-}
+mod tests;

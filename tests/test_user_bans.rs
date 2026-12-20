@@ -1,15 +1,20 @@
 //! Integration tests for user capability bans.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Test-only code: fixture counters and sizes use literal constants far below any bound; assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
 
 #[macro_use]
 mod common;
 
 use actix_web::{http::StatusCode, test};
-use chrono::{Duration, Utc};
+use chrono::Duration;
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 use serde_json::{Value, json};
 
-use aster_yggdrasil::entities::{audit_log, user_ban, user_ban_event};
-use aster_yggdrasil::services::audit_service;
+use aster_yggdrasil::entities::{user_ban, user_ban_event};
+use aster_yggdrasil::services::ops::audit;
 
 async fn create_operator_user<S, B>(
     app: &S,
@@ -26,7 +31,7 @@ where
         >,
     B: actix_web::body::MessageBody,
 {
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri("/api/v1/admin/users")
         .insert_header(common::bearer_header(admin_access))
         .set_json(json!({
@@ -59,7 +64,7 @@ where
         >,
     B: actix_web::body::MessageBody,
 {
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/users/{user_id}/bans"))
         .insert_header(common::bearer_header(access))
         .set_json(json!({
@@ -91,7 +96,7 @@ where
         >,
     B: actix_web::body::MessageBody,
 {
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/users/{user_id}/bans"))
         .insert_header(common::bearer_header(access))
         .set_json(json!({
@@ -115,7 +120,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
         &admin_access,
         "banop",
         "banop@example.com",
-        &["users"],
+        &["com.astercosm.yggdrasil.permission.admin.users"],
     )
     .await;
     let texture_operator_access = create_operator_user(
@@ -123,7 +128,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
         &admin_access,
         "bantextureop",
         "bantextureop@example.com",
-        &["texture_library"],
+        &["com.astercosm.yggdrasil.permission.admin.texture_library"],
     )
     .await;
     let target_user_id = admin_create_user!(
@@ -134,38 +139,28 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
         "password1234"
     );
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
         .to_request();
-    let error = test::try_call_service(&app, req)
-        .await
-        .expect_err("missing token should be rejected");
-    assert_eq!(
-        error.as_response_error().status_code(),
-        StatusCode::UNAUTHORIZED
-    );
+    let (status, _) = crate::common::request::answer(&app, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
         .insert_header(common::bearer_header(&texture_operator_access))
         .set_json(json!({
-            "scopes": ["texture_upload"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"],
             "reason": "wrong operator scope"
         }))
         .to_request();
-    let error = test::try_call_service(&app, req)
-        .await
-        .expect_err("operator without users scope should be rejected");
-    assert_eq!(
-        error.as_response_error().status_code(),
-        StatusCode::FORBIDDEN
-    );
+    let (status, _) = crate::common::request::answer(&app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     let create_body = create_user_ban(
         &app,
         &users_operator_access,
         target_user_id,
-        "texture_upload",
+        "com.astercosm.yggdrasil.capability.texture.upload",
         "  repeated invalid uploads  ",
         None,
         None,
@@ -173,7 +168,10 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     .await;
     let ban_id = create_body["data"]["id"].as_i64().unwrap();
     assert_eq!(create_body["data"]["user_id"], target_user_id);
-    assert_eq!(create_body["data"]["scopes"], json!(["texture_upload"]));
+    assert_eq!(
+        create_body["data"]["scopes"],
+        json!(["com.astercosm.yggdrasil.capability.texture.upload"])
+    );
     assert_eq!(create_body["data"]["reason"], "repeated invalid uploads");
     assert_eq!(create_body["data"]["effective"], true);
     assert_eq!(create_body["data"]["effective_status"], "active");
@@ -183,11 +181,11 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     );
     assert_eq!(create_body["data"]["admin_note"], "internal note");
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
         .insert_header(common::bearer_header(&users_operator_access))
         .set_json(json!({
-            "scopes": ["texture_upload"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"],
             "reason": "duplicate active scope"
         }))
         .to_request();
@@ -196,13 +194,21 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     let duplicate_body: Value = test::read_body_json(resp).await;
     assert_eq!(duplicate_body["code"], "user_ban.already_active");
 
-    let future_starts = (Utc::now() + Duration::hours(2)).to_rfc3339();
-    let future_expires = (Utc::now() + Duration::hours(3)).to_rfc3339();
+    let future_starts = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        + Duration::hours(2))
+    .to_rfc3339();
+    let future_expires = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        + Duration::hours(3))
+    .to_rfc3339();
     let future_body = create_user_ban(
         &app,
         &users_operator_access,
         target_user_id,
-        "yggdrasil_join",
+        "com.astercosm.yggdrasil.capability.yggdrasil.join",
         "future moderation window",
         Some(future_starts),
         Some(future_expires),
@@ -213,7 +219,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     assert_eq!(future_body["data"]["effective"], false);
     assert_eq!(future_body["data"]["effective_status"], "expired");
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!(
             "/api/v1/admin/user-bans?user_id={target_user_id}&limit=1"
         ))
@@ -228,7 +234,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
         .as_object()
         .expect("first page should have next cursor");
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!(
             "/api/v1/admin/user-bans?user_id={target_user_id}&limit=10&after_created_at={}&after_id={}",
             urlencoding::encode(next_cursor["value"].as_str().unwrap()),
@@ -241,7 +247,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     let second_page: Value = test::read_body_json(resp).await;
     assert_eq!(second_page["data"]["items"].as_array().unwrap().len(), 1);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!(
             "/api/v1/admin/user-bans?user_id={target_user_id}&effective_only=true"
         ))
@@ -253,12 +259,16 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     assert_eq!(effective_page["data"]["total"], 1);
     assert_eq!(effective_page["data"]["items"][0]["id"], ban_id);
 
-    let update_expires = (Utc::now() + Duration::days(7)).to_rfc3339();
-    let req = test::TestRequest::patch()
+    let update_expires = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        + Duration::days(7))
+    .to_rfc3339();
+    let req = crate::common::request::patch()
         .uri(&format!("/api/v1/admin/user-bans/{ban_id}"))
         .insert_header(common::bearer_header(&users_operator_access))
         .set_json(json!({
-            "scopes": ["minecraft_profile_manage"],
+            "scopes": ["com.astercosm.yggdrasil.capability.profile.manage"],
             "reason": "profile abuse",
             "public_reason": null,
             "admin_note": "updated note",
@@ -270,14 +280,14 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     let update_body: Value = test::read_body_json(resp).await;
     assert_eq!(
         update_body["data"]["scopes"],
-        json!(["minecraft_profile_manage"])
+        json!(["com.astercosm.yggdrasil.capability.profile.manage"])
     );
     assert_eq!(update_body["data"]["reason"], "profile abuse");
     assert_eq!(update_body["data"]["public_reason"], Value::Null);
     assert_eq!(update_body["data"]["admin_note"], "updated note");
     assert!(update_body["data"]["expires_at"].is_string());
 
-    let req = test::TestRequest::patch()
+    let req = crate::common::request::patch()
         .uri(&format!("/api/v1/admin/user-bans/{future_ban_id}"))
         .insert_header(common::bearer_header(&users_operator_access))
         .set_json(json!({
@@ -289,7 +299,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     let inactive_update_body: Value = test::read_body_json(resp).await;
     assert_eq!(inactive_update_body["code"], "user_ban.not_active");
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!("/api/v1/admin/user-bans/{ban_id}"))
         .insert_header(common::bearer_header(&users_operator_access))
         .to_request();
@@ -298,7 +308,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     let detail_body: Value = test::read_body_json(resp).await;
     assert_eq!(detail_body["data"]["id"], ban_id);
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/user-bans/{ban_id}/revoke"))
         .insert_header(common::bearer_header(&users_operator_access))
         .set_json(json!({ "revoke_note": "appeal accepted" }))
@@ -310,7 +320,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     assert_eq!(revoked_body["data"]["effective"], false);
     assert_eq!(revoked_body["data"]["revoke_note"], "appeal accepted");
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/user-bans/{ban_id}/revoke"))
         .insert_header(common::bearer_header(&users_operator_access))
         .set_json(json!({ "revoke_note": "second revoke" }))
@@ -324,7 +334,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
         &app,
         &users_operator_access,
         target_user_id,
-        "minecraft_profile_manage",
+        "com.astercosm.yggdrasil.capability.profile.manage",
         "replacement after revoke",
         None,
         None,
@@ -332,7 +342,7 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     .await;
     assert_eq!(replacement_body["data"]["effective"], true);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!("/api/v1/admin/user-bans/{ban_id}/events"))
         .insert_header(common::bearer_header(&users_operator_access))
         .to_request();
@@ -344,10 +354,13 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
     assert_eq!(events[0]["event_type"], "revoked");
     assert_eq!(events[0]["note"], "appeal accepted");
     assert_eq!(events[1]["event_type"], "updated");
-    assert_eq!(events[1]["previous_scopes"], json!(["texture_upload"]));
+    assert_eq!(
+        events[1]["previous_scopes"],
+        json!(["com.astercosm.yggdrasil.capability.texture.upload"])
+    );
     assert_eq!(
         events[1]["next_scopes"],
-        json!(["minecraft_profile_manage"])
+        json!(["com.astercosm.yggdrasil.capability.profile.manage"])
     );
     assert_eq!(events[2]["event_type"], "created");
 
@@ -360,16 +373,15 @@ async fn admin_user_ban_flow_lists_updates_revokes_events_and_audit() {
             .expect("audit writer flush should succeed");
     }
     for (action, entity_id) in [
-        (audit_service::AuditAction::AdminCreateUserBan, ban_id),
-        (audit_service::AuditAction::AdminUpdateUserBan, ban_id),
-        (audit_service::AuditAction::AdminRevokeUserBan, ban_id),
+        (audit::AuditAction::AdminCreateUserBan, ban_id),
+        (audit::AuditAction::AdminUpdateUserBan, ban_id),
+        (audit::AuditAction::AdminRevokeUserBan, ban_id),
     ] {
-        let count = audit_log::Entity::find()
-            .filter(audit_log::Column::Action.eq(action))
-            .filter(audit_log::Column::EntityId.eq(entity_id))
-            .count(state.writer_db())
+        let count = common::audit_entries(&state, action)
             .await
-            .unwrap();
+            .iter()
+            .filter(|entry| entry.entity_id == Some(entity_id))
+            .count();
         assert_eq!(count, 1, "{action:?} audit should be written once");
     }
 }
@@ -392,10 +404,10 @@ async fn user_ban_record_supports_multiple_scopes_and_rejects_overlap() {
         &admin_access,
         target_user_id,
         &[
-            "texture_upload",
-            "yggdrasil_access",
-            "texture_upload",
-            "minecraft_profile_manage",
+            "com.astercosm.yggdrasil.capability.texture.upload",
+            "com.astercosm.yggdrasil.capability.yggdrasil.access",
+            "com.astercosm.yggdrasil.capability.texture.upload",
+            "com.astercosm.yggdrasil.capability.profile.manage",
         ],
         "multi capability restriction",
     )
@@ -404,18 +416,18 @@ async fn user_ban_record_supports_multiple_scopes_and_rejects_overlap() {
     assert_eq!(
         create_body["data"]["scopes"],
         json!([
-            "yggdrasil_access",
-            "minecraft_profile_manage",
-            "texture_upload"
+            "com.astercosm.yggdrasil.capability.profile.manage",
+            "com.astercosm.yggdrasil.capability.texture.upload",
+            "com.astercosm.yggdrasil.capability.yggdrasil.access"
         ])
     );
 
     for scope in [
-        "texture_upload",
-        "yggdrasil_access",
-        "minecraft_profile_manage",
+        "com.astercosm.yggdrasil.capability.texture.upload",
+        "com.astercosm.yggdrasil.capability.yggdrasil.access",
+        "com.astercosm.yggdrasil.capability.profile.manage",
     ] {
-        let req = test::TestRequest::get()
+        let req = crate::common::request::get()
             .uri(&format!(
                 "/api/v1/admin/user-bans?user_id={target_user_id}&scope={scope}&effective_only=true"
             ))
@@ -428,9 +440,9 @@ async fn user_ban_record_supports_multiple_scopes_and_rejects_overlap() {
         assert_eq!(body["data"]["items"][0]["id"], ban_id);
     }
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!(
-            "/api/v1/admin/user-bans?user_id={target_user_id}&scope=texture_library_interact&effective_only=true"
+            "/api/v1/admin/user-bans?user_id={target_user_id}&scope=com.astercosm.yggdrasil.capability.texture_library.interact&effective_only=true"
         ))
         .insert_header(common::bearer_header(&admin_access))
         .to_request();
@@ -440,10 +452,13 @@ async fn user_ban_record_supports_multiple_scopes_and_rejects_overlap() {
     assert_eq!(unmatched_body["data"]["total"], 0);
 
     for scopes in [
-        json!(["texture_upload"]),
-        json!(["texture_library_interact", "minecraft_profile_manage"]),
+        json!(["com.astercosm.yggdrasil.capability.texture.upload"]),
+        json!([
+            "com.astercosm.yggdrasil.capability.texture_library.interact",
+            "com.astercosm.yggdrasil.capability.profile.manage"
+        ]),
     ] {
-        let req = test::TestRequest::post()
+        let req = crate::common::request::post()
             .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
             .insert_header(common::bearer_header(&admin_access))
             .set_json(json!({
@@ -457,11 +472,11 @@ async fn user_ban_record_supports_multiple_scopes_and_rejects_overlap() {
         assert_eq!(body["code"], "user_ban.already_active");
     }
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
         .insert_header(common::bearer_header(&admin_access))
         .set_json(json!({
-            "scopes": ["texture_library_interact"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture_library.interact"],
             "reason": "non-overlapping restriction",
         }))
         .to_request();
@@ -470,10 +485,10 @@ async fn user_ban_record_supports_multiple_scopes_and_rejects_overlap() {
     let non_overlapping_body: Value = test::read_body_json(resp).await;
     assert_eq!(
         non_overlapping_body["data"]["scopes"],
-        json!(["texture_library_interact"])
+        json!(["com.astercosm.yggdrasil.capability.texture_library.interact"])
     );
 
-    let req = test::TestRequest::patch()
+    let req = crate::common::request::patch()
         .uri(&format!("/api/v1/admin/user-bans/{ban_id}"))
         .insert_header(common::bearer_header(&admin_access))
         .set_json(json!({
@@ -498,9 +513,9 @@ async fn user_ban_record_supports_multiple_scopes_and_rejects_overlap() {
     assert_eq!(
         events[0].next_scopes.as_ref().unwrap().as_vec().unwrap(),
         vec![
-            aster_yggdrasil::types::user::UserBanScope::YggdrasilAccess,
-            aster_yggdrasil::types::user::UserBanScope::MinecraftProfileManage,
-            aster_yggdrasil::types::user::UserBanScope::TextureUpload,
+            aster_yggdrasil::types::permission::capability::profile::MANAGE,
+            aster_yggdrasil::types::permission::capability::texture::UPLOAD,
+            aster_yggdrasil::types::permission::capability::yggdrasil::ACCESS,
         ]
     );
 }
@@ -518,11 +533,11 @@ async fn user_ban_admin_api_rejects_invalid_edges_without_writing_events() {
         "password1234"
     );
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri("/api/v1/admin/users/999999/bans")
         .insert_header(common::bearer_header(&admin_access))
         .set_json(json!({
-            "scopes": ["texture_upload"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"],
             "reason": "missing user"
         }))
         .to_request();
@@ -530,25 +545,25 @@ async fn user_ban_admin_api_rejects_invalid_edges_without_writing_events() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
     for payload in [
-        json!({ "scopes": ["texture_upload"], "reason": "" }),
-        json!({ "scopes": ["texture_upload"], "reason": "   " }),
+        json!({ "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"], "reason": "" }),
+        json!({ "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"], "reason": "   " }),
         json!({ "scopes": [], "reason": "valid" }),
         json!({
-            "scopes": ["texture_upload"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"],
             "reason": "x".repeat(129)
         }),
         json!({
-            "scopes": ["texture_upload"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"],
             "reason": "valid",
             "public_reason": "x".repeat(1001)
         }),
         json!({
-            "scopes": ["texture_upload"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"],
             "reason": "valid",
             "admin_note": "x".repeat(1001)
         }),
     ] {
-        let req = test::TestRequest::post()
+        let req = crate::common::request::post()
             .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
             .insert_header(common::bearer_header(&admin_access))
             .set_json(payload)
@@ -564,13 +579,21 @@ async fn user_ban_admin_api_rejects_invalid_edges_without_writing_events() {
         );
     }
 
-    let starts_at = (Utc::now() + Duration::hours(1)).to_rfc3339();
-    let expires_at = (Utc::now() + Duration::minutes(30)).to_rfc3339();
-    let req = test::TestRequest::post()
+    let starts_at = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        + Duration::hours(1))
+    .to_rfc3339();
+    let expires_at = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        + Duration::minutes(30))
+    .to_rfc3339();
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
         .insert_header(common::bearer_header(&admin_access))
         .set_json(json!({
-            "scopes": ["texture_upload"],
+            "scopes": ["com.astercosm.yggdrasil.capability.texture.upload"],
             "reason": "bad range",
             "starts_at": starts_at,
             "expires_at": expires_at
@@ -581,13 +604,21 @@ async fn user_ban_admin_api_rejects_invalid_edges_without_writing_events() {
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(body["code"], "user_ban.duration_invalid");
 
-    let expired_start = (Utc::now() - Duration::hours(2)).to_rfc3339();
-    let expired_end = (Utc::now() - Duration::hours(1)).to_rfc3339();
+    let expired_start = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        - Duration::hours(2))
+    .to_rfc3339();
+    let expired_end = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        - Duration::hours(1))
+    .to_rfc3339();
     let expired_body = create_user_ban(
         &app,
         &admin_access,
         target_user_id,
-        "texture_upload",
+        "com.astercosm.yggdrasil.capability.texture.upload",
         "already expired",
         Some(expired_start),
         Some(expired_end),
@@ -598,7 +629,7 @@ async fn user_ban_admin_api_rejects_invalid_edges_without_writing_events() {
     assert_eq!(expired_body["data"]["effective"], false);
     assert_eq!(expired_body["data"]["effective_status"], "expired");
 
-    let req = test::TestRequest::patch()
+    let req = crate::common::request::patch()
         .uri(&format!("/api/v1/admin/user-bans/{expired_ban_id}"))
         .insert_header(common::bearer_header(&admin_access))
         .set_json(json!({ "reason": "late update" }))
@@ -608,7 +639,7 @@ async fn user_ban_admin_api_rejects_invalid_edges_without_writing_events() {
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(body["code"], "user_ban.not_active");
 
-    let req = test::TestRequest::post()
+    let req = crate::common::request::post()
         .uri(&format!("/api/v1/admin/user-bans/{expired_ban_id}/revoke"))
         .insert_header(common::bearer_header(&admin_access))
         .set_json(json!({ "revoke_note": "late revoke" }))
@@ -623,7 +654,7 @@ async fn user_ban_admin_api_rejects_invalid_edges_without_writing_events() {
         "/api/v1/admin/user-bans/999999",
         "/api/v1/admin/user-bans/999999/events",
     ] {
-        let req = test::TestRequest::get()
+        let req = crate::common::request::get()
             .uri(uri)
             .insert_header(common::bearer_header(&admin_access))
             .to_request();
@@ -671,7 +702,7 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
     let target_access = login_user!(app, "selfbanuser", "password1234");
     let other_access = login_user!(app, "otherbanuser", "password1234");
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/bans")
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -681,7 +712,7 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
         &app,
         &admin_access,
         target_user_id,
-        "texture_upload",
+        "com.astercosm.yggdrasil.capability.texture.upload",
         "private moderation reason",
         None,
         None,
@@ -689,13 +720,21 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
     .await;
     let active_ban_id = active_body["data"]["id"].as_i64().unwrap();
 
-    let expired_start = (Utc::now() - Duration::hours(3)).to_rfc3339();
-    let expired_end = (Utc::now() - Duration::hours(2)).to_rfc3339();
+    let expired_start = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        - Duration::hours(3))
+    .to_rfc3339();
+    let expired_end = (aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(aster_forge_db::clock::WaitBound::NoLock)
+        .expect("the system clock should read")
+        - Duration::hours(2))
+    .to_rfc3339();
     let expired_body = create_user_ban(
         &app,
         &admin_access,
         target_user_id,
-        "minecraft_profile_manage",
+        "com.astercosm.yggdrasil.capability.profile.manage",
         "expired restriction",
         Some(expired_start),
         Some(expired_end),
@@ -707,14 +746,14 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
         &app,
         &admin_access,
         other_user_id,
-        "yggdrasil_join",
+        "com.astercosm.yggdrasil.capability.yggdrasil.join",
         "other user restriction",
         None,
         None,
     )
     .await;
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/bans?limit=1")
         .insert_header(common::bearer_header(&target_access))
         .to_request();
@@ -738,7 +777,7 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
     );
 
     let next_cursor = first_page["data"]["next_cursor"].as_object().unwrap();
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri(&format!(
             "/api/v1/account/bans?limit=10&after_created_at={}&after_id={}",
             urlencoding::encode(next_cursor["value"].as_str().unwrap()),
@@ -751,7 +790,7 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
     let second_page: Value = test::read_body_json(resp).await;
     assert_eq!(second_page["data"]["items"].as_array().unwrap().len(), 1);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/bans?effective_only=true")
         .insert_header(common::bearer_header(&target_access))
         .to_request();
@@ -766,8 +805,8 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
         "active"
     );
 
-    let req = test::TestRequest::get()
-        .uri("/api/v1/account/bans?status=active&scope=minecraft_profile_manage")
+    let req = crate::common::request::get()
+        .uri("/api/v1/account/bans?status=active&scope=com.astercosm.yggdrasil.capability.profile.manage")
         .insert_header(common::bearer_header(&target_access))
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -780,7 +819,7 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
         "expired"
     );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/account/bans")
         .insert_header(common::bearer_header(&other_access))
         .to_request();
@@ -790,4 +829,44 @@ async fn account_user_bans_list_only_current_user_and_hide_admin_fields() {
     assert_eq!(other_page["data"]["total"], 1);
     assert_ne!(other_page["data"]["items"][0]["id"], active_ban_id);
     assert_ne!(other_page["data"]["items"][0]["id"], expired_ban_id);
+}
+
+#[actix_web::test]
+async fn user_ban_admin_api_rejects_unregistered_or_non_capability_scopes() {
+    let state = common::setup().await;
+    let app = create_test_app!(state.clone());
+    let admin_access = setup_admin!(app);
+    let target_user_id = admin_create_user!(
+        app,
+        admin_access,
+        "banregscope",
+        "banregscope@example.com",
+        "password1234"
+    );
+
+    for payload in [
+        // Valid syntax, but no plugin registry exists to register it.
+        json!({
+            "scopes": ["com.example.plugin.capability.rendering.export"],
+            "reason": "unregistered capability"
+        }),
+        // Admin-panel areas are grant-scoped and can never be banned.
+        json!({
+            "scopes": ["com.astercosm.yggdrasil.permission.admin.users"],
+            "reason": "admin area as ban scope"
+        }),
+    ] {
+        let req = crate::common::request::post()
+            .uri(&format!("/api/v1/admin/users/{target_user_id}/bans"))
+            .insert_header(common::bearer_header(&admin_access))
+            .set_json(payload)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(
+            body["code"], "permission.not_registered",
+            "unexpected error body: {body}"
+        );
+    }
 }

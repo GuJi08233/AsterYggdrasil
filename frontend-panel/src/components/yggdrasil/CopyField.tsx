@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
+import { useClipboard } from "@/hooks/useClipboard";
 import { cn } from "@/lib/utils";
 
 type CopyFieldProps = {
@@ -20,32 +19,7 @@ export function CopyField({
 	inputClassName,
 }: CopyFieldProps) {
 	const { t } = useTranslation();
-	const [copied, setCopied] = useState(false);
-	const copiedTimerRef = useRef<number | null>(null);
-
-	useEffect(() => {
-		return () => {
-			if (copiedTimerRef.current !== null) {
-				window.clearTimeout(copiedTimerRef.current);
-			}
-		};
-	}, []);
-
-	async function copy() {
-		try {
-			await navigator.clipboard.writeText(value);
-			setCopied(true);
-			if (copiedTimerRef.current !== null) {
-				window.clearTimeout(copiedTimerRef.current);
-			}
-			copiedTimerRef.current = window.setTimeout(() => {
-				setCopied(false);
-				copiedTimerRef.current = null;
-			}, 1200);
-		} catch {
-			toast.error(t("common.copyFailed"));
-		}
-	}
+	const { copied, copy: writeClipboard } = useClipboard();
 
 	return (
 		<div className="grid min-w-0 gap-1.5">
@@ -65,7 +39,7 @@ export function CopyField({
 					size="icon"
 					className="shrink-0"
 					aria-label={t("common.copy", { label })}
-					onClick={() => void copy()}
+					onClick={() => void writeClipboard(value)}
 				>
 					<Icon name={copied ? "Check" : "Copy"} className="size-4" />
 				</Button>

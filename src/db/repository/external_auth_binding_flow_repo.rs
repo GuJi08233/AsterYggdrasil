@@ -9,6 +9,7 @@ use sea_orm::{
 use crate::entities::external_auth_binding_flow::{self, Entity as ExternalAuthBindingFlow};
 use crate::errors::{AsterError, Result};
 
+/// Inserts a new external auth binding flow record.
 pub async fn create<C: ConnectionTrait>(
     db: &C,
     model: external_auth_binding_flow::ActiveModel,
@@ -16,6 +17,7 @@ pub async fn create<C: ConnectionTrait>(
     model.insert(db).await.map_err(AsterError::from)
 }
 
+/// Atomically finds and consumes an active, unexpired binding flow by its `state_hash`.
 pub async fn consume_by_state_hash(
     db: &DatabaseConnection,
     state_hash: &str,
@@ -34,6 +36,7 @@ pub async fn consume_by_state_hash(
     }
 }
 
+/// Finds an unconsumed, unexpired binding flow by its `state_hash`.
 pub async fn find_active_by_state_hash(
     db: &DatabaseConnection,
     state_hash: &str,
@@ -48,6 +51,7 @@ pub async fn find_active_by_state_hash(
         .map_err(AsterError::from)
 }
 
+/// Marks an active, unexpired binding flow as consumed; returns `true` when claimed.
 pub async fn consume_by_id(
     db: &DatabaseConnection,
     id: i64,
@@ -68,6 +72,7 @@ pub async fn consume_by_id(
     Ok(result.rows_affected == 1)
 }
 
+/// Deletes binding flows whose `expires_at` is earlier than `now`.
 pub async fn cleanup_expired(db: &DatabaseConnection, now: chrono::DateTime<Utc>) -> Result<u64> {
     let result = ExternalAuthBindingFlow::delete_many()
         .filter(external_auth_binding_flow::Column::ExpiresAt.lt(now))

@@ -1,6 +1,6 @@
 # Yggdrasil API 实现说明
 
-这份文档记录仓库当前的 Yggdrasil/authlib-injector 协议实现，面向继续开发和排查兼容问题的人。用户接入说明放在 `docs/guide/yggdrasil-api.md` 和 `docs/guide/yggdrasil-textures.md`，这里重点写代码边界、端点行为、鉴权和测试约定。
+这份文档记录仓库当前的 Yggdrasil/authlib-injector 协议实现，面向继续开发和排查兼容问题的人。用户接入说明放在 `docs/src/content/docs/guide/yggdrasil-api.md` 和 `docs/src/content/docs/guide/yggdrasil-textures.md`，这里重点写代码边界、端点行为、鉴权和测试约定。
 
 ## 代码边界
 
@@ -9,7 +9,7 @@
 | 路由 | `src/api/routes/yggdrasil.rs`、`src/api/routes/yggdrasil/texture.rs`、`src/api/routes/yggdrasil/minecraft_services.rs` | handler 只做参数提取、协议鉴权、调用 service 和组装协议响应。 |
 | DTO | `src/api/dto/yggdrasil.rs` | 所有协议字段都放这里，保持 wire name 和 authlib-injector/Mojang 兼容。不要在 handler 里临时 `json!` 拼协议响应。 |
 | Service | `src/services/yggdrasil_service.rs`、`src/services/yggdrasil_service/*` | token、profile、session、metadata、minecraftservices 行为在这里实现。 |
-| 材质处理 | `src/services/texture_service/`、`src/object_storage/` | PNG 校验、重编码、hash、存储、公开读取走 texture service 和共享对象存储。 |
+| 材质处理 | `src/services/texture_service/`、`src/texture_storage/` | PNG 校验、重编码、hash、存储、公开读取走 texture service 和共享对象存储。 |
 | 配置 | `src/config/definitions.rs`、`src/config/yggdrasil.rs` | Yggdrasil 运行时配置必须在这里定义和规范化。 |
 | OpenAPI | `src/api/openapi.rs` | 新增或改动协议 DTO/端点后要注册 path 和 schema。 |
 | 测试 | `tests/test_yggdrasil.rs` | 协议兼容、错误体、token 生命周期、材质和 minecraftservices 端点都在这里覆盖。 |
@@ -403,9 +403,9 @@ Minecraft services 端点是例外：非内部错误统一映射成 `401 { "path
 
 ```bash
 cargo fmt
-cargo test --features openapi --test generate_openapi
+cargo nextest run --profile ci --features openapi --test generate_openapi
 bun run --cwd frontend-panel generate-api
-cargo test --test test_yggdrasil
+cargo nextest run --profile ci --test test_yggdrasil
 cargo check
 ```
 

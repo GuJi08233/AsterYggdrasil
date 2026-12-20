@@ -5,7 +5,7 @@ import { UserAvatarImage } from "@/components/common/UserAvatarImage";
 import { getNormalizedDisplayName, getUserDisplayName } from "@/lib/user";
 import { cn } from "@/lib/utils";
 import type { AdminUserInfo } from "@/types/api";
-import { RoleBadge, StatusBadge } from "./UsersTable";
+import { EmailStandingBadge, RoleBadge, StatusBadge } from "./UsersTable";
 
 export function UserDetailSidebar({ user }: { user: AdminUserInfo }) {
 	const { t } = useTranslation();
@@ -50,9 +50,15 @@ export function UserDetailSidebar({ user }: { user: AdminUserInfo }) {
 						value={String(user.profile_count)}
 					/>
 					<SidebarMetric
-						label={t("admin.users.activeSessionCountLabel")}
-						value={String(user.active_session_count)}
+						label={t("admin.users.emailStandingLabel")}
+						value={<EmailStandingBadge standing={user.email_standing} />}
 					/>
+					{user.email_verified_at != null && (
+						<SidebarMetric
+							label={t("admin.users.emailVerifiedAt")}
+							value={<DateTimeText value={user.email_verified_at} />}
+						/>
+					)}
 					<SidebarMetric
 						label={t("admin.users.createdAt")}
 						value={<DateTimeText value={user.created_at} />}

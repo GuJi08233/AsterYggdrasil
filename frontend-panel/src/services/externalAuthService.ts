@@ -1,11 +1,18 @@
 import { withQuery } from "@/lib/query";
 import type {
-	ExternalAuthFinishLoginResponse,
+	DeviceCodeCheckRequest,
+	DeviceCodeCheckResponse,
+	ExternalAuthLinkDescription,
 	ExternalAuthLinkInfo,
 	ExternalAuthLinkPage,
 	ExternalAuthLinkQuery,
+	ExternalAuthLinkResponse,
+	ExternalAuthMailStepConfirmRequest,
+	ExternalAuthMailStepConfirmResponse,
+	ExternalAuthMailStepRequest,
 	ExternalAuthMinecraftBindingProviderPage,
 	ExternalAuthMinecraftBindingProviderQuery,
+	ExternalAuthPendingSignInRequest,
 	ExternalAuthPublicProvider,
 	ExternalAuthPublicProviderByKindPage,
 	ExternalAuthPublicProviderByKindQuery,
@@ -14,42 +21,15 @@ import type {
 	ExternalAuthStartLoginRequest,
 	ExternalAuthStartLoginResponse,
 	OperationPath,
-	OperationQuery,
 	OperationRequestBody,
 } from "@/types/api";
+import { invalidateAuthServiceCaches } from "./authService";
 import { api } from "./http";
 
-type AuthExternalAuthFinishLoginQuery =
-	OperationQuery<"auth_external_auth_finish_login">;
 type AuthExternalAuthProviderPath =
 	OperationPath<"auth_external_auth_start_login">;
-type AuthExternalAuthMinecraftBindingProviderPath =
-	OperationPath<"auth_external_auth_start_minecraft_binding">;
 type AuthExternalAuthKindPath =
 	OperationPath<"auth_external_auth_list_providers_by_kind">;
-
-export type MinecraftDeviceCodeStartResponse =
-	ExternalAuthStartLoginResponse & {
-		device_code?: string | null;
-		user_code?: string | null;
-		verification_uri?: string | null;
-		expires_in?: number | null;
-		interval?: number | null;
-	};
-
-export type MinecraftDeviceCodeCheckResponse = {
-	status: "completed" | "pending";
-	profile?: {
-		uuid: string;
-		name: string;
-	} | null;
-	profile_created?: boolean | null;
-	identity_linked?: boolean | null;
-};
-
-type MinecraftDeviceCodeCheckRequest = {
-	device_code: string;
-};
 
 type CachedRequestOptions = {
 	force?: boolean;
@@ -174,21 +154,6 @@ function listPublicByKindPage(
 	);
 }
 
-function listMinecraftBindingProvidersByKindPage(
-	kind: AuthExternalAuthMinecraftBindingProviderPath["kind"],
-	params: ExternalAuthMinecraftBindingProviderQuery = {},
-	options?: AbortSignal | CachedRequestOptions,
-) {
-	const { signal } = normalizeOptions(options);
-	return api.get<ExternalAuthMinecraftBindingProviderPage>(
-		withQuery(
-			`/auth/external-auth/${encodeURIComponent(kind)}/binding/providers`,
-			params,
-		),
-		{ signal },
-	);
-}
-
 function listLinks(options?: AbortSignal | CachedRequestOptions) {
 	const { force = false, signal } = normalizeOptions(options);
 	if (!force && !signal && cachedLinks !== null) {
@@ -249,7 +214,39 @@ export const externalAuthService = {
 			(page) => page.items,
 		),
 	listAuthAliasesByKindPage: listPublicByKindPage,
-	listMinecraftBindingProvidersByKindPage,
+	listMinecraftBindingProvidersByKindPage: (
+		kind: AuthExternalAuthKindPath["kind"],
+		params: ExternalAuthMinecraftBindingProviderQuery = {},
+		options?: AbortSignal | CachedRequestOptions,
+	) => {
+		const { signal } = normalizeOptions(options);
+		return api.get<ExternalAuthMinecraftBindingProviderPage>(
+			withQuery(
+				`/auth/external-auth/${encodeURIComponent(kind)}/binding/providers`,
+				params,
+			),
+			{ signal },
+		);
+	},
+	startMinecraftBinding: (
+		kind: AuthExternalAuthProviderPath["kind"],
+		provider: AuthExternalAuthProviderPath["provider"],
+		data: ExternalAuthStartLoginRequest,
+	) =>
+		api.post<
+			ExternalAuthStartLoginResponse,
+			OperationRequestBody<"auth_external_auth_start_minecraft_binding">
+		>(
+			`/auth/external-auth/${encodeURIComponent(kind)}/${encodeURIComponent(
+				provider,
+			)}/binding/start`,
+			data,
+		),
+	checkMinecraftDeviceCode: (data: DeviceCodeCheckRequest) =>
+		api.post<DeviceCodeCheckResponse, DeviceCodeCheckRequest>(
+			"/auth/external-auth/device-code/check",
+			data,
+		),
 	startAuthAlias: (
 		kind: AuthExternalAuthProviderPath["kind"],
 		provider: AuthExternalAuthProviderPath["provider"],
@@ -264,38 +261,43 @@ export const externalAuthService = {
 			)}/start`,
 			data,
 		),
-	startMinecraftBinding: (
-		kind: AuthExternalAuthMinecraftBindingProviderPath["kind"],
-		provider: AuthExternalAuthMinecraftBindingProviderPath["provider"],
-		data: ExternalAuthStartLoginRequest,
-	) =>
-		api.post<
-			MinecraftDeviceCodeStartResponse,
-			OperationRequestBody<"auth_external_auth_start_minecraft_binding">
-		>(
-			`/auth/external-auth/${encodeURIComponent(kind)}/${encodeURIComponent(
-				provider,
-			)}/binding/start`,
+	/** Mails a link confirming `email` for the pending sign-in `pending`. */
+	requestMailStep: (data: ExternalAuthMailStepRequest) =>
+		api.post<void, ExternalAuthMailStepRequest>(
+			"/auth/external-auth/email-verification/start",
 			data,
 		),
-	checkMinecraftDeviceCode: (data: MinecraftDeviceCodeCheckRequest) =>
-		api.post<MinecraftDeviceCodeCheckResponse, MinecraftDeviceCodeCheckRequest>(
-			"/auth/external-auth/device-code/check",
-			data,
+	/**
+	 * Confirms the mail step with its mailed link; signs in when the address
+	 * may sign in (the response sets the session cookies).
+	 */
+	confirmMailStep: (data: ExternalAuthMailStepConfirmRequest) => {
+		invalidateAuthServiceCaches();
+		return api.post<
+			ExternalAuthMailStepConfirmResponse,
+			ExternalAuthMailStepConfirmRequest
+		>("/auth/external-auth/email-verification/confirm", data);
+	},
+	/** What the link page shows for `pending`, to the signed-in account. */
+	describeLink: (pending: string, signal?: AbortSignal) =>
+		api.get<ExternalAuthLinkDescription>(
+			withQuery("/auth/external-auth/link", { pending }),
+			{ signal },
 		),
-	finishAuthAlias: (
-		kind: AuthExternalAuthProviderPath["kind"],
-		provider: AuthExternalAuthProviderPath["provider"],
-		state: AuthExternalAuthFinishLoginQuery["state"],
-		code: AuthExternalAuthFinishLoginQuery["code"],
-	) =>
-		api.get<ExternalAuthFinishLoginResponse>(
-			withQuery(
-				`/auth/external-auth/${encodeURIComponent(kind)}/${encodeURIComponent(
-					provider,
-				)}/callback`,
-				{ state, code },
-			),
+	/** Links the pending sign-in `pending` to the signed-in account. */
+	completeLink: async (pending: string) => {
+		const answer = await api.post<
+			ExternalAuthLinkResponse,
+			ExternalAuthPendingSignInRequest
+		>("/auth/external-auth/link", { pending });
+		invalidateExternalAuthLinksCache();
+		return answer;
+	},
+	/** Declines the pending sign-in `pending`: nothing links it later. */
+	declineLink: (pending: string) =>
+		api.post<void, ExternalAuthPendingSignInRequest>(
+			"/auth/external-auth/link/decline",
+			{ pending },
 		),
 	listLinks,
 	listLinksPage,

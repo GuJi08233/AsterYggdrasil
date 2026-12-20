@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { STORAGE_KEYS } from "@/lib/storage";
-import type { PublicFrontendConfig, PublicYggdrasilConfig } from "@/types/api";
+import type { PublicFrontendConfig } from "@/types/api";
 
 const frontendConfigServiceMock = vi.hoisted(() => ({
 	get: vi.fn(),
@@ -12,10 +12,10 @@ vi.mock("@/services/frontendConfigService", () => ({
 
 const frontendConfig = {
 	version: 1,
+	csrf_cookie_name: "ygg-csrf",
 	branding: {
-		allow_local_login: true,
-		allow_local_registration: true,
 		allow_user_registration: true,
+		mail_links_available: false,
 		passkey_login_enabled: false,
 		description: "A test Yggdrasil server",
 		favicon_url: "/test-icon.svg",
@@ -26,7 +26,6 @@ const frontendConfig = {
 	},
 	yggdrasil: {
 		allow_cape_upload: true,
-		allow_microsoft_profile_texture_override: true,
 		allow_profile_name_login: true,
 		allow_skin_upload: true,
 		max_texture_pixels: 4096 * 4096,
@@ -63,14 +62,12 @@ describe("frontendConfigStore cache", () => {
 		const { useFrontendConfigStore } = await loadStore();
 
 		expect(useFrontendConfigStore.getState()).toMatchObject({
-			allowLocalLogin: true,
-			allowLocalRegistration: true,
 			allowUserRegistration: true,
+			mailLinksAvailable: false,
 			passkeyLoginEnabled: false,
 			isLoaded: true,
 			yggdrasil: {
 				server_name: "TestYggdrasil",
-				allow_microsoft_profile_texture_override: true,
 			},
 		});
 		expect(useFrontendConfigStore.getState().branding.title).toBe(
@@ -78,26 +75,20 @@ describe("frontendConfigStore cache", () => {
 		);
 	});
 
-	it("defaults Microsoft profile texture override to enabled for legacy cached configs", async () => {
-		const legacyConfig = JSON.parse(
-			JSON.stringify(frontendConfig),
-		) as PublicFrontendConfig;
-		delete (legacyConfig.yggdrasil as Partial<PublicYggdrasilConfig>)
-			.allow_microsoft_profile_texture_override;
+	it("offers the mail entry points when a cached config predates the mail flag", async () => {
+		const { mail_links_available: _, ...olderBranding } =
+			frontendConfig.branding;
 		localStorage.setItem(
 			STORAGE_KEYS.cachedFrontendConfig,
 			JSON.stringify({
-				config: legacyConfig,
+				config: { ...frontendConfig, branding: olderBranding },
 				cachedAt: 123,
 			}),
 		);
 
 		const { useFrontendConfigStore } = await loadStore();
 
-		expect(
-			useFrontendConfigStore.getState().yggdrasil
-				?.allow_microsoft_profile_texture_override,
-		).toBe(true);
+		expect(useFrontendConfigStore.getState().mailLinksAvailable).toBe(true);
 	});
 
 	it("removes malformed JSON cache entries during startup", async () => {
@@ -123,6 +114,73 @@ describe("frontendConfigStore cache", () => {
 
 		expect(useFrontendConfigStore.getState().isLoaded).toBe(false);
 		expect(localStorage.getItem(STORAGE_KEYS.cachedFrontendConfig)).toBeNull();
+	});
+
+	it("drops a cached config from before the server named its CSRF cookie", async () => {
+		const { csrf_cookie_name: _, ...beforeUpgrade } = frontendConfig;
+		localStorage.setItem(
+			STORAGE_KEYS.cachedFrontendConfig,
+			JSON.stringify({ config: beforeUpgrade, cachedAt: 123 }),
+		);
+
+		const { useFrontendConfigStore } = await loadStore();
+
+		expect(useFrontendConfigStore.getState().isLoaded).toBe(false);
+		expect(localStorage.getItem(STORAGE_KEYS.cachedFrontendConfig)).toBeNull();
+	});
+
+	it("sends the CSRF token from the cookie the config names", async () => {
+		const { useFrontendConfigStore } = await loadStore();
+		const { getCsrfToken } = await import("@/services/csrf");
+		// biome-ignore lint/suspicious/noDocumentCookie: jsdom tests need direct cookie mutation.
+		document.cookie = "ygg-csrf=token-from-cookie; path=/";
+
+		await useFrontendConfigStore.getState().load({ force: true });
+
+		expect(getCsrfToken()).toBe("token-from-cookie");
+		// biome-ignore lint/suspicious/noDocumentCookie: jsdom tests need direct cookie mutation.
+		document.cookie =
+			"ygg-csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
+	});
+
+	it("lets a refresh without a cached config wait for the CSRF cookie name", async () => {
+		// No cached config, and the access token has expired: the refresh the
+		// first request triggers runs while the config is still loading.
+		let resolveConfig: (config: typeof frontendConfig) => void = () => {};
+		frontendConfigServiceMock.get.mockReturnValue(
+			new Promise((resolve) => {
+				resolveConfig = resolve;
+			}),
+		);
+		const { useFrontendConfigStore } = await loadStore();
+		const { api } = await import("@/services/http");
+		// biome-ignore lint/suspicious/noDocumentCookie: jsdom tests need direct cookie mutation.
+		document.cookie = "ygg-csrf=token-from-cookie; path=/";
+		const loading = useFrontendConfigStore.getState().load();
+		let refreshHeader: string | null | undefined;
+		api.client.defaults.adapter = (config) => {
+			refreshHeader =
+				config.headers && typeof config.headers.get === "function"
+					? (config.headers.get("X-CSRF-Token") as string | null)
+					: null;
+			return Promise.resolve({
+				config,
+				data: { code: "success", msg: "", data: { expires_in: 900 } },
+				headers: {},
+				status: 200,
+				statusText: "OK",
+			});
+		};
+
+		const refresh = api.post("/auth/refresh");
+		resolveConfig(frontendConfig);
+		await Promise.all([loading, refresh]);
+
+		expect(refreshHeader).toBe("token-from-cookie");
+		expect(frontendConfigServiceMock.get).toHaveBeenCalledTimes(1);
+		// biome-ignore lint/suspicious/noDocumentCookie: jsdom tests need direct cookie mutation.
+		document.cookie =
+			"ygg-csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
 	});
 
 	it("writes fetched configs to cache", async () => {

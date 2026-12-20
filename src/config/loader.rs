@@ -5,50 +5,234 @@ use crate::errors::{AsterError, MapAsterErr, Result};
 use crate::utils::paths::{
     DEFAULT_CONFIG_PATH, resolve_config_relative_path, resolve_config_relative_sqlite_url,
 };
+use aster_forge_config::file::environment::EnvironmentKeys;
+use aster_forge_config::file::generated_secrets::{GeneratedSecret, ensure_generated_secrets};
+use aster_forge_utils::url::CredentialedUrl;
 use config::{Config as RawConfig, Environment, File, FileFormat};
 use std::path::{Path, PathBuf};
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::DocumentMut;
 
-pub fn load() -> Result<Config> {
+mod migrations;
+
+/// A configuration loaded for the server: the validated config and the notes
+/// the configuration file work produced, which `Logging::init` emits.
+#[derive(Debug)]
+pub struct LoadedConfig {
+    /// The validated configuration.
+    pub config: Config,
+    /// What the file migrations did, for the log.
+    pub notes: aster_forge_logging::StartupNotes,
+}
+
+/// Loads the static config for the current working directory, layering
+/// `ASTER__*` environment overrides on top of `./data/config.toml`.
+pub fn load() -> Result<LoadedConfig> {
     let base_dir = std::env::current_dir()
         .map_aster_err_ctx("failed to resolve current dir", AsterError::config_error)?;
     let env_database_url = std::env::var("ASTER__DATABASE__URL").ok();
     load_from_dir(&base_dir, env_database_url.as_deref(), true)
 }
 
-pub fn ensure_default_config_for_current_dir(default: &Config) -> Result<PathBuf> {
-    let base_dir = std::env::current_dir()
-        .map_aster_err_ctx("failed to resolve current dir", AsterError::config_error)?;
-    let config_path = base_dir.join(DEFAULT_CONFIG_PATH);
-    ensure_default_config_exists(&config_path, default)?;
-    Ok(config_path)
+/// Resolved configuration file location, mirroring the AsterDrive CLI contract:
+/// `--config-file` names the file directly, `--data-dir` points at the
+/// instance data directory, and neither falls back to the current directory.
+#[derive(Debug, Clone)]
+pub struct ConfigLocation {
+    path: PathBuf,
+    #[cfg(feature = "operations-cli")]
+    explicit: bool,
+}
+
+impl ConfigLocation {
+    /// Resolves the location from mutually exclusive CLI inputs; relative
+    /// paths are anchored to the current working directory.
+    pub fn resolve(config_file: Option<&Path>, data_dir: Option<&Path>) -> Result<Self> {
+        let cwd = std::env::current_dir()
+            .map_aster_err_ctx("failed to resolve current dir", AsterError::config_error)?;
+        let path = match (config_file, data_dir) {
+            (Some(_), Some(_)) => {
+                return Err(AsterError::validation_error(
+                    "use either --config-file or --data-dir",
+                ));
+            }
+            (Some(path), None) => path.to_path_buf(),
+            (None, Some(dir)) => dir.join(DEFAULT_CONFIG_PATH),
+            (None, None) => PathBuf::from(DEFAULT_CONFIG_PATH),
+        };
+        Ok(Self {
+            #[cfg(feature = "operations-cli")]
+            explicit: config_file.is_some() || data_dir.is_some(),
+            path: if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            },
+        })
+    }
+
+    /// Loads an existing instance without creating or backfilling any files.
+    /// An implicit location may be absent when a database override is supplied.
+    #[cfg(feature = "operations-cli")]
+    pub(crate) fn load_read_only(
+        &self,
+        database_url: Option<&str>,
+        environment: Environment,
+    ) -> Result<Config> {
+        if database_url.is_some_and(|url| url.trim().is_empty()) {
+            return Err(AsterError::validation_error(
+                "--database-url must not be empty",
+            ));
+        }
+        let invalid_config = || {
+            AsterError::config_error(format!(
+                "invalid configuration in '{}' or environment overrides",
+                self.path.display(),
+            ))
+        };
+        let environment = RawConfig::builder()
+            .add_source(environment)
+            .build()
+            .map_err(|_| invalid_config())?;
+        let env_database_url = environment.get_string("database.url").ok();
+        let allow_missing = !self.explicit
+            && (database_url.is_some()
+                || env_database_url
+                    .as_deref()
+                    .is_some_and(|url| !url.trim().is_empty()));
+        let mut builder = RawConfig::builder();
+        match std::fs::metadata(&self.path) {
+            Ok(metadata) if metadata.is_file() => {
+                let keys = aster_forge_config::file::environment::EnvironmentKeys::from_process(
+                    migrations::ENV_PREFIX,
+                );
+                // The next start applies these migrations to the file; this
+                // read-only load applies them in memory and leaves it alone.
+                let migrated = aster_forge_config::file::migrations::migrate_config_read_only(
+                    &self.path,
+                    &migrations::CONFIG_MIGRATIONS,
+                    |path| keys.sets(path),
+                )
+                .map_err(|error| AsterError::config_error(error.to_string()))?;
+                let content = migrated.content.unwrap_or_default();
+                // The parser can include raw TOML lines in diagnostics.
+                builder = builder.add_source(File::from_str(&content, FileFormat::Toml));
+            }
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AsterError::config_error(format!(
+                    "configuration file '{}' does not exist; specify --config-file/--data-dir or --database-url",
+                    self.path.display(),
+                )));
+            }
+            Err(error) => {
+                return Err(AsterError::config_error(format!(
+                    "cannot access configuration file '{}': {error}",
+                    self.path.display(),
+                )));
+            }
+            Ok(_) => {
+                return Err(AsterError::config_error(format!(
+                    "configuration path '{}' is not a file",
+                    self.path.display(),
+                )));
+            }
+        }
+        builder = builder.add_source(environment);
+        if let Some(url) = database_url {
+            builder = builder
+                .set_override("database.url", url)
+                .map_aster_err(AsterError::config_error)?;
+        }
+        let raw = builder.build().map_err(|_| invalid_config())?;
+        crate::config::secrets::refuse_published_samples(&raw)?;
+        let cfg: Config = raw.try_deserialize().map_err(|_| invalid_config())?;
+        if cfg
+            .database
+            .url
+            .as_ref()
+            .is_some_and(CredentialedUrl::is_blank)
+        {
+            return Err(AsterError::config_error("database URL must not be empty"));
+        }
+        validate_config(cfg, self.base_dir(), &self.path)
+    }
+
+    /// The resolved config file path, always absolute.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Instance root: the directory that relative config values (temp dir,
+    /// sqlite url, storage root) resolve against. A config living directly in
+    /// a `data` directory treats that directory's parent as the instance root,
+    /// so `data/config.toml` and `--config-file data/config.toml` behave the
+    /// same.
+    pub(crate) fn base_dir(&self) -> &Path {
+        let parent = self.path.parent().unwrap_or(Path::new("/"));
+        if parent.file_name().is_some_and(|name| name == "data") {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        }
+    }
+}
+
+/// Loads configuration from a CLI-resolved location, generating the default
+/// file on first startup exactly like the implicit path does.
+pub fn load_at(location: &ConfigLocation) -> Result<LoadedConfig> {
+    let env_database_url = std::env::var("ASTER__DATABASE__URL").ok();
+    load_from(
+        location.path(),
+        location.base_dir(),
+        env_database_url.as_deref(),
+        true,
+    )
 }
 
 fn load_from_dir(
     base_dir: &Path,
     env_database_url: Option<&str>,
     include_env: bool,
-) -> Result<Config> {
-    let config_path = base_dir.join(DEFAULT_CONFIG_PATH);
+) -> Result<LoadedConfig> {
+    load_from(
+        &base_dir.join(DEFAULT_CONFIG_PATH),
+        base_dir,
+        env_database_url,
+        include_env,
+    )
+}
 
-    ensure_default_config_exists(&config_path, &Config::default())?;
-    let stable_defaults_config =
-        ensure_stable_default_config_keys(&config_path, None, include_env)?;
+fn load_from(
+    config_path: &Path,
+    base_dir: &Path,
+    env_database_url: Option<&str>,
+    include_env: bool,
+) -> Result<LoadedConfig> {
+    let environment = include_env.then(|| EnvironmentKeys::from_process(migrations::ENV_PREFIX));
+    let env_sets_key = |path: &[&str]| environment.as_ref().is_some_and(|keys| keys.sets(path));
+    let notes = aster_forge_config::file::migrations::migrate_config(
+        config_path,
+        &migrations::CONFIG_MIGRATIONS,
+        env_sets_key,
+        &aster_forge_utils::time::SystemClock,
+    )
+    .map_err(|error| AsterError::config_error(error.to_string()))?;
+    // Creates the file from the default configuration on first start and fills in every missing
+    // secret; the content it returns is the file's, so a key generated now is the one persisted.
+    let (content, notes) = ensure_generated_secrets(
+        config_path,
+        GENERATED_SECRETS,
+        &default_config_template()?,
+        env_sets_key,
+        notes,
+    )
+    .map_err(|error| AsterError::config_error(error.to_string()))?
+    .into_parts();
 
-    let mut builder = RawConfig::builder();
-    builder = match stable_defaults_config {
-        Some(config_content) => {
-            builder.add_source(File::from_str(&config_content, FileFormat::Toml))
-        }
-        None => builder.add_source(File::from(config_path.as_path()).required(false)),
-    };
+    let mut builder = RawConfig::builder().add_source(File::from_str(&content, FileFormat::Toml));
 
     if include_env {
-        builder = builder.add_source(
-            Environment::with_prefix("ASTER")
-                .separator("__")
-                .try_parsing(true),
-        );
+        builder = builder.add_source(process_environment());
     } else if let Some(database_url) = env_database_url {
         builder = builder
             .set_override("database.url", database_url)
@@ -56,427 +240,155 @@ fn load_from_dir(
     }
 
     let raw = builder.build().map_aster_err(AsterError::config_error)?;
+    crate::config::secrets::refuse_published_samples(&raw)?;
 
-    let mut cfg = raw
-        .try_deserialize::<Config>()
-        .map_aster_err(AsterError::config_error)?;
-
-    resolve_loaded_paths(base_dir, &config_path, &mut cfg)?;
-
-    eprintln!(
-        "[INFO] Configuration loaded from: {}",
+    let config = deserialize_config(raw, base_dir, config_path)?;
+    let mut notes = notes;
+    notes.info(format!(
+        "configuration loaded from {}",
         config_path.display()
-    );
-    Ok(cfg)
+    ));
+    Ok(LoadedConfig { config, notes })
 }
 
-fn ensure_default_config_exists(config_path: &Path, default: &Config) -> Result<()> {
-    if config_path.exists() {
-        return Ok(());
+pub(crate) fn process_environment() -> Environment {
+    Environment::with_prefix("ASTER")
+        .separator("__")
+        .try_parsing(true)
+}
+
+fn deserialize_config(raw: RawConfig, base_dir: &Path, config_path: &Path) -> Result<Config> {
+    let cfg = raw
+        .try_deserialize()
+        .map_aster_err(AsterError::config_error)?;
+    validate_config(cfg, base_dir, config_path)
+}
+
+fn validate_config(mut cfg: Config, base_dir: &Path, config_path: &Path) -> Result<Config> {
+    // Forge runs generated section validation and then the root
+    // cross-section validation; keep that sequence out of this file.
+    aster_forge_config::load_config(|| {
+        resolve_loaded_paths(base_dir, config_path, &mut cfg)?;
+        Ok::<_, AsterError>(cfg)
+    })
+    .map_aster_err(AsterError::config_error)
+}
+
+/// The secrets generated on first start and written to the configuration file, unless the
+/// environment sets them: the JWT signing secret, and the master key the product secrets are
+/// sealed with. Every instance sharing a database needs the same values.
+pub(super) const GENERATED_SECRETS: &[GeneratedSecret<'static>] = &[
+    GeneratedSecret {
+        table: &["auth"],
+        key: "jwt_secret",
+        generate: crate::config::AuthConfig::generate_secret,
+    },
+    GeneratedSecret {
+        table: &[crate::config::secrets::MASTER_KEY_PATH[0]],
+        key: crate::config::secrets::MASTER_KEY_PATH[1],
+        generate: crate::config::secrets::generate_master_key,
+    },
+];
+
+/// The configuration file written on first start: the default configuration with its comments,
+/// without the generated secrets, which Forge adds.
+fn default_config_template() -> Result<String> {
+    let defaults =
+        toml::to_string_pretty(&Config::default()).map_aster_err(AsterError::config_error)?;
+    let mut document = defaults
+        .parse::<DocumentMut>()
+        .map_aster_err(AsterError::config_error)?;
+    for secret in GENERATED_SECRETS {
+        let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+        for name in secret.table {
+            let Some(inner) = table
+                .get_mut(name)
+                .and_then(toml_edit::Item::as_table_like_mut)
+            else {
+                return Err(AsterError::config_error(format!(
+                    "the default configuration has no [{name}] table"
+                )));
+            };
+            table = inner;
+        }
+        table.remove(secret.key);
     }
-
-    create_default_config(config_path, default)
-}
-
-fn create_default_config(config_path: &Path, default: &Config) -> Result<()> {
-    let toml_str = toml::to_string_pretty(default).map_aster_err(AsterError::config_error)?;
-
-    let content = format!(
+    Ok(format!(
         "# AsterYggdrasil configuration file\n\
          # Generated on first startup; edit as needed.\n\
          # Relative paths are resolved against the directory containing this file (default: ./data).\n\
          # This repository is a reusable template; project-specific services can extend these sections.\n\n\
-         {toml_str}"
-    );
-
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).map_aster_err_ctx(
-            &format!("failed to create config dir '{}'", parent.display()),
-            AsterError::config_error,
-        )?;
-    }
-
-    std::fs::write(config_path, &content).map_aster_err_ctx(
-        &format!("failed to write {}", config_path.display()),
-        AsterError::config_error,
-    )?;
-
-    eprintln!(
-        "[INFO] Default configuration written to: {}",
-        config_path.display()
-    );
-    eprintln!("[INFO] Please review and modify it as needed.");
-    Ok(())
-}
-
-fn has_non_empty_env_var(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty())
-}
-
-fn ensure_stable_default_config_keys(
-    config_path: &Path,
-    current_content: Option<&str>,
-    include_env: bool,
-) -> Result<Option<String>> {
-    let content = match current_content {
-        Some(content) => content.to_string(),
-        None => std::fs::read_to_string(config_path).map_err(|error| {
-            AsterError::config_error(format!("failed to read {}: {error}", config_path.display()))
-        })?,
-    };
-
-    let mut doc = content.parse::<DocumentMut>().map_err(|error| {
-        AsterError::config_error(format!(
-            "failed to parse {}: {error}",
-            config_path.display()
-        ))
-    })?;
-
-    let env_jwt_secret = include_env && has_non_empty_env_var("ASTER__AUTH__JWT_SECRET");
-    let env_mfa_secret = include_env && has_non_empty_env_var("ASTER__AUTH__MFA_SECRET_KEY");
-
-    let mut changed = false;
-    let needs_jwt_secret = !env_jwt_secret
-        && doc
-            .as_table()
-            .get("auth")
-            .and_then(Item::as_table)
-            .is_none_or(|table| !table.contains_key("jwt_secret"));
-    let needs_mfa_secret = !env_mfa_secret
-        && doc
-            .as_table()
-            .get("auth")
-            .and_then(Item::as_table)
-            .is_none_or(|table| !table.contains_key("mfa_secret_key"));
-
-    if needs_jwt_secret || needs_mfa_secret {
-        let auth_item = doc
-            .as_table_mut()
-            .entry("auth")
-            .or_insert(Item::Table(Table::new()));
-        let Some(auth_table) = auth_item.as_table_mut() else {
-            return Err(AsterError::config_error("auth must be a table"));
-        };
-        let defaults = crate::config::AuthConfig::default();
-        if needs_jwt_secret {
-            auth_table.insert("jwt_secret", value(defaults.jwt_secret));
-            changed = true;
-        }
-        if needs_mfa_secret {
-            auth_table.insert("mfa_secret_key", value(defaults.mfa_secret_key));
-            changed = true;
-        }
-    }
-
-    if !changed {
-        return Ok(None);
-    }
-
-    let updated = doc.to_string();
-    if let Err(error) = std::fs::write(config_path, &updated) {
-        eprintln!(
-            "[ERROR] Failed to write generated stable configuration keys to {}: {error}. Fix config file permissions before starting.",
-            config_path.display()
-        );
-        return Err(AsterError::config_error(format!(
-            "failed to persist generated stable configuration keys to {}: {error}",
-            config_path.display()
-        )));
-    } else {
-        eprintln!(
-            "[INFO] Added generated stable configuration keys to: {}",
-            config_path.display()
-        );
-    }
-    Ok(Some(updated))
+         {document}"
+    ))
 }
 
 fn resolve_loaded_paths(base_dir: &Path, config_path: &Path, cfg: &mut Config) -> Result<()> {
     let config_dir = config_path.parent().unwrap_or(base_dir);
 
-    cfg.server.temp_dir = resolve_config_relative_path(base_dir, config_dir, &cfg.server.temp_dir)?;
-    cfg.object_storage.local_root =
-        resolve_config_relative_path(base_dir, config_dir, &cfg.object_storage.local_root)?;
-    if let aster_forge_db::DatabaseUrl::Url(url) = &cfg.database.url {
-        cfg.database.url = resolve_config_relative_sqlite_url(base_dir, config_dir, url)?.into();
+    cfg.server.temp_dir = absolutize_against_instance_root(
+        base_dir,
+        resolve_config_relative_path(base_dir, config_dir, &cfg.server.temp_dir)?,
+    );
+    cfg.texture_storage.local_root = absolutize_against_instance_root(
+        base_dir,
+        resolve_config_relative_path(base_dir, config_dir, &cfg.texture_storage.local_root)?,
+    );
+    for dir in [&mut cfg.frontend.app_dir, &mut cfg.frontend.landing_dir] {
+        if !dir.trim().is_empty() {
+            *dir = absolutize_against_instance_root(
+                base_dir,
+                resolve_config_relative_path(base_dir, config_dir, dir)?,
+            );
+        }
+    }
+    // A section without a URL is the instance's SQLite file, anchored here like
+    // a configured one.
+    let url = cfg
+        .database
+        .url
+        .get_or_insert_with(|| crate::utils::paths::DEFAULT_CONFIG_SQLITE_DATABASE_URL.into());
+    if let CredentialedUrl::Url(url) = url {
+        let resolved = resolve_config_relative_sqlite_url(base_dir, config_dir, url)?;
+        *url = absolutize_sqlite_url(base_dir, resolved);
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::load_from_dir;
-    use crate::utils::paths::{
-        DEFAULT_CONFIG_PATH, DEFAULT_SQLITE_DATABASE_PATH, DEFAULT_SQLITE_DATABASE_URL,
-        DEFAULT_TEMP_DIR,
+/// Binds a resolved config path to the instance root instead of leaving it as
+/// a cwd-relative string: consumers turn these values into filesystem paths
+/// directly, so an explicit `--config-file` must not depend on the launch
+/// directory. Absolute values (including empty sentinels) pass through.
+fn absolutize_against_instance_root(base_dir: &Path, value: String) -> String {
+    let path = Path::new(&value);
+    if value.is_empty() || path.is_absolute() {
+        return value;
+    }
+    base_dir.join(path).to_string_lossy().into_owned()
+}
+
+/// Absolute variant for file-backed sqlite URLs: the path component anchors to
+/// the instance root, the query string is preserved verbatim.
+fn absolutize_sqlite_url(base_dir: &Path, url: String) -> String {
+    let Some(path_and_query) = url.strip_prefix("sqlite://") else {
+        return url;
     };
-    use std::path::{Path, PathBuf};
-
-    fn make_temp_dir(test_name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "asteryggdrasil-config-loader-{test_name}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    let (raw_path, query) = path_and_query
+        .split_once('?')
+        .map_or((path_and_query, None), |(p, q)| (p, Some(q)));
+    if raw_path.is_empty() || raw_path == ":memory:" {
+        // Memory databases have no file to anchor; joining them to the
+        // instance root would silently turn them into on-disk files.
+        return url;
     }
-
-    fn write(path: &Path, content: &[u8]) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(path, content).unwrap();
-    }
-
-    #[test]
-    fn load_creates_default_config_under_data_dir() {
-        let dir = make_temp_dir("create-default");
-
-        let cfg = load_from_dir(&dir, None, false).unwrap();
-        let generated = std::fs::read_to_string(dir.join(DEFAULT_CONFIG_PATH)).unwrap();
-
-        assert_eq!(cfg.database.url, DEFAULT_SQLITE_DATABASE_URL.into());
-        assert_eq!(cfg.server.temp_dir, DEFAULT_TEMP_DIR);
-        assert_eq!(cfg.object_storage.backend, "local");
-        assert_eq!(cfg.object_storage.local_root, "data/storage");
-        assert!(cfg.network_trust.trusted_proxies.is_empty());
-        assert!(dir.join(DEFAULT_CONFIG_PATH).exists());
-        assert!(generated.contains("# AsterYggdrasil configuration file"));
-        assert!(generated.contains("[server]"));
-        assert!(generated.contains(r#"url = "sqlite://asteryggdrasil.db?mode=rwc""#));
-        assert!(generated.contains(r#"temp_dir = ".tmp""#));
-        assert!(generated.contains("[object_storage]"));
-        assert!(generated.contains(r#"backend = "local""#));
-        assert!(generated.contains(r#"local_root = "storage""#));
-        assert!(generated.contains("[object_storage.s3]"));
-        assert!(generated.contains("[network_trust]"));
-        assert!(generated.contains(r#"trusted_proxies = []"#));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_ignores_root_config_file_and_creates_data_config() {
-        let dir = make_temp_dir("legacy-config");
-        write(
-            &dir.join("config.toml"),
-            br#"[database]
-url = "sqlite://custom.db?mode=rwc"
-"#,
-        );
-
-        let cfg = load_from_dir(&dir, None, false).unwrap();
-
-        assert_eq!(cfg.database.url, DEFAULT_SQLITE_DATABASE_URL.into());
-        assert!(dir.join("config.toml").exists());
-        assert!(dir.join(DEFAULT_CONFIG_PATH).exists());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_ignores_root_sqlite_database_file_for_default_layout() {
-        let dir = make_temp_dir("legacy-db");
-        write(&dir.join("asteryggdrasil.db"), b"legacy");
-
-        let cfg = load_from_dir(&dir, None, false).unwrap();
-
-        assert_eq!(cfg.database.url, DEFAULT_SQLITE_DATABASE_URL.into());
-        assert!(dir.join("asteryggdrasil.db").exists());
-        assert!(!dir.join(DEFAULT_SQLITE_DATABASE_PATH).exists());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_keeps_existing_data_prefixed_paths_without_double_data() {
-        let dir = make_temp_dir("legacy-data-prefixed-values");
-        write(
-            &dir.join(DEFAULT_CONFIG_PATH),
-            br#"[database]
-url = "sqlite://data/asteryggdrasil.db?mode=rwc"
-
-[server]
-temp_dir = "data/.tmp"
-
-[object_storage]
-local_root = "data/storage"
-"#,
-        );
-
-        let cfg = load_from_dir(&dir, None, false).unwrap();
-
-        assert_eq!(cfg.database.url, DEFAULT_SQLITE_DATABASE_URL.into());
-        assert_eq!(cfg.server.temp_dir, DEFAULT_TEMP_DIR);
-        assert_eq!(cfg.object_storage.local_root, "data/storage");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_resolves_relative_object_storage_root_under_config_dir() {
-        let dir = make_temp_dir("object-storage-root-relative");
-        write(
-            &dir.join(DEFAULT_CONFIG_PATH),
-            br#"[object_storage]
-backend = "local"
-local_root = "custom-textures"
-"#,
-        );
-
-        let cfg = load_from_dir(&dir, None, false).unwrap();
-
-        assert_eq!(cfg.object_storage.backend, "local");
-        assert_eq!(cfg.object_storage.local_root, "data/custom-textures");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_accepts_legacy_texture_storage_section() {
-        let dir = make_temp_dir("legacy-texture-storage-section");
-        write(
-            &dir.join(DEFAULT_CONFIG_PATH),
-            br#"[texture_storage]
-backend = "local"
-local_root = "legacy-textures"
-"#,
-        );
-
-        let cfg = load_from_dir(&dir, None, false).unwrap();
-
-        assert_eq!(cfg.object_storage.backend, "local");
-        assert_eq!(cfg.object_storage.local_root, "data/legacy-textures");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_resolves_relative_database_override_under_data_dir() {
-        let dir = make_temp_dir("env-db-url-relative");
-        write(&dir.join("asteryggdrasil.db"), b"legacy");
-
-        let cfg = load_from_dir(&dir, Some("sqlite://custom.db?mode=rwc"), false).unwrap();
-
-        assert_eq!(cfg.database.url, "sqlite://data/custom.db?mode=rwc".into());
-        assert!(dir.join(DEFAULT_CONFIG_PATH).exists());
-        assert!(dir.join("asteryggdrasil.db").exists());
-        assert!(!dir.join(DEFAULT_SQLITE_DATABASE_PATH).exists());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_keeps_data_prefixed_database_override_without_double_data() {
-        let dir = make_temp_dir("env-db-url-legacy-root-relative");
-
-        let cfg = load_from_dir(&dir, Some("sqlite://data/custom.db?mode=rwc"), false).unwrap();
-
-        assert_eq!(cfg.database.url, "sqlite://data/custom.db?mode=rwc".into());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_accepts_root_sqlite_database_for_relative_default_override() {
-        let dir = make_temp_dir("env-db-url-relative-default");
-        write(&dir.join("asteryggdrasil.db"), b"legacy");
-
-        let cfg = load_from_dir(&dir, Some("sqlite://asteryggdrasil.db?mode=rwc"), false).unwrap();
-
-        assert_eq!(cfg.database.url, DEFAULT_SQLITE_DATABASE_URL.into());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_accepts_root_sqlite_database_for_data_prefixed_default_override() {
-        let dir = make_temp_dir("env-db-url-data-prefixed-default");
-        write(&dir.join("asteryggdrasil.db"), b"legacy");
-
-        let cfg = load_from_dir(
-            &dir,
-            Some("sqlite://data/asteryggdrasil.db?mode=rwc"),
-            false,
-        )
-        .unwrap();
-
-        assert_eq!(cfg.database.url, DEFAULT_SQLITE_DATABASE_URL.into());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_rejects_relative_paths_outside_base_dir() {
-        let dir = make_temp_dir("path-outside-base-dir");
-        write(
-            &dir.join(DEFAULT_CONFIG_PATH),
-            br#"[server]
-temp_dir = "../../outside/.tmp"
-"#,
-        );
-
-        let err = load_from_dir(&dir, None, false).unwrap_err();
-        assert!(err.to_string().contains("outside data base_dir"));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_rejects_sqlite_url_outside_base_dir() {
-        let dir = make_temp_dir("sqlite-url-outside-base-dir");
-        write(
-            &dir.join(DEFAULT_CONFIG_PATH),
-            br#"[database]
-url = "sqlite://../../outside/asteryggdrasil.db?mode=rwc"
-"#,
-        );
-
-        let err = load_from_dir(&dir, None, false).unwrap_err();
-        assert!(err.to_string().contains("outside data base_dir"));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_rejects_zero_rate_limit_values() {
-        let dir = make_temp_dir("invalid-rate-limit-zero");
-        write(
-            &dir.join(DEFAULT_CONFIG_PATH),
-            br#"[rate_limit]
-enabled = true
-
-[rate_limit.auth]
-seconds_per_request = 0
-burst_size = 5
-"#,
-        );
-
-        let err = load_from_dir(&dir, None, false).unwrap_err();
-        assert!(err.to_string().contains("invalid value: integer `0`"));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn load_rejects_zero_rate_limit_burst_size() {
-        let dir = make_temp_dir("invalid-rate-limit-burst-zero");
-        write(
-            &dir.join(DEFAULT_CONFIG_PATH),
-            br#"[rate_limit]
-enabled = true
-
-[rate_limit.auth]
-seconds_per_request = 1
-burst_size = 0
-"#,
-        );
-
-        let err = load_from_dir(&dir, None, false).unwrap_err();
-        assert!(err.to_string().contains("invalid value: integer `0`"));
-
-        let _ = std::fs::remove_dir_all(dir);
+    let absolute = absolutize_against_instance_root(base_dir, raw_path.to_string());
+    match query {
+        Some(query) => format!("sqlite://{absolute}?{query}"),
+        None => format!("sqlite://{absolute}"),
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, feature = "operations-cli"))]
+mod operations_cli_tests;

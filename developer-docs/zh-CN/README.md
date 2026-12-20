@@ -4,6 +4,18 @@ AsterYggdrasil 是自建 Minecraft 皮肤站和 Yggdrasil 认证服务器，不�
 
 这些文档描述当前实现和扩展约定。新增内容要围绕 Minecraft/Yggdrasil 业务建模，不要把旧模板里的云盘、文件分享、团队协作或通用 starter 叙事带回来。
 
+
+## 架构
+
+- [架构总览](./architecture/index.md) —— workspace crate、运行时模型、配置三轨、响应信封
+- [日志规范](./architecture/logging.md) —— 日志/审计分工、级别语义、字段纪律、禁记清单、脱敏回归
+- [服务模块所有权](./architecture/service-ownership.md) —— 子域布局、state trait、Forge 委托
+- [配置模型](./architecture/config-model.md) —— 三轨及其归属
+- [认证模型](./architecture/auth-model.md) —— 身份链、角色、operator 区域授权、玩家能力封禁
+- [缓存与失效](./architecture/caching.md) —— 缓存清单、写路径失效清单、删除网关护栏
+- [材质生命周期](./architecture/texture-lifecycle.md) —— 衣柜成员关系、公开库审核轮次、删除规则
+- [材质搜索](./architecture/texture-search.md) —— 数据库维护的搜索索引、各后端匹配语义、按相关度分页
+
 ## 核心原则
 
 - 先读现有 service、repository、DTO、OpenAPI、前端 service/page pattern，再动手。
@@ -46,6 +58,12 @@ AsterYggdrasil 是自建 Minecraft 皮肤站和 Yggdrasil 认证服务器，不�
 
 ## 后端扩展路径
 
+离线数据库迁移入口是 `src/cli/commands/database_migration/`，沿用 Drive 的 `Args → execute → Report → render` 与 plan/apply/verify/checkpoint 分层。产品保留 `plan.rs` 的完整表清单和依赖顺序、migration history、CLI 确认与呈现；共享复制内核下沉跟踪 [Forge #104](https://github.com/AsterCommunity/AsterForge/issues/104)。增加数据库表时同时更新 `plan.rs`、`tests/fixtures/database_migration.sql` 和 `tests/database_migration_cli/mod.rs` 中的 `TABLES`；真实 CLI 测试会检查全部表非空并逐列比较迁移结果。
+
+与 Drive 一致，apply 在目标库懒创建 `aster_cli_database_migrations`。此 CLI 私有检查点表不进入产品 entity/migration 集合，普通服务启动和只读预览不会创建它；MySQL 使用 InnoDB，保证数据与检查点进度一起提交。
+
+迁移测试使用 `cargo nextest run --locked --profile database --test test_database_migration_cli`，包含真实 PostgreSQL/MySQL 容器、六个跨库方向及其中断恢复；完整测试目标在 nextest 中串行执行。不同 Cargo feature 构建必须串行执行，或分别设置 `CARGO_TARGET_DIR`；这些 E2E 会启动 `target/debug/aster_yggdrasil`，其他 feature 构建可能在测试期间覆盖该二进制。日常全量回归使用 `cargo nextest run --locked --profile ci --workspace`。运维步骤见[部署总览](https://yggdrasil.astercosm.com/deployment/)。
+
 新增后端能力时按这个形状走：
 
 ```text
@@ -61,7 +79,7 @@ frontend-panel/src/services/   前端 service wrapper
 frontend-panel/src/pages/      需要时增加页面
 ```
 
-对象文件存储走 `src/object_storage/`，不要复活旧云盘文件模型。Yggdrasil 业务逻辑集中在 `src/services/yggdrasil_service/`，材质业务逻辑集中在 `src/services/texture_service/`，handler 只做认证、参数提取、调用 service、返回响应。
+材质文件存储走 `src/texture_storage/`，不要复活旧云盘文件模型。Yggdrasil 业务逻辑集中在 `src/services/yggdrasil_service/`，材质业务逻辑集中在 `src/services/texture_service/`，handler 只做认证、参数提取、调用 service、返回响应。
 
 ## Runtime Startup
 
@@ -78,7 +96,7 @@ frontend-panel/src/pages/      需要时增加页面
 3. `src/runtime/components.rs` 构建产品 runtime bundle，并注册后台任务、mail outbox、audit 和 database component。
 4. `AsterRuntime::builder().component(http).component(product_components).run().await` 运行服务，等待退出信号并按 component dependency graph 关闭。
 
-当前使用 `[deployment].profile = "single" | "cluster"` 选择部署策略，不维护 primary/follower 启动分支。`cluster` 要求 PostgreSQL/MySQL、Redis cache、Redis config-sync 和 S3/MinIO；Forge runtime 的 lease/claim 负责协调多实例后台任务，配置同步断线重连后会从 writer DB 全量 reconcile。
+当前使用 `[deployment].profile = "single" | "cluster"` 选择部署策略，不维护 primary/follower 启动分支。`cluster` 要求 PostgreSQL/MySQL、Redis cache、Redis config-sync 和 S3/MinIO；Forge runtime 的 lease/claim 负责协调多实例后台任务：定时维护任务组只在持有 `aster_yggdrasil.background_tasks` runtime lease 的实例上运行（其他实例 standby 重试），队列消费者以带 token 栅栏的租约认领单个任务。`tests/test_scheduled_lease_takeover.rs` 用两个应用实例（各自的连接池与缓存、共享一个数据库）钉住这一点：同时运行时只有一个主实例，主实例优雅停止会把 lease 交给 standby，崩溃的持有者在 TTL 过期后被接管。lease 没有 fencing：续租卡住超过 TTL 的主实例会一直运行到续租返回，因此需要保持实例时钟同步，且数据库在 TTL 内可达。配置同步断线重连后会从 writer DB 全量 reconcile。
 
 ## 优雅退出
 
@@ -111,33 +129,21 @@ audit runtime component、`audit_logs` 共享 schema、基础写入、批量写�
 
 ## 后台任务
 
-任务系统在 `src/services/task_service/` 和 `src/tasks/runtime.rs`。
+后台任务跑在 AsterForge 的任务队列(`aster_forge_tasks::TaskQueue`)上：表(`aster_forge_tasks`)、claim、租约和心跳、重试、取消和保留期都归 Forge。Yggdrasil 这一侧在 `src/services/ops/task/`(任务类型、请求路径上的 ensure、管理 API)和 `src/runtime/tasks.rs`(消费者和队列的 upkeep)。
 
-持久化的 `BackgroundTaskKind` 当前仍只有 `system_runtime`。具体系统任务通过 `SystemRuntimeTaskKind` 区分，当前包括：
+目前只有一种任务 `texture_preview_generate`(`TexturePreview`):在 `fallback` lane 上的 `TaskKind` 加 `TaskHandler`,三次尝试，只有数据库和存储故障会自动重试。预览端点用 `TaskQueue::ensure` 排队，同一个 hash 和渲染变体最多一个活动任务。Forge 自己的任务类型(账号清除)跑在 `TaskLaneName::MAINTENANCE` 上。每个 lane 每个进程最多同时跑 `background_task_max_concurrency` 个任务，整个集群也是这个上限；消费者每 `background_task_dispatch_interval_secs` 秒轮询一次，空闲时退避到 `background_task_dispatch_idle_max_interval_secs`。
 
-- `background-task-dispatch`
-- `system-health-check`
-- `auth-session-cleanup`
-- `external-auth-flow-cleanup`
-- `mail-outbox-dispatch`
-- `audit-cleanup`
-- `task-cleanup`
-- `yggdrasil-token-cleanup`
-- `yggdrasil-storage-consistency-check`
-- `yggdrasil-texture-cleanup`
+定时维护任务在 `src/runtime/tasks.rs` 里注册到 AsterForge 的租约组；它们的运行状态记在 AsterForge 的定时任务目录(`ScheduledTaskDbStore::statuses`),管理概览读的就是它。审计日志、邮件 outbox 和已结束任务的清理是同一组里的 AsterForge upkeep 任务(`com.astercosm.forge.audit.upkeep`、`com.astercosm.forge.mail.upkeep`、`com.astercosm.forge.tasks.upkeep`),保留天数分别是 `audit_log_retention_days`、`mail_outbox_retention_days` 和 `task_retention_days`;账号流程对已结束会话、启动器 token 和过期链接的清理也是同一组里的 upkeep(`com.astercosm.forge.auth.upkeep`);过期的外部登录流程同样由 AsterForge upkeep 清理(`com.astercosm.forge.auth.external.upkeep`)。
 
-Admin API 可以 list、retry、cleanup；普通用户任务 API 当前没有。新增业务 task kind 时，payload/result 类型、registry、retry 分类、初始 steps、presentation、可见性规则和测试要一起设计。
+Admin API 可以 list、retry、cancel、cleanup；普通用户任务 API 当前没有。新增任务类型时，实现 `TaskKind` 和 `TaskHandler`(payload、output、steps、lane、尝试次数、失败分类),在业务事务里用 `enqueue_in` 排队、提交后调用 `wake()`,把它加进 `BackgroundTaskKind` 和管理端展示，并在 `task_consumers` 里把 handler 注册到它的 lane 上。
 
 关键契约：
 
-- Claim 带 `processing_token` fence。
-- Worker 通过 heartbeat 续租。
-- 过期 worker 不能覆盖新 lease。
-- 优雅退出会把 processing task 放回 `retry`，不消耗 retry budget，也不写业务失败细节。
+- 任务至少执行一次，不保证恰好一次：租约丢失或结果提交前崩溃都会让 handler 再跑一次，所以副作用要幂等，或者放进 `on_finished_in` 和结果一起提交。
+- `TaskContext` 要求停下时 handler 就停(`ctx.ensure_active()?`);这次停止意味着什么由 Forge 根据自己的租约守卫决定。
 - Task presentation 使用稳定 message code，前端不解析 task payload 或 result blob。
-- 修改 dispatch 语义时，要补 claim、retry、cleanup、shutdown 行为测试。
 
-邮件 outbox 投递也是系统运行时任务，具体扩展规则见 [邮件运行时扩展](./mail-runtime.md)。
+邮件 outbox 投递跑在 AsterForge 的邮件 outbox 组件上，具体扩展规则见 [邮件运行时扩展](./mail-runtime.md)。
 
 Yggdrasil/authlib-injector 协议端点、鉴权、错误形状、Minecraft services 兼容层和测试要求见 [Yggdrasil API 实现说明](./yggdrasil-api.md)。
 
@@ -191,7 +197,7 @@ API contract 改动流程：
 命令：
 
 ```bash
-cargo test --features openapi --test generate_openapi
+cargo nextest run --profile ci --features openapi --test generate_openapi
 cd frontend-panel
 bun run generate-api
 ```
@@ -203,7 +209,7 @@ bun run generate-api
 约定：
 
 - `src/services/` 放 API wrapper。
-- `src/types/api.generated.ts` 是生成类型，`src/types/api.ts` 做统一 re-export 和别名。
+- `src/services/api.generated.ts` 是生成类型，`src/types/api.ts` 做统一 re-export 和别名。
 - `src/lib/presentation.ts` 放稳定 audit/task 展示格式化。
 - `src/pages/account/` 放登录后账号页面。
 - `src/pages/admin/` 放管理员页面。
@@ -215,13 +221,13 @@ Admin screen 应该保持信息密度适中、可扫描、可重复操作。Prof
 
 ## 测试
 
-常用命令：
+常用命令（测试需要先安装 [cargo-nextest](https://nexte.st/)，见 [CONTRIBUTING.md](https://github.com/AsterCommunity/AsterYggdrasil/blob/master/CONTRIBUTING.md)）：
 
 ```bash
 cargo fmt
 cargo check
-cargo test
-cargo test --features openapi --test generate_openapi
+cargo nextest run --profile ci
+cargo nextest run --profile ci --features openapi --test generate_openapi
 
 cd frontend-panel
 bun run check
@@ -232,19 +238,30 @@ bun run build
 常用目标测试：
 
 ```bash
-cargo test --test test_yggdrasil
-cargo test --test test_admin_tasks
-cargo test --test test_audit
-cargo test --test test_auth
-cargo test --test test_external_auth
-cargo test --test test_database_backends
-cargo test mail_template
-cargo test texture_service
-cargo test task_service::presentation
-cargo test shutdown_release_returns_processing_task_to_retry_without_failure_update
+cargo nextest run --profile ci --test test_yggdrasil
+cargo nextest run --profile ci --test test_admin_tasks
+cargo nextest run --profile ci --test test_audit
+cargo nextest run --profile ci --test test_auth
+cargo nextest run --profile ci --test test_external_auth
+cargo nextest run --profile ci --test test_database_backends
+cargo nextest run --profile ci mail_template
+cargo nextest run --profile ci services::texture::
+cargo nextest run --profile ci task::presentation
+cargo nextest run --profile ci shutdown_release_returns_processing_task_to_retry_without_failure_update
 ```
 
-改 migration、repository 或 SQL 时至少跑 SQLite 相关测试；涉及跨库语义时再跑 `ASTER_TEST_DATABASE_BACKEND=postgres|mysql cargo test --test test_database_backends`。改前端 service 或关键页面流程时跑 `bun run test`，涉及页面交互再跑对应 Playwright。
+改 migration、repository 或 SQL 时至少跑 SQLite 相关测试；涉及跨库语义时，对两个容器各跑一遍同一目标：
+
+```bash
+ASTER_TEST_DATABASE_BACKEND=postgres cargo nextest run --profile database --test test_database_backends
+ASTER_TEST_DATABASE_BACKEND=mysql cargo nextest run --profile database --test test_database_backends
+```
+
+改前端 service 或关键页面流程时跑 `bun run test`，涉及页面交互再跑对应 Playwright。
+
+`.config/nextest.toml` 定义了上面命令使用的 profile。`ci` 是 OpenAPI 与 coverage job 使用的 profile：只输出失败与慢测试、不重试、不 fail-fast。`database` 是集成 job 使用的 profile：固定 4 个测试线程，并为 testcontainers 启动保留慢测试超时窗口——单个测试跑满 4 个 120 s 周期仍未结束时会被终止并记为 `TIMEOUT`。
+
+渲染基准基线、参考环境和可比性规则见 [渲染基准基线](./render-benchmarks.md)。
 
 ## 产品边界检查清单
 

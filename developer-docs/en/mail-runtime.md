@@ -14,9 +14,9 @@ Main modules:
 | `src/services/mail_service.rs` | SMTP sender, memory sender, test mail, lettre transport. |
 | `src/entities/mail_outbox.rs` | `mail_outbox` SeaORM entity. |
 | `src/db/repository/mail_outbox_repo.rs` | Outbox claim, mark sent, retry, failed updates and queries. |
-| `src/services/mail_outbox_service.rs` | Enqueue, dispatch due, retry backoff, success/failure audit. |
+| `src/services/mail/outbox.rs` | Enqueue, dispatch due, retry backoff, success/failure audit. |
 | `src/services/mail_audit_service.rs` | Mail audit details and write helpers. |
-| `src/tasks/runtime.rs` | `mail-outbox-dispatch` scheduled runtime task registration. |
+| `src/runtime/tasks.rs` | `mail-outbox-dispatch` scheduled runtime task registration. |
 | `src/runtime/startup/` | Runtime assembly for SMTP sender, mail outbox drain, and shutdown dependencies. |
 
 ## Runtime Config
@@ -72,7 +72,7 @@ Template rendering must keep text and HTML values separate. User-controlled valu
 AsterYggdrasil flows should not send SMTP directly on the request path. Use:
 
 ```text
-mail_outbox_service::enqueue(...)
+mail::outbox::enqueue(...)
 ```
 
 This moves external side effects into the background runtime and avoids coupling request success to transient SMTP availability.
@@ -89,18 +89,11 @@ The risky case is the duplicate-send window: SMTP succeeds but database `mark_se
 
 ## Runtime Integration
 
-`mail-outbox-dispatch` is `SystemRuntimeTaskKind::MailOutboxDispatch`; its presentation code is `runtime_task_mail_outbox_dispatch`.
-
-Registration points:
-
-- `src/services/task_service/runtime.rs`
-- `src/services/task_service/types.rs`
-- `src/tasks/runtime.rs`
-- `frontend-panel/src/lib/presentation.ts`
-
-It is coordinated by the Forge runtime lease and scheduled task catalog, so only the instance holding
-the lease runs the current dispatch pass. Mail delivery is an external side effect; do not bypass that
-multi-instance guard.
+Mail delivery runs on AsterForge's mail outbox component (`mail_outbox`), not as a background task.
+Task-consuming roles mount it in `src/services/mail/outbox_runtime.rs`; `OutboxMailHandler` in
+`src/services/mail/outbox.rs` sends each claimed row. Forge's outbox store hands each row to one
+claiming instance at a time, so several instances can dispatch at once. Mail delivery is an external side effect; do not send
+outside the outbox.
 
 ## Admin Action And OpenAPI
 
@@ -160,9 +153,9 @@ When adding fields, update backend presentation and frontend presentation fallba
 Useful commands:
 
 ```bash
-cargo test mail_template
-cargo test --test test_audit mail_outbox_dispatch_records_delivery_audit_logs
-cargo test --features openapi --test generate_openapi
+cargo nextest run --profile ci mail_template
+cargo nextest run --profile ci --test test_audit mail_outbox_dispatch_records_delivery_audit_logs
+cargo nextest run --profile ci --features openapi --test generate_openapi
 
 cd frontend-panel
 bun run generate-api

@@ -18,7 +18,7 @@ permissions:
   id-token: write
 
 env:
-  REGISTRY_IMAGE_GHCR: ghcr.io/${{ github.repository_owner }}/asteryggdrasil
+  REGISTRY_IMAGE_GHCR: ghcr.io/astercommunity/asteryggdrasil
   DOCKERHUB_IMAGE_NAME: asteryggdrasil
   TEMP_IMAGE_TAG: build-${{ github.run_id }}
   PUBLISH_DOCKERHUB: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_dockerhub == true }}
@@ -33,40 +33,38 @@ jobs:
       matrix:
         include:
           - variant: default
-            features: server,cli
+            features: server,operations-cli
             suffix: ""
             platform: linux/amd64
             arch: amd64
             runner: ubuntu-latest
           - variant: default
-            features: server,cli
+            features: server,operations-cli
             suffix: ""
             platform: linux/arm64
             arch: arm64
             runner: ubuntu-24.04-arm
           - variant: metrics
-            features: server,cli,metrics
+            features: server,operations-cli,metrics
             suffix: "-metrics"
             platform: linux/amd64
             arch: amd64
             runner: ubuntu-latest
           - variant: metrics
-            features: server,cli,metrics
+            features: server,operations-cli,metrics
             suffix: "-metrics"
             platform: linux/arm64
             arch: arm64
             runner: ubuntu-24.04-arm
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
       - name: Set lowercase repository owner
         run: |
           echo "REPO_OWNER_LOWERCASE=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_ENV
           echo "REGISTRY_IMAGE_GHCR=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/asteryggdrasil" >> $GITHUB_ENV
+
+      - name: Checkout code
+        uses: actions/checkout@v6
 
       - name: Validate Docker Hub opt-in
         if: env.PUBLISH_DOCKERHUB == 'true'
@@ -104,12 +102,13 @@ jobs:
             ${{ env.REGISTRY_IMAGE_GHCR }}
           tags: |
             type=ref,event=tag,suffix=${{ matrix.suffix }}
-            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-rc') }}
-            type=raw,value=stable${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-rc') }}
-            type=raw,value=edge${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && (contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc')) }}
+            type=sha,prefix=sha-,format=short,suffix=${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
+            type=raw,value=stable${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
+            type=raw,value=edge${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && (contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc')) }}
           labels: |
             org.opencontainers.image.title=AsterYggdrasil
-            org.opencontainers.image.description=Self-hosted Minecraft skin site and Yggdrasil authentication server
+            org.opencontainers.image.description=Reusable Rust + React service foundation for Aster projects
             org.opencontainers.image.vendor=AsterCommunity
 
       - name: Prepare image tags
@@ -127,16 +126,6 @@ jobs:
             fi
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
-
-      - name: Resolve build version
-        id: build-version
-        run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            version="$GITHUB_REF_NAME"
-          else
-            version="$(git describe --tags --dirty --always)"
-          fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
         id: build-push
@@ -156,7 +145,7 @@ jobs:
             type=registry,ref=${{ env.REGISTRY_IMAGE_GHCR }}:buildcache-${{ matrix.variant }}-${{ matrix.arch }},mode=max
           build-args: |
             CARGO_FEATURES=${{ matrix.features }}
-            ASTER_BUILD_VERSION=${{ steps.build-version.outputs.version }}
+            ASTER_BUILD_REVISION=${{ github.sha }}
           provenance: true
           sbom: true
 
@@ -207,9 +196,10 @@ jobs:
           images: ${{ env.REGISTRY_IMAGE_GHCR }}
           tags: |
             type=ref,event=tag,suffix=${{ matrix.suffix }}
-            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-rc') }}
-            type=raw,value=stable${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-rc') }}
-            type=raw,value=edge${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && (contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc')) }}
+            type=sha,prefix=sha-,format=short,suffix=${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
+            type=raw,value=stable${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
+            type=raw,value=edge${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && (contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc')) }}
 
       - name: Extract Docker Hub metadata
         if: env.PUBLISH_DOCKERHUB == 'true'
@@ -219,9 +209,10 @@ jobs:
           images: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.DOCKERHUB_IMAGE_NAME }}
           tags: |
             type=ref,event=tag,suffix=${{ matrix.suffix }}
-            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-rc') }}
-            type=raw,value=stable${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-rc') }}
-            type=raw,value=edge${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && (contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc')) }}
+            type=sha,prefix=sha-,format=short,suffix=${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
+            type=raw,value=stable${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
+            type=raw,value=edge${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' && (contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc')) }}
 
       - name: Create multi-arch manifests
         id: manifests

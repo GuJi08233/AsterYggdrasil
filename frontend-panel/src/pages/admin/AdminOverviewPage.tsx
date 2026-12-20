@@ -3,11 +3,11 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ActivityTrendChart } from "@/components/admin/admin-overview-page/OverviewTrendChartContent";
 import { DateTimeText } from "@/components/common/DateTimeText";
+import { RefreshButton } from "@/components/common/RefreshButton";
 import { StatusIndicator } from "@/components/common/StatusIndicator";
 import { AdminPageShell } from "@/components/layout/AdminPageShell";
 import { AdminSurface } from "@/components/layout/AdminSurface";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Icon, type IconName } from "@/components/ui/icon";
 import { usePageTitle } from "@/hooks/usePageTitle";
 import {
@@ -17,7 +17,7 @@ import {
 } from "@/lib/audit";
 import { formatDurationSeconds } from "@/lib/dateTime";
 import { cn } from "@/lib/utils";
-import { adminPaths } from "@/routes/routePaths";
+import { adminPaths } from "@/router/routePaths";
 import { adminOverviewService } from "@/services/adminService";
 import { formatUnknownError } from "@/services/http";
 import { useAuthStore } from "@/stores/authStore";
@@ -158,7 +158,6 @@ function SystemHealthBanner({
 				],
 				status: "unhealthy",
 				summary: t("admin.overview.loadErrorTitle"),
-				task_id: null,
 			} satisfies AdminOverviewSystemHealthSummary)
 		: (health ??
 			({
@@ -166,7 +165,6 @@ function SystemHealthBanner({
 				components: [],
 				status: "unknown",
 				summary: null,
-				task_id: null,
 			} satisfies AdminOverviewSystemHealthSummary));
 	const presentation = systemHealthPresentation(currentHealth.status);
 	const isIssue =
@@ -242,25 +240,12 @@ function SystemHealthBanner({
 					</div>
 				</div>
 				{error ? (
-					<Button
-						variant="outline"
-						size="sm"
+					<RefreshButton
 						className="shrink-0 border-current/25 bg-background/45 hover:bg-background/70"
 						onClick={onRetry}
 					>
-						<Icon name="ArrowsClockwise" className="size-4" />
 						{t("admin.overview.retry")}
-					</Button>
-				) : currentHealth.task_id ? (
-					<Button
-						variant="outline"
-						size="sm"
-						className="shrink-0 border-current/25 bg-background/45 hover:bg-background/70"
-						render={<Link to={adminPaths.tasks} />}
-					>
-						<Icon name="ArrowSquareOut" className="size-4" />
-						{t("admin.overview.systemHealth.viewHistory")}
-					</Button>
+					</RefreshButton>
 				) : null}
 			</div>
 		</AdminSurface>
@@ -686,6 +671,7 @@ function SystemInfoPanel({
 		{
 			label: t("admin.overview.system.uptime"),
 			value: formatDurationSeconds(
+				t,
 				overview?.system_info.uptime_seconds,
 				loading ? "..." : t("admin.overview.system.unknown"),
 				i18n.language,

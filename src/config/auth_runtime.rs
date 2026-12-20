@@ -1,74 +1,241 @@
-//! Authentication runtime configuration helpers.
+//! Authentication runtime settings: the typed keys of the [`Auth`] group and the policies the
+//! auth services read, built from them.
+//!
+//! Token lifetimes are not part of a policy: the session code reads [`AUTH_ACCESS_TOKEN_TTL_SECS`]
+//! and [`AUTH_REFRESH_TOKEN_TTL_SECS`] when it issues a token, so a change applies to the next
+//! token.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::str::FromStr;
 
-use crate::config::RuntimeConfig;
-use crate::errors::{AsterError, Result};
-use aster_forge_config::{
-    normalize_bool_config_value, normalize_bounded_u64_config_value,
-    normalize_positive_u64_config_value, parse_single_string_enum_selection,
-    read_bool as forge_read_bool, read_bounded_u64, read_positive_u64 as forge_read_positive_u64,
+use aster_forge_auth::flows::RegistrationWindow;
+use aster_forge_auth::tokens::TokenLifetime;
+use aster_forge_auth::verification::{CooldownPeriod, TokenTtl};
+use aster_forge_config::ConfigValueProblem;
+use aster_forge_config::system::{
+    ConfigKey, ConfigReadError, ConfigValueLookup, ConfigValueType, SettingValue,
+    SyncConfigSnapshot, parse_single_string_enum_selection,
+};
+use aster_forge_utils::setting::{Bounded, Bounds, CountBounds, DurationBounds, Switch};
+use aster_forge_validation::email::policy::EmailPolicyList;
+
+use crate::config::definitions::{
+    CONFIG_CATEGORY_AUTH_CAPTCHA, CONFIG_CATEGORY_AUTH_EMAIL_POLICY, CONFIG_CATEGORY_AUTH_LOGIN,
+    CONFIG_CATEGORY_AUTH_RECOVERY, CONFIG_CATEGORY_AUTH_REGISTRATION, CONFIG_CATEGORY_AUTH_SESSION,
+    CONFIG_REGISTRY, Product,
 };
 
-pub use crate::config::definitions::{
-    AUTH_ACCESS_TOKEN_TTL_SECS_KEY, AUTH_ALLOW_LOCAL_LOGIN_KEY, AUTH_ALLOW_LOCAL_REGISTRATION_KEY,
-    AUTH_ALLOW_USER_REGISTRATION_KEY, AUTH_CAPTCHA_ENABLED_KEY,
-    AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED_KEY, AUTH_CAPTCHA_LENGTH_KEY,
-    AUTH_CAPTCHA_LOGIN_REQUIRED_KEY, AUTH_CAPTCHA_MAX_ATTEMPTS_KEY, AUTH_CAPTCHA_PRESET_KEY,
-    AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED_KEY, AUTH_CAPTCHA_REGISTER_REQUIRED_KEY,
-    AUTH_CAPTCHA_TTL_SECS_KEY, AUTH_CONTACT_CHANGE_TTL_SECS_KEY,
-    AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS_KEY, AUTH_COOKIE_SECURE_KEY,
-    AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK_KEY, AUTH_EMAIL_CODE_LOGIN_ENABLED_KEY,
-    AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS_KEY, AUTH_EMAIL_CODE_LOGIN_TTL_SECS_KEY,
-    AUTH_PASSKEY_LOGIN_ENABLED_KEY, AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS_KEY,
-    AUTH_PASSWORD_RESET_TTL_SECS_KEY, AUTH_REFRESH_TOKEN_TTL_SECS_KEY,
-    AUTH_REGISTER_ACTIVATION_ENABLED_KEY, AUTH_REGISTER_ACTIVATION_TTL_SECS_KEY,
-    AUTH_USER_INVITATION_TTL_SECS_KEY,
-};
+aster_forge_config::define_config_group! {
+    /// The authentication settings.
+    pub group Auth: ConfigGroup<Product>;
+    /// Access token lifetime in seconds.
+    pub const AUTH_ACCESS_TOKEN_TTL_SECS: TokenLifetime = ("auth_access_token_ttl_secs", TokenLifetime::secs::<900>)
+        .i18n("settings_item_auth_access_token_ttl_secs_label", "settings_item_auth_access_token_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_SESSION)
+        .described("Access token lifetime in seconds");
+    /// Refresh token lifetime in seconds.
+    pub const AUTH_REFRESH_TOKEN_TTL_SECS: TokenLifetime = ("auth_refresh_token_ttl_secs", TokenLifetime::secs::<604_800>)
+        .i18n("settings_item_auth_refresh_token_ttl_secs_label", "settings_item_auth_refresh_token_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_SESSION)
+        .described("Refresh token lifetime in seconds");
+    /// Allow users to register after the initial setup.
+    pub const AUTH_ALLOW_USER_REGISTRATION: Switch = ("auth_allow_user_registration", || Switch::from(true))
+        .i18n("settings_item_auth_allow_user_registration_label", "settings_item_auth_allow_user_registration_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_REGISTRATION)
+        .described("Allow users to register after the initial setup");
+    /// Allow user registration via username and password.
+    pub const AUTH_ALLOW_LOCAL_REGISTRATION: Switch = ("auth_allow_local_registration", || Switch::from(true))
+        .i18n("settings_item_auth_allow_local_registration_label", "settings_item_auth_allow_local_registration_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_REGISTRATION)
+        .described("Allow user registration via username and password");
+    /// Allow browser users to sign in with local site credentials.
+    pub const AUTH_ALLOW_LOCAL_LOGIN: Switch = ("auth_allow_local_login", || Switch::from(true))
+        .i18n("settings_item_auth_allow_local_login_label", "settings_item_auth_allow_local_login_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_LOGIN)
+        .described("Allow browser users to sign in with local site credentials");
+    /// Require activation before newly registered users can sign in.
+    pub const AUTH_REGISTER_ACTIVATION_ENABLED: Switch = ("auth_register_activation_enabled", || Switch::from(false))
+        .i18n("settings_item_auth_register_activation_enabled_label", "settings_item_auth_register_activation_enabled_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_REGISTRATION)
+        .described("Require activation before newly registered users can sign in")
+        .validated_with(crate::config::mail_only::check_register_activation);
+    /// How long a registration waits for its activation, in seconds (10 minutes to 30 days).
+    /// The flows' policy carries it, so a change applies to the next registration.
+    pub const AUTH_REGISTER_ACTIVATION_TTL_SECS: RegistrationWindow = ("auth_register_activation_ttl_secs", RegistrationWindow::secs::<86_400>)
+        .i18n("settings_item_auth_register_activation_ttl_secs_label", "settings_item_auth_register_activation_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_REGISTRATION)
+        .described("How long a registration waits for its activation, in seconds (600 to 2592000)");
+    /// User invitation token lifetime in seconds.
+    pub const AUTH_USER_INVITATION_TTL_SECS: TokenTtl = ("auth_user_invitation_ttl_secs", TokenTtl::secs::<604_800>)
+        .i18n("settings_item_auth_user_invitation_ttl_secs_label", "settings_item_auth_user_invitation_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_REGISTRATION)
+        .described("User invitation token lifetime in seconds");
+    /// Contact change confirmation token lifetime in seconds.
+    pub const AUTH_CONTACT_CHANGE_TTL_SECS: TokenTtl = ("auth_contact_change_ttl_secs", TokenTtl::secs::<86_400>)
+        .i18n("settings_item_auth_contact_change_ttl_secs_label", "settings_item_auth_contact_change_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_RECOVERY)
+        .described("Contact change confirmation token lifetime in seconds");
+    /// Password reset token lifetime in seconds.
+    pub const AUTH_PASSWORD_RESET_TTL_SECS: TokenTtl = ("auth_password_reset_ttl_secs", TokenTtl::secs::<3_600>)
+        .i18n("settings_item_auth_password_reset_ttl_secs_label", "settings_item_auth_password_reset_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_RECOVERY)
+        .described("Password reset token lifetime in seconds");
+    /// Minimum cooldown between contact verification sends in seconds.
+    pub const AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS: CooldownPeriod = ("auth_contact_verification_resend_cooldown_secs", CooldownPeriod::secs::<60>)
+        .i18n("settings_item_auth_contact_verification_resend_cooldown_secs_label", "settings_item_auth_contact_verification_resend_cooldown_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_RECOVERY)
+        .described("Minimum cooldown between contact verification sends in seconds");
+    /// Minimum cooldown between password reset requests in seconds.
+    pub const AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS: CooldownPeriod = ("auth_password_reset_request_cooldown_secs", CooldownPeriod::secs::<60>)
+        .i18n("settings_item_auth_password_reset_request_cooldown_secs_label", "settings_item_auth_password_reset_request_cooldown_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_RECOVERY)
+        .described("Minimum cooldown between password reset requests in seconds");
+    /// Enable email code login when mail plumbing is provided by the project.
+    pub const AUTH_EMAIL_CODE_LOGIN_ENABLED: Switch = ("auth_email_code_login_enabled", || Switch::from(false))
+        .i18n("settings_item_auth_email_code_login_enabled_label", "settings_item_auth_email_code_login_enabled_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_LOGIN)
+        .described("Enable email code login when mail plumbing is provided by the project")
+        .validated_with(crate::config::mail_only::check_email_code_login);
+    /// Enable passkey login when passkey plumbing is provided by the project.
+    pub const AUTH_PASSKEY_LOGIN_ENABLED: Switch = ("auth_passkey_login_enabled", || Switch::from(true))
+        .i18n("settings_item_auth_passkey_login_enabled_label", "settings_item_auth_passkey_login_enabled_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_LOGIN)
+        .described("Enable passkey login when passkey plumbing is provided by the project");
+    /// Enable visual captcha challenges for selected public authentication flows.
+    pub const AUTH_CAPTCHA_ENABLED: Switch = ("auth_captcha_enabled", || Switch::from(false))
+        .i18n("settings_item_auth_captcha_enabled_label", "settings_item_auth_captcha_enabled_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Enable visual captcha challenges for selected public authentication flows");
+    /// Require captcha verification for local password login when captcha is enabled.
+    pub const AUTH_CAPTCHA_LOGIN_REQUIRED: Switch = ("auth_captcha_login_required", || Switch::from(true))
+        .i18n("settings_item_auth_captcha_login_required_label", "settings_item_auth_captcha_login_required_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Require captcha verification for local password login when captcha is enabled");
+    /// Require captcha verification for public self-registration when captcha is enabled.
+    pub const AUTH_CAPTCHA_REGISTER_REQUIRED: Switch = ("auth_captcha_register_required", || Switch::from(true))
+        .i18n("settings_item_auth_captcha_register_required_label", "settings_item_auth_captcha_register_required_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Require captcha verification for public self-registration when captcha is enabled");
+    /// Require captcha verification when accepting a user invitation.
+    pub const AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED: Switch = ("auth_captcha_invitation_accept_required", || Switch::from(true))
+        .i18n("settings_item_auth_captcha_invitation_accept_required_label", "settings_item_auth_captcha_invitation_accept_required_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Require captcha verification when accepting a user invitation");
+    /// Require captcha verification before resending registration activation email.
+    pub const AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED: Switch = ("auth_captcha_register_activation_resend_required", || Switch::from(true))
+        .i18n("settings_item_auth_captcha_register_activation_resend_required_label", "settings_item_auth_captcha_register_activation_resend_required_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Require captcha verification before resending registration activation email");
+    /// Captcha rendering preset controlling distortion and visual noise.
+    pub const AUTH_CAPTCHA_PRESET: CaptchaRenderPreset = ("auth_captcha_preset", || CaptchaRenderPreset::Balanced)
+        .i18n("settings_item_auth_captcha_preset_label", "settings_item_auth_captcha_preset_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Captcha rendering preset controlling distortion and visual noise");
+    /// Captcha challenge lifetime in seconds.
+    pub const AUTH_CAPTCHA_TTL_SECS: CaptchaTtl = ("auth_captcha_ttl_secs", CaptchaTtl::secs::<120>)
+        .i18n("settings_item_auth_captcha_ttl_secs_label", "settings_item_auth_captcha_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Captcha challenge lifetime in seconds");
+    /// Number of characters in generated captcha challenges.
+    pub const AUTH_CAPTCHA_LENGTH: CaptchaLength = ("auth_captcha_length", CaptchaLength::new::<5>)
+        .i18n("settings_item_auth_captcha_length_label", "settings_item_auth_captcha_length_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Number of characters in generated captcha challenges");
+    /// Maximum answer attempts before a captcha challenge is consumed.
+    pub const AUTH_CAPTCHA_MAX_ATTEMPTS: CaptchaAttempts = ("auth_captcha_max_attempts", CaptchaAttempts::new::<3>)
+        .i18n("settings_item_auth_captcha_max_attempts_label", "settings_item_auth_captcha_max_attempts_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_CAPTCHA)
+        .described("Maximum answer attempts before a captcha challenge is consumed");
+    /// Allow email code fallback for TOTP challenges.
+    pub const AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK: Switch = ("auth_email_code_login_allow_totp_fallback", || Switch::from(false))
+        .i18n("settings_item_auth_email_code_login_allow_totp_fallback_label", "settings_item_auth_email_code_login_allow_totp_fallback_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_LOGIN)
+        .described("Allow email code fallback for TOTP challenges");
+    /// Email login code lifetime in seconds.
+    pub const AUTH_EMAIL_CODE_LOGIN_TTL_SECS: TokenTtl = ("auth_email_code_login_ttl_secs", TokenTtl::secs::<600>)
+        .i18n("settings_item_auth_email_code_login_ttl_secs_label", "settings_item_auth_email_code_login_ttl_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_LOGIN)
+        .described("Email login code lifetime in seconds");
+    /// Minimum cooldown between email login code sends in seconds.
+    pub const AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS: CooldownPeriod = ("auth_email_code_login_resend_cooldown_secs", CooldownPeriod::secs::<60>)
+        .i18n("settings_item_auth_email_code_login_resend_cooldown_secs_label", "settings_item_auth_email_code_login_resend_cooldown_secs_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_LOGIN)
+        .described("Minimum cooldown between email login code sends in seconds");
+    /// Allowed local-account email addresses and exact ASCII domains. Empty means no allowlist restriction.
+    pub const AUTH_LOCAL_EMAIL_ALLOWLIST: EmailPolicyList = ("auth_local_email_allowlist", EmailPolicyList::default)
+        .i18n("settings_item_auth_local_email_allowlist_label", "settings_item_auth_local_email_allowlist_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_EMAIL_POLICY)
+        .described("Allowed local-account email addresses and exact ASCII domains. Empty means no allowlist restriction");
+    /// Blocked local-account email addresses and exact ASCII domains. Blocklist wins over allowlist.
+    pub const AUTH_LOCAL_EMAIL_BLOCKLIST: EmailPolicyList = ("auth_local_email_blocklist", EmailPolicyList::default)
+        .i18n("settings_item_auth_local_email_blocklist_label", "settings_item_auth_local_email_blocklist_desc")
+        .in_category(CONFIG_CATEGORY_AUTH_EMAIL_POLICY)
+        .described("Blocked local-account email addresses and exact ASCII domains. Blocklist wins over allowlist");
+}
 
-pub const DEFAULT_AUTH_COOKIE_SECURE: bool = true;
-pub const DEFAULT_AUTH_ALLOW_USER_REGISTRATION: bool = true;
-pub const DEFAULT_AUTH_ALLOW_LOCAL_REGISTRATION: bool = true;
-pub const DEFAULT_AUTH_ALLOW_LOCAL_LOGIN: bool = true;
-pub const DEFAULT_AUTH_REGISTER_ACTIVATION_ENABLED: bool = true;
-pub const DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS: u64 = 900;
-pub const DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS: u64 = 604800;
-pub const DEFAULT_AUTH_REGISTER_ACTIVATION_TTL_SECS: u64 = 86_400;
-pub const DEFAULT_AUTH_USER_INVITATION_TTL_SECS: u64 = 7 * 86_400;
-pub const DEFAULT_AUTH_CONTACT_CHANGE_TTL_SECS: u64 = 86_400;
-pub const DEFAULT_AUTH_PASSWORD_RESET_TTL_SECS: u64 = 3_600;
-pub const DEFAULT_AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS: u64 = 60;
-pub const DEFAULT_AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS: u64 = 60;
-pub const DEFAULT_AUTH_EMAIL_CODE_LOGIN_ENABLED: bool = false;
-pub const DEFAULT_AUTH_PASSKEY_LOGIN_ENABLED: bool = true;
-pub const DEFAULT_AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK: bool = false;
-pub const DEFAULT_AUTH_EMAIL_CODE_LOGIN_TTL_SECS: u64 = 600;
-pub const DEFAULT_AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS: u64 = 60;
-pub const DEFAULT_AUTH_CAPTCHA_ENABLED: bool = false;
-pub const DEFAULT_AUTH_CAPTCHA_LOGIN_REQUIRED: bool = true;
-pub const DEFAULT_AUTH_CAPTCHA_REGISTER_REQUIRED: bool = true;
-pub const DEFAULT_AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED: bool = true;
-pub const DEFAULT_AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED: bool = true;
-pub const DEFAULT_AUTH_CAPTCHA_TTL_SECS: u64 = 120;
-pub const DEFAULT_AUTH_CAPTCHA_PRESET: CaptchaRenderPreset = CaptchaRenderPreset::Balanced;
-pub const DEFAULT_AUTH_CAPTCHA_LENGTH: u64 = 5;
-pub const DEFAULT_AUTH_CAPTCHA_MAX_ATTEMPTS: u64 = 3;
-pub const MIN_AUTH_CAPTCHA_LENGTH: u64 = 4;
-pub const MAX_AUTH_CAPTCHA_LENGTH: u64 = 8;
-pub const MIN_AUTH_CAPTCHA_MAX_ATTEMPTS: u64 = 1;
-pub const MAX_AUTH_CAPTCHA_MAX_ATTEMPTS: u64 = 10;
+/// The CAPTCHA answer lifetime: 1 second to 1 hour.
+#[derive(Debug)]
+pub enum CaptchaTtlBounds {}
 
+impl Bounds for CaptchaTtlBounds {
+    const MIN: u64 = 1;
+    const MAX: u64 = 60 * 60;
+    const NAME: &'static str = "captcha lifetime (seconds)";
+}
+
+impl DurationBounds for CaptchaTtlBounds {}
+
+/// A value of [`CaptchaTtlBounds`].
+pub type CaptchaTtl = Bounded<CaptchaTtlBounds>;
+
+/// The CAPTCHA code length: 4 to 8 characters.
+#[derive(Debug)]
+pub enum CaptchaLengthBounds {}
+
+impl Bounds for CaptchaLengthBounds {
+    const MIN: u64 = 4;
+    const MAX: u64 = 8;
+    const NAME: &'static str = "captcha length (characters)";
+}
+
+impl CountBounds for CaptchaLengthBounds {}
+
+/// A value of [`CaptchaLengthBounds`].
+pub type CaptchaLength = Bounded<CaptchaLengthBounds>;
+
+/// The answers a CAPTCHA challenge accepts: 1 to 10.
+#[derive(Debug)]
+pub enum CaptchaAttemptsBounds {}
+
+impl Bounds for CaptchaAttemptsBounds {
+    const MIN: u64 = 1;
+    const MAX: u64 = 10;
+    const NAME: &'static str = "captcha attempts";
+}
+
+impl CountBounds for CaptchaAttemptsBounds {}
+
+/// A value of [`CaptchaAttemptsBounds`].
+pub type CaptchaAttempts = Bounded<CaptchaAttemptsBounds>;
+
+/// Difficulty preset for CAPTCHA image rendering; maps to concrete render
+/// parameters via [`CaptchaRenderPreset::render_params`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptchaRenderPreset {
+    /// Low distortion, generous letter spacing: easiest for humans.
     Readable,
+    /// Middle ground between readability and bot resistance (the default).
     Balanced,
+    /// Heavy distortion, noise, and compression: hardest to solve.
     Hardened,
 }
 
 impl CaptchaRenderPreset {
+    /// Every preset in canonical order, used for validation and schema docs.
     pub const ALL: [Self; 3] = [Self::Readable, Self::Balanced, Self::Hardened];
 
+    /// Lowercase name as stored in the runtime config value.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Readable => "readable",
@@ -77,15 +244,14 @@ impl CaptchaRenderPreset {
         }
     }
 
-    fn parse_value(value: &str) -> Option<Self> {
-        match value.trim() {
-            "readable" => Some(Self::Readable),
-            "balanced" => Some(Self::Balanced),
-            "hardened" => Some(Self::Hardened),
-            _ => None,
-        }
+    fn from_name(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.as_str() == value.trim())
     }
 
+    /// Concrete image render parameters (height, noise, distortion, JPEG
+    /// compression) for this preset.
     pub const fn render_params(self) -> CaptchaRenderParams {
         match self {
             Self::Readable => CaptchaRenderParams {
@@ -116,810 +282,227 @@ impl CaptchaRenderPreset {
     }
 }
 
+/// One of the preset names, surrounding whitespace ignored; any other shape, a JSON array
+/// included, is refused (Forge dropped the one-item-array compat).
 impl FromStr for CaptchaRenderPreset {
-    type Err = AsterError;
+    type Err = ConfigValueProblem;
 
-    fn from_str(value: &str) -> Result<Self> {
-        Self::parse_value(value).ok_or_else(|| {
-            AsterError::validation_error(
-                "captcha render preset must be one of: readable, balanced, hardened",
-            )
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        parse_single_string_enum_selection(value, "readable, balanced, hardened", Self::from_name)
+    }
+}
+
+impl fmt::Display for CaptchaRenderPreset {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl SettingValue for CaptchaRenderPreset {
+    const VALUE_TYPE: ConfigValueType = ConfigValueType::StringEnum;
+}
+
+/// Concrete CAPTCHA image render parameters selected by a preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptchaRenderParams {
+    /// Captcha image height in pixels.
+    pub height: u32,
+    /// Text complexity level (letter style/overlap) used by the renderer.
+    pub complexity: u32,
+    /// JPEG compression quality (0-100); lower quality adds noise.
+    pub compression: u32,
+    /// Number of interference lines drawn across the image.
+    pub interference_lines: u32,
+    /// Number of interference ellipses drawn across the image.
+    pub interference_ellipses: u32,
+    /// Text distortion intensity level applied by the renderer.
+    pub distortion: u32,
+}
+
+/// Core account auth switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeAuthPolicy {
+    /// Whether self-registration is open.
+    pub allow_user_registration: bool,
+    /// Whether local username/password registration is enabled.
+    pub allow_local_registration: bool,
+    /// Whether local username/password browser login is enabled.
+    pub allow_local_login: bool,
+    /// Whether passkey (WebAuthn) login is available.
+    pub passkey_login_enabled: bool,
+    /// Whether new accounts must activate via emailed link.
+    pub register_activation_enabled: bool,
+}
+
+impl RuntimeAuthPolicy {
+    /// The policy the stored settings give.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigReadError`] of a stored value that does not parse.
+    pub fn build(values: &SyncConfigSnapshot<Product>) -> Result<Self, ConfigReadError> {
+        Ok(Self {
+            allow_user_registration: AUTH_ALLOW_USER_REGISTRATION.read(values)?.get(),
+            allow_local_registration: AUTH_ALLOW_LOCAL_REGISTRATION.read(values)?.get(),
+            allow_local_login: AUTH_ALLOW_LOCAL_LOGIN.read(values)?.get(),
+            passkey_login_enabled: AUTH_PASSKEY_LOGIN_ENABLED.read(values)?.get(),
+            register_activation_enabled: AUTH_REGISTER_ACTIVATION_ENABLED.read(values)?.get(),
         })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CaptchaRenderParams {
-    pub height: u32,
-    pub complexity: u32,
-    pub compression: u32,
-    pub interference_lines: u32,
-    pub interference_ellipses: u32,
-    pub distortion: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeAuthPolicy {
-    pub cookie_secure: bool,
-    pub allow_user_registration: bool,
-    pub allow_local_registration: bool,
-    pub allow_local_login: bool,
-    pub passkey_login_enabled: bool,
-    pub register_activation_enabled: bool,
-    pub access_token_ttl_secs: u64,
-    pub refresh_token_ttl_secs: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeContactVerificationPolicy {
-    pub register_activation_ttl_secs: u64,
-    pub contact_change_ttl_secs: u64,
-    pub resend_cooldown_secs: u64,
-    pub password_reset_ttl_secs: u64,
-    pub password_reset_request_cooldown_secs: u64,
-}
-
+/// Email-code login settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeEmailCodeLoginPolicy {
+    /// Whether email-code login is available at all.
     pub enabled: bool,
+    /// Whether users with TOTP may fall back to a TOTP code when email
+    /// delivery is unavailable.
     pub allow_totp_fallback: bool,
+    /// Login code lifetime, in seconds.
     pub ttl_secs: u64,
+    /// Minimum interval between code resends, in seconds.
     pub resend_cooldown_secs: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeCaptchaPolicy {
-    pub enabled: bool,
-    pub login_required: bool,
-    pub register_required: bool,
-    pub invitation_accept_required: bool,
-    pub register_activation_resend_required: bool,
-    pub ttl_secs: u64,
-    pub preset: CaptchaRenderPreset,
-    pub length: u64,
-    pub max_attempts: u64,
-}
-
-impl RuntimeAuthPolicy {
-    pub fn from_runtime_config(runtime_config: &RuntimeConfig) -> Self {
-        let cookie_secure = forge_read_bool(
-            runtime_config,
-            AUTH_COOKIE_SECURE_KEY,
-            DEFAULT_AUTH_COOKIE_SECURE,
-        );
-        let allow_user_registration = forge_read_bool(
-            runtime_config,
-            AUTH_ALLOW_USER_REGISTRATION_KEY,
-            DEFAULT_AUTH_ALLOW_USER_REGISTRATION,
-        );
-        let allow_local_registration = forge_read_bool(
-            runtime_config,
-            AUTH_ALLOW_LOCAL_REGISTRATION_KEY,
-            DEFAULT_AUTH_ALLOW_LOCAL_REGISTRATION,
-        );
-        let allow_local_login = forge_read_bool(
-            runtime_config,
-            AUTH_ALLOW_LOCAL_LOGIN_KEY,
-            DEFAULT_AUTH_ALLOW_LOCAL_LOGIN,
-        );
-        let register_activation_enabled = forge_read_bool(
-            runtime_config,
-            AUTH_REGISTER_ACTIVATION_ENABLED_KEY,
-            DEFAULT_AUTH_REGISTER_ACTIVATION_ENABLED,
-        );
-        let passkey_login_enabled = forge_read_bool(
-            runtime_config,
-            AUTH_PASSKEY_LOGIN_ENABLED_KEY,
-            DEFAULT_AUTH_PASSKEY_LOGIN_ENABLED,
-        );
-
-        let access_token_ttl_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_ACCESS_TOKEN_TTL_SECS_KEY,
-            DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS,
-        );
-
-        let refresh_token_ttl_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_REFRESH_TOKEN_TTL_SECS_KEY,
-            DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS,
-        );
-
-        Self {
-            cookie_secure,
-            allow_user_registration,
-            allow_local_registration,
-            allow_local_login,
-            passkey_login_enabled,
-            register_activation_enabled,
-            access_token_ttl_secs,
-            refresh_token_ttl_secs,
-        }
-    }
-}
-
-impl RuntimeContactVerificationPolicy {
-    pub fn from_runtime_config(runtime_config: &RuntimeConfig) -> Self {
-        let register_activation_ttl_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_REGISTER_ACTIVATION_TTL_SECS_KEY,
-            DEFAULT_AUTH_REGISTER_ACTIVATION_TTL_SECS,
-        );
-        let contact_change_ttl_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_CONTACT_CHANGE_TTL_SECS_KEY,
-            DEFAULT_AUTH_CONTACT_CHANGE_TTL_SECS,
-        );
-        let password_reset_ttl_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_PASSWORD_RESET_TTL_SECS_KEY,
-            DEFAULT_AUTH_PASSWORD_RESET_TTL_SECS,
-        );
-        let resend_cooldown_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS_KEY,
-            DEFAULT_AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS,
-        );
-        let password_reset_request_cooldown_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS_KEY,
-            DEFAULT_AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS,
-        );
-
-        Self {
-            register_activation_ttl_secs,
-            contact_change_ttl_secs,
-            resend_cooldown_secs,
-            password_reset_ttl_secs,
-            password_reset_request_cooldown_secs,
-        }
-    }
 }
 
 impl RuntimeEmailCodeLoginPolicy {
-    pub fn from_runtime_config(runtime_config: &RuntimeConfig) -> Self {
-        let enabled = forge_read_bool(
-            runtime_config,
-            AUTH_EMAIL_CODE_LOGIN_ENABLED_KEY,
-            DEFAULT_AUTH_EMAIL_CODE_LOGIN_ENABLED,
-        );
-        let allow_totp_fallback = forge_read_bool(
-            runtime_config,
-            AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK_KEY,
-            DEFAULT_AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK,
-        );
-        let ttl_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_EMAIL_CODE_LOGIN_TTL_SECS_KEY,
-            DEFAULT_AUTH_EMAIL_CODE_LOGIN_TTL_SECS,
-        );
-        let resend_cooldown_secs = forge_read_positive_u64(
-            runtime_config,
-            AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS_KEY,
-            DEFAULT_AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS,
-        );
-
-        Self {
-            enabled,
-            allow_totp_fallback,
-            ttl_secs,
-            resend_cooldown_secs,
-        }
+    /// The settings the stored values give.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigReadError`] of a stored value that does not parse.
+    pub fn build(values: &SyncConfigSnapshot<Product>) -> Result<Self, ConfigReadError> {
+        Ok(Self {
+            enabled: AUTH_EMAIL_CODE_LOGIN_ENABLED.read(values)?.get(),
+            allow_totp_fallback: AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK
+                .read(values)?
+                .get(),
+            ttl_secs: AUTH_EMAIL_CODE_LOGIN_TTL_SECS.read(values)?.as_secs(),
+            resend_cooldown_secs: AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS
+                .read(values)?
+                .as_secs(),
+        })
     }
 }
 
+/// CAPTCHA challenge settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeCaptchaPolicy {
+    /// Whether the CAPTCHA master switch is on.
+    pub enabled: bool,
+    /// Whether login should require a CAPTCHA (when enabled).
+    pub login_required: bool,
+    /// Whether registration should require a CAPTCHA (when enabled).
+    pub register_required: bool,
+    /// Whether invitation acceptance should require a CAPTCHA (when enabled).
+    pub invitation_accept_required: bool,
+    /// Whether resending register activation mail should require a CAPTCHA
+    /// (when enabled).
+    pub register_activation_resend_required: bool,
+    /// CAPTCHA answer lifetime, in seconds.
+    pub ttl_secs: u64,
+    /// Image difficulty preset.
+    pub preset: CaptchaRenderPreset,
+    /// CAPTCHA code length, in characters.
+    pub length: u64,
+    /// Verification attempts allowed per challenge.
+    pub max_attempts: u64,
+}
+
 impl RuntimeCaptchaPolicy {
-    pub fn from_runtime_config(runtime_config: &RuntimeConfig) -> Self {
-        Self::from_runtime_config_with_overrides(runtime_config, &BTreeMap::new())
+    /// The settings the stored values give.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigReadError`] of a stored value that does not parse.
+    pub fn build(values: &SyncConfigSnapshot<Product>) -> Result<Self, ConfigReadError> {
+        Ok(Self {
+            enabled: AUTH_CAPTCHA_ENABLED.read(values)?.get(),
+            login_required: AUTH_CAPTCHA_LOGIN_REQUIRED.read(values)?.get(),
+            register_required: AUTH_CAPTCHA_REGISTER_REQUIRED.read(values)?.get(),
+            invitation_accept_required: AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED.read(values)?.get(),
+            register_activation_resend_required: AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED
+                .read(values)?
+                .get(),
+            ttl_secs: AUTH_CAPTCHA_TTL_SECS.read(values)?.as_secs(),
+            preset: AUTH_CAPTCHA_PRESET.read(values)?,
+            length: AUTH_CAPTCHA_LENGTH.read(values)?.into(),
+            max_attempts: AUTH_CAPTCHA_MAX_ATTEMPTS.read(values)?.into(),
+        })
     }
 
-    pub fn from_runtime_config_with_overrides(
-        runtime_config: &RuntimeConfig,
-        overrides: &BTreeMap<String, String>,
-    ) -> Self {
-        let get = |key: &str| {
-            overrides
-                .get(key)
-                .cloned()
-                .or_else(|| runtime_config.get(key))
-        };
-        let enabled = forge_read_bool(&get, AUTH_CAPTCHA_ENABLED_KEY, DEFAULT_AUTH_CAPTCHA_ENABLED);
-        let login_required = forge_read_bool(
-            &get,
-            AUTH_CAPTCHA_LOGIN_REQUIRED_KEY,
-            DEFAULT_AUTH_CAPTCHA_LOGIN_REQUIRED,
-        );
-        let register_required = forge_read_bool(
-            &get,
-            AUTH_CAPTCHA_REGISTER_REQUIRED_KEY,
-            DEFAULT_AUTH_CAPTCHA_REGISTER_REQUIRED,
-        );
-        let invitation_accept_required = forge_read_bool(
-            &get,
-            AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED_KEY,
-            DEFAULT_AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED,
-        );
-        let register_activation_resend_required = forge_read_bool(
-            &get,
-            AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED_KEY,
-            DEFAULT_AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED,
-        );
-        let ttl_secs = forge_read_positive_u64(
-            &get,
-            AUTH_CAPTCHA_TTL_SECS_KEY,
-            DEFAULT_AUTH_CAPTCHA_TTL_SECS,
-        );
-        let preset = read_captcha_render_preset_from(&get);
-        let length = read_bounded_u64(
-            &get,
-            AUTH_CAPTCHA_LENGTH_KEY,
-            DEFAULT_AUTH_CAPTCHA_LENGTH,
-            MIN_AUTH_CAPTCHA_LENGTH,
-            MAX_AUTH_CAPTCHA_LENGTH,
-        );
-        let max_attempts = read_bounded_u64(
-            &get,
-            AUTH_CAPTCHA_MAX_ATTEMPTS_KEY,
-            DEFAULT_AUTH_CAPTCHA_MAX_ATTEMPTS,
-            MIN_AUTH_CAPTCHA_MAX_ATTEMPTS,
-            MAX_AUTH_CAPTCHA_MAX_ATTEMPTS,
-        );
-
-        Self {
-            enabled,
-            login_required,
-            register_required,
-            invitation_accept_required,
-            register_activation_resend_required,
-            ttl_secs,
-            preset,
-            length,
-            max_attempts,
-        }
+    /// This policy with the values of `pending` (keys to stored text, as an admin submitted them
+    /// for a preview) in place of the stored ones; a key `pending` does not name keeps its value.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigReadError`] of a pending value that does not parse.
+    pub fn with_pending(
+        &self,
+        pending: &BTreeMap<String, String>,
+    ) -> Result<Self, ConfigReadError> {
+        let lookup = CONFIG_REGISTRY.lookup(|key: &str| pending.get(key).cloned());
+        Ok(Self {
+            enabled: pending_or(pending, &AUTH_CAPTCHA_ENABLED, &lookup)?
+                .map_or(self.enabled, Switch::get),
+            login_required: pending_or(pending, &AUTH_CAPTCHA_LOGIN_REQUIRED, &lookup)?
+                .map_or(self.login_required, Switch::get),
+            register_required: pending_or(pending, &AUTH_CAPTCHA_REGISTER_REQUIRED, &lookup)?
+                .map_or(self.register_required, Switch::get),
+            invitation_accept_required: pending_or(
+                pending,
+                &AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED,
+                &lookup,
+            )?
+            .map_or(self.invitation_accept_required, Switch::get),
+            register_activation_resend_required: pending_or(
+                pending,
+                &AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED,
+                &lookup,
+            )?
+            .map_or(self.register_activation_resend_required, Switch::get),
+            ttl_secs: pending_or(pending, &AUTH_CAPTCHA_TTL_SECS, &lookup)?
+                .map_or(self.ttl_secs, CaptchaTtl::as_secs),
+            preset: pending_or(pending, &AUTH_CAPTCHA_PRESET, &lookup)?.unwrap_or(self.preset),
+            length: pending_or(pending, &AUTH_CAPTCHA_LENGTH, &lookup)?
+                .map_or(self.length, u64::from),
+            max_attempts: pending_or(pending, &AUTH_CAPTCHA_MAX_ATTEMPTS, &lookup)?
+                .map_or(self.max_attempts, u64::from),
+        })
     }
 
+    /// Whether login should present a CAPTCHA: requires the master switch.
     pub fn login_required(&self) -> bool {
         self.enabled && self.login_required
     }
 
+    /// Whether registration should present a CAPTCHA: requires the master
+    /// switch.
     pub fn register_required(&self) -> bool {
         self.enabled && self.register_required
     }
 
+    /// Whether accepting a user invitation should present a CAPTCHA: requires
+    /// the master switch.
     pub fn invitation_accept_required(&self) -> bool {
         self.enabled && self.invitation_accept_required
     }
 
+    /// Whether resending register activation mail should present a CAPTCHA:
+    /// requires the master switch.
     pub fn register_activation_resend_required(&self) -> bool {
         self.enabled && self.register_activation_resend_required
     }
 }
 
-pub fn normalize_cookie_secure_config_value(value: &str) -> Result<String> {
-    normalize_auth_bool_config_value(AUTH_COOKIE_SECURE_KEY, value)
-}
-
-pub fn normalize_allow_user_registration_config_value(value: &str) -> Result<String> {
-    normalize_auth_bool_config_value(AUTH_ALLOW_USER_REGISTRATION_KEY, value)
-}
-
-pub fn normalize_register_activation_enabled_config_value(value: &str) -> Result<String> {
-    normalize_auth_bool_config_value(AUTH_REGISTER_ACTIVATION_ENABLED_KEY, value)
-}
-
-pub fn normalize_email_code_login_bool_config_value(key: &str, value: &str) -> Result<String> {
-    normalize_auth_bool_config_value(key, value)
-}
-
-pub fn normalize_auth_bool_config_value(key: &str, value: &str) -> Result<String> {
-    normalize_bool_config_value(key, value).map_err(Into::into)
-}
-
-pub fn normalize_token_ttl_config_value(key: &str, value: &str) -> Result<String> {
-    normalize_positive_u64_config_value(key, value).map_err(Into::into)
-}
-
-pub fn normalize_captcha_length_config_value(value: &str) -> Result<String> {
-    normalize_bounded_u64_config_value(
-        AUTH_CAPTCHA_LENGTH_KEY,
-        value,
-        MIN_AUTH_CAPTCHA_LENGTH,
-        MAX_AUTH_CAPTCHA_LENGTH,
-    )
-    .map_err(Into::into)
-}
-
-pub fn normalize_captcha_preset_config_value(value: &str) -> Result<String> {
-    let selected = parse_captcha_preset_selection(value)?;
-    Ok(selected.as_str().to_string())
-}
-
-pub fn normalize_captcha_max_attempts_config_value(value: &str) -> Result<String> {
-    normalize_bounded_u64_config_value(
-        AUTH_CAPTCHA_MAX_ATTEMPTS_KEY,
-        value,
-        MIN_AUTH_CAPTCHA_MAX_ATTEMPTS,
-        MAX_AUTH_CAPTCHA_MAX_ATTEMPTS,
-    )
-    .map_err(Into::into)
-}
-
-pub fn user_invitation_ttl_secs(runtime_config: &RuntimeConfig) -> u64 {
-    forge_read_positive_u64(
-        runtime_config,
-        AUTH_USER_INVITATION_TTL_SECS_KEY,
-        DEFAULT_AUTH_USER_INVITATION_TTL_SECS,
-    )
-}
-
-fn read_captcha_render_preset_from<F>(get: &F) -> CaptchaRenderPreset
-where
-    F: Fn(&str) -> Option<String>,
-{
-    match get(AUTH_CAPTCHA_PRESET_KEY) {
-        Some(raw) => match parse_captcha_preset_selection(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(
-                    key = AUTH_CAPTCHA_PRESET_KEY,
-                    value = %raw,
-                    error = %error,
-                    "invalid runtime captcha preset config; using default"
-                );
-                DEFAULT_AUTH_CAPTCHA_PRESET
-            }
-        },
-        None => DEFAULT_AUTH_CAPTCHA_PRESET,
+/// The pending value of `key`, read from `lookup`, when `pending` names it.
+fn pending_or<T: SettingValue>(
+    pending: &BTreeMap<String, String>,
+    key: &ConfigKey<T, Product>,
+    lookup: &impl ConfigValueLookup<Product>,
+) -> Result<Option<T>, ConfigReadError> {
+    if pending.contains_key(key.key()) {
+        key.read(lookup).map(Some)
+    } else {
+        Ok(None)
     }
-}
-
-fn parse_captcha_preset_selection(value: &str) -> Result<CaptchaRenderPreset> {
-    parse_single_string_enum_selection(
-        value,
-        AUTH_CAPTCHA_PRESET_KEY,
-        "readable, balanced, hardened",
-        |value| value.parse::<CaptchaRenderPreset>().ok(),
-    )
-    .map_err(|error| AsterError::validation_error(error.to_string()))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        AUTH_ACCESS_TOKEN_TTL_SECS_KEY, AUTH_ALLOW_USER_REGISTRATION_KEY, AUTH_CAPTCHA_ENABLED_KEY,
-        AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED_KEY, AUTH_CAPTCHA_LENGTH_KEY,
-        AUTH_CAPTCHA_LOGIN_REQUIRED_KEY, AUTH_CAPTCHA_MAX_ATTEMPTS_KEY, AUTH_CAPTCHA_PRESET_KEY,
-        AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED_KEY, AUTH_CAPTCHA_REGISTER_REQUIRED_KEY,
-        AUTH_CAPTCHA_TTL_SECS_KEY, AUTH_CONTACT_CHANGE_TTL_SECS_KEY,
-        AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS_KEY, AUTH_COOKIE_SECURE_KEY,
-        AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK_KEY, AUTH_EMAIL_CODE_LOGIN_ENABLED_KEY,
-        AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS_KEY, AUTH_EMAIL_CODE_LOGIN_TTL_SECS_KEY,
-        AUTH_PASSKEY_LOGIN_ENABLED_KEY, AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS_KEY,
-        AUTH_PASSWORD_RESET_TTL_SECS_KEY, AUTH_REFRESH_TOKEN_TTL_SECS_KEY,
-        AUTH_REGISTER_ACTIVATION_ENABLED_KEY, AUTH_REGISTER_ACTIVATION_TTL_SECS_KEY,
-        CaptchaRenderPreset, DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS,
-        DEFAULT_AUTH_ALLOW_USER_REGISTRATION, DEFAULT_AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED,
-        DEFAULT_AUTH_CAPTCHA_LENGTH, DEFAULT_AUTH_CAPTCHA_LOGIN_REQUIRED,
-        DEFAULT_AUTH_CAPTCHA_MAX_ATTEMPTS, DEFAULT_AUTH_CAPTCHA_PRESET,
-        DEFAULT_AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED,
-        DEFAULT_AUTH_CAPTCHA_REGISTER_REQUIRED, DEFAULT_AUTH_CAPTCHA_TTL_SECS,
-        DEFAULT_AUTH_CONTACT_CHANGE_TTL_SECS,
-        DEFAULT_AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS, DEFAULT_AUTH_COOKIE_SECURE,
-        DEFAULT_AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK, DEFAULT_AUTH_EMAIL_CODE_LOGIN_ENABLED,
-        DEFAULT_AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS, DEFAULT_AUTH_EMAIL_CODE_LOGIN_TTL_SECS,
-        DEFAULT_AUTH_PASSKEY_LOGIN_ENABLED, DEFAULT_AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS,
-        DEFAULT_AUTH_PASSWORD_RESET_TTL_SECS, DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS,
-        DEFAULT_AUTH_REGISTER_ACTIVATION_ENABLED, DEFAULT_AUTH_REGISTER_ACTIVATION_TTL_SECS,
-        MAX_AUTH_CAPTCHA_LENGTH, MAX_AUTH_CAPTCHA_MAX_ATTEMPTS, MIN_AUTH_CAPTCHA_LENGTH,
-        MIN_AUTH_CAPTCHA_MAX_ATTEMPTS, RuntimeAuthPolicy, RuntimeCaptchaPolicy,
-        RuntimeContactVerificationPolicy, RuntimeEmailCodeLoginPolicy,
-        normalize_auth_bool_config_value, normalize_captcha_length_config_value,
-        normalize_captcha_max_attempts_config_value, normalize_captcha_preset_config_value,
-        normalize_email_code_login_bool_config_value, normalize_token_ttl_config_value,
-    };
-    use crate::config::RuntimeConfig;
-    use crate::config::definitions::CONFIG_CATEGORY_AUTH_SESSION;
-    use aster_forge_db::system_config;
-    use chrono::Utc;
-
-    fn config_model(key: &str, value: &str) -> system_config::Model {
-        system_config::Model {
-            id: 1,
-            key: key.to_string(),
-            value: value.to_string(),
-            value_type: aster_forge_config::ConfigValueType::String,
-            requires_restart: false,
-            is_sensitive: false,
-            source: aster_forge_config::ConfigSource::System,
-            visibility: aster_forge_config::ConfigVisibility::Private,
-            namespace: String::new(),
-            category: CONFIG_CATEGORY_AUTH_SESSION.to_string(),
-            description: "test".to_string(),
-            updated_at: Utc::now(),
-            updated_by: None,
-        }
-    }
-
-    #[test]
-    fn runtime_auth_policy_uses_defaults_when_config_missing() {
-        let runtime_config = RuntimeConfig::new();
-        let policy = RuntimeAuthPolicy::from_runtime_config(&runtime_config);
-
-        assert_eq!(policy.cookie_secure, DEFAULT_AUTH_COOKIE_SECURE);
-        assert_eq!(
-            policy.allow_user_registration,
-            DEFAULT_AUTH_ALLOW_USER_REGISTRATION
-        );
-        assert_eq!(
-            policy.register_activation_enabled,
-            DEFAULT_AUTH_REGISTER_ACTIVATION_ENABLED
-        );
-        assert_eq!(
-            policy.passkey_login_enabled,
-            DEFAULT_AUTH_PASSKEY_LOGIN_ENABLED
-        );
-        assert_eq!(
-            policy.access_token_ttl_secs,
-            DEFAULT_AUTH_ACCESS_TOKEN_TTL_SECS
-        );
-        assert_eq!(
-            policy.refresh_token_ttl_secs,
-            DEFAULT_AUTH_REFRESH_TOKEN_TTL_SECS
-        );
-    }
-
-    #[test]
-    fn runtime_auth_policy_reads_runtime_values() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(config_model(AUTH_COOKIE_SECURE_KEY, "false"));
-        runtime_config.apply(config_model(AUTH_ALLOW_USER_REGISTRATION_KEY, "false"));
-        runtime_config.apply(config_model(AUTH_REGISTER_ACTIVATION_ENABLED_KEY, "false"));
-        runtime_config.apply(config_model(AUTH_PASSKEY_LOGIN_ENABLED_KEY, "false"));
-        runtime_config.apply(config_model(AUTH_ACCESS_TOKEN_TTL_SECS_KEY, "120"));
-        runtime_config.apply(config_model(AUTH_REFRESH_TOKEN_TTL_SECS_KEY, "3600"));
-
-        let policy = RuntimeAuthPolicy::from_runtime_config(&runtime_config);
-
-        assert!(!policy.cookie_secure);
-        assert!(!policy.allow_user_registration);
-        assert!(!policy.register_activation_enabled);
-        assert!(!policy.passkey_login_enabled);
-        assert_eq!(policy.access_token_ttl_secs, 120);
-        assert_eq!(policy.refresh_token_ttl_secs, 3600);
-    }
-
-    #[test]
-    fn runtime_auth_policy_rejects_invalid_bool_values_to_defaults() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(config_model(AUTH_COOKIE_SECURE_KEY, "maybe"));
-        runtime_config.apply(config_model(AUTH_ALLOW_USER_REGISTRATION_KEY, "unknown"));
-        runtime_config.apply(config_model(
-            AUTH_REGISTER_ACTIVATION_ENABLED_KEY,
-            "sometimes",
-        ));
-        runtime_config.apply(config_model(AUTH_PASSKEY_LOGIN_ENABLED_KEY, "maybe"));
-
-        let policy = RuntimeAuthPolicy::from_runtime_config(&runtime_config);
-
-        assert_eq!(policy.cookie_secure, DEFAULT_AUTH_COOKIE_SECURE);
-        assert_eq!(
-            policy.allow_user_registration,
-            DEFAULT_AUTH_ALLOW_USER_REGISTRATION
-        );
-        assert_eq!(
-            policy.register_activation_enabled,
-            DEFAULT_AUTH_REGISTER_ACTIVATION_ENABLED
-        );
-        assert_eq!(
-            policy.passkey_login_enabled,
-            DEFAULT_AUTH_PASSKEY_LOGIN_ENABLED
-        );
-    }
-
-    #[test]
-    fn runtime_contact_verification_policy_reads_values_and_defaults_invalid_input() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(config_model(AUTH_REGISTER_ACTIVATION_TTL_SECS_KEY, "120"));
-        runtime_config.apply(config_model(AUTH_CONTACT_CHANGE_TTL_SECS_KEY, "240"));
-        runtime_config.apply(config_model(AUTH_PASSWORD_RESET_TTL_SECS_KEY, "0"));
-        runtime_config.apply(config_model(
-            AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS_KEY,
-            "30",
-        ));
-        runtime_config.apply(config_model(
-            AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS_KEY,
-            "bad",
-        ));
-
-        let policy = RuntimeContactVerificationPolicy::from_runtime_config(&runtime_config);
-
-        assert_eq!(policy.register_activation_ttl_secs, 120);
-        assert_eq!(policy.contact_change_ttl_secs, 240);
-        assert_eq!(
-            policy.password_reset_ttl_secs,
-            DEFAULT_AUTH_PASSWORD_RESET_TTL_SECS
-        );
-        assert_eq!(policy.resend_cooldown_secs, 30);
-        assert_eq!(
-            policy.password_reset_request_cooldown_secs,
-            DEFAULT_AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS
-        );
-    }
-
-    #[test]
-    fn runtime_contact_verification_policy_uses_defaults_when_config_missing() {
-        let runtime_config = RuntimeConfig::new();
-        let policy = RuntimeContactVerificationPolicy::from_runtime_config(&runtime_config);
-
-        assert_eq!(
-            policy.register_activation_ttl_secs,
-            DEFAULT_AUTH_REGISTER_ACTIVATION_TTL_SECS
-        );
-        assert_eq!(
-            policy.contact_change_ttl_secs,
-            DEFAULT_AUTH_CONTACT_CHANGE_TTL_SECS
-        );
-        assert_eq!(
-            policy.password_reset_ttl_secs,
-            DEFAULT_AUTH_PASSWORD_RESET_TTL_SECS
-        );
-        assert_eq!(
-            policy.resend_cooldown_secs,
-            DEFAULT_AUTH_CONTACT_VERIFICATION_RESEND_COOLDOWN_SECS
-        );
-        assert_eq!(
-            policy.password_reset_request_cooldown_secs,
-            DEFAULT_AUTH_PASSWORD_RESET_REQUEST_COOLDOWN_SECS
-        );
-    }
-
-    #[test]
-    fn runtime_email_code_login_policy_uses_safe_defaults() {
-        let runtime_config = RuntimeConfig::new();
-        let policy = RuntimeEmailCodeLoginPolicy::from_runtime_config(&runtime_config);
-
-        assert_eq!(policy.enabled, DEFAULT_AUTH_EMAIL_CODE_LOGIN_ENABLED);
-        assert_eq!(
-            policy.allow_totp_fallback,
-            DEFAULT_AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK
-        );
-        assert_eq!(policy.ttl_secs, DEFAULT_AUTH_EMAIL_CODE_LOGIN_TTL_SECS);
-        assert_eq!(
-            policy.resend_cooldown_secs,
-            DEFAULT_AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS
-        );
-    }
-
-    #[test]
-    fn runtime_email_code_login_policy_reads_valid_values() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(config_model(AUTH_EMAIL_CODE_LOGIN_ENABLED_KEY, "on"));
-        runtime_config.apply(config_model(
-            AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK_KEY,
-            "1",
-        ));
-        runtime_config.apply(config_model(AUTH_EMAIL_CODE_LOGIN_TTL_SECS_KEY, "1"));
-        runtime_config.apply(config_model(
-            AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS_KEY,
-            "60",
-        ));
-
-        let policy = RuntimeEmailCodeLoginPolicy::from_runtime_config(&runtime_config);
-
-        assert!(policy.enabled);
-        assert!(policy.allow_totp_fallback);
-        assert_eq!(policy.ttl_secs, 1);
-        assert_eq!(policy.resend_cooldown_secs, 60);
-    }
-
-    #[test]
-    fn runtime_email_code_login_policy_rejects_invalid_values_to_defaults() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(config_model(AUTH_EMAIL_CODE_LOGIN_ENABLED_KEY, "maybe"));
-        runtime_config.apply(config_model(
-            AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK_KEY,
-            "perhaps",
-        ));
-        runtime_config.apply(config_model(AUTH_EMAIL_CODE_LOGIN_TTL_SECS_KEY, "0"));
-        runtime_config.apply(config_model(
-            AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS_KEY,
-            "not-a-number",
-        ));
-
-        let policy = RuntimeEmailCodeLoginPolicy::from_runtime_config(&runtime_config);
-
-        assert!(!policy.enabled);
-        assert!(!policy.allow_totp_fallback);
-        assert_eq!(policy.ttl_secs, DEFAULT_AUTH_EMAIL_CODE_LOGIN_TTL_SECS);
-        assert_eq!(
-            policy.resend_cooldown_secs,
-            DEFAULT_AUTH_EMAIL_CODE_LOGIN_RESEND_COOLDOWN_SECS
-        );
-    }
-
-    #[test]
-    fn runtime_email_code_login_normalizers_enforce_boolean_and_positive_ttl() {
-        assert_eq!(
-            normalize_email_code_login_bool_config_value(AUTH_EMAIL_CODE_LOGIN_ENABLED_KEY, "yes")
-                .unwrap(),
-            "true"
-        );
-        assert_eq!(
-            normalize_email_code_login_bool_config_value(
-                AUTH_EMAIL_CODE_LOGIN_ALLOW_TOTP_FALLBACK_KEY,
-                "off"
-            )
-            .unwrap(),
-            "false"
-        );
-        assert!(
-            normalize_email_code_login_bool_config_value(
-                AUTH_EMAIL_CODE_LOGIN_ENABLED_KEY,
-                "sometimes"
-            )
-            .is_err()
-        );
-        assert_eq!(
-            normalize_token_ttl_config_value(AUTH_EMAIL_CODE_LOGIN_TTL_SECS_KEY, "60").unwrap(),
-            "60"
-        );
-        assert!(normalize_token_ttl_config_value(AUTH_EMAIL_CODE_LOGIN_TTL_SECS_KEY, "0").is_err());
-    }
-
-    #[test]
-    fn runtime_captcha_policy_uses_safe_defaults() {
-        let runtime_config = RuntimeConfig::new();
-        let policy = RuntimeCaptchaPolicy::from_runtime_config(&runtime_config);
-
-        assert!(!policy.enabled);
-        assert_eq!(policy.login_required, DEFAULT_AUTH_CAPTCHA_LOGIN_REQUIRED);
-        assert_eq!(
-            policy.register_required,
-            DEFAULT_AUTH_CAPTCHA_REGISTER_REQUIRED
-        );
-        assert_eq!(
-            policy.invitation_accept_required,
-            DEFAULT_AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED
-        );
-        assert_eq!(
-            policy.register_activation_resend_required,
-            DEFAULT_AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED
-        );
-        assert_eq!(policy.ttl_secs, DEFAULT_AUTH_CAPTCHA_TTL_SECS);
-        assert_eq!(policy.preset, DEFAULT_AUTH_CAPTCHA_PRESET);
-        assert_eq!(policy.length, DEFAULT_AUTH_CAPTCHA_LENGTH);
-        assert_eq!(policy.max_attempts, DEFAULT_AUTH_CAPTCHA_MAX_ATTEMPTS);
-        assert!(!policy.login_required());
-        assert!(!policy.register_required());
-        assert!(!policy.invitation_accept_required());
-        assert!(!policy.register_activation_resend_required());
-    }
-
-    #[test]
-    fn runtime_captcha_policy_reads_valid_values() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(config_model(AUTH_CAPTCHA_ENABLED_KEY, "on"));
-        runtime_config.apply(config_model(AUTH_CAPTCHA_LOGIN_REQUIRED_KEY, "off"));
-        runtime_config.apply(config_model(AUTH_CAPTCHA_REGISTER_REQUIRED_KEY, "yes"));
-        runtime_config.apply(config_model(
-            AUTH_CAPTCHA_INVITATION_ACCEPT_REQUIRED_KEY,
-            "0",
-        ));
-        runtime_config.apply(config_model(
-            AUTH_CAPTCHA_REGISTER_ACTIVATION_RESEND_REQUIRED_KEY,
-            "1",
-        ));
-        runtime_config.apply(config_model(AUTH_CAPTCHA_TTL_SECS_KEY, "300"));
-        runtime_config.apply(config_model(AUTH_CAPTCHA_PRESET_KEY, "hardened"));
-        runtime_config.apply(config_model(
-            AUTH_CAPTCHA_LENGTH_KEY,
-            &MAX_AUTH_CAPTCHA_LENGTH.to_string(),
-        ));
-        runtime_config.apply(config_model(
-            AUTH_CAPTCHA_MAX_ATTEMPTS_KEY,
-            &MAX_AUTH_CAPTCHA_MAX_ATTEMPTS.to_string(),
-        ));
-
-        let policy = RuntimeCaptchaPolicy::from_runtime_config(&runtime_config);
-
-        assert!(policy.enabled);
-        assert!(!policy.login_required);
-        assert!(policy.register_required);
-        assert!(!policy.invitation_accept_required);
-        assert!(policy.register_activation_resend_required);
-        assert_eq!(policy.ttl_secs, 300);
-        assert_eq!(policy.preset, CaptchaRenderPreset::Hardened);
-        assert_eq!(policy.length, MAX_AUTH_CAPTCHA_LENGTH);
-        assert_eq!(policy.max_attempts, MAX_AUTH_CAPTCHA_MAX_ATTEMPTS);
-        assert!(!policy.login_required());
-        assert!(policy.register_required());
-        assert!(!policy.invitation_accept_required());
-        assert!(policy.register_activation_resend_required());
-    }
-
-    #[test]
-    fn runtime_captcha_policy_rejects_invalid_values_to_defaults() {
-        let runtime_config = RuntimeConfig::new();
-        runtime_config.apply(config_model(AUTH_CAPTCHA_ENABLED_KEY, "maybe"));
-        runtime_config.apply(config_model(AUTH_CAPTCHA_LOGIN_REQUIRED_KEY, "sometimes"));
-        runtime_config.apply(config_model(AUTH_CAPTCHA_TTL_SECS_KEY, "0"));
-        runtime_config.apply(config_model(
-            AUTH_CAPTCHA_PRESET_KEY,
-            r#"["readable","hardened"]"#,
-        ));
-        runtime_config.apply(config_model(
-            AUTH_CAPTCHA_LENGTH_KEY,
-            &(MIN_AUTH_CAPTCHA_LENGTH - 1).to_string(),
-        ));
-        runtime_config.apply(config_model(
-            AUTH_CAPTCHA_MAX_ATTEMPTS_KEY,
-            &(MAX_AUTH_CAPTCHA_MAX_ATTEMPTS + 1).to_string(),
-        ));
-
-        let policy = RuntimeCaptchaPolicy::from_runtime_config(&runtime_config);
-
-        assert!(!policy.enabled);
-        assert_eq!(policy.login_required, DEFAULT_AUTH_CAPTCHA_LOGIN_REQUIRED);
-        assert_eq!(policy.ttl_secs, DEFAULT_AUTH_CAPTCHA_TTL_SECS);
-        assert_eq!(policy.preset, DEFAULT_AUTH_CAPTCHA_PRESET);
-        assert_eq!(policy.length, DEFAULT_AUTH_CAPTCHA_LENGTH);
-        assert_eq!(policy.max_attempts, DEFAULT_AUTH_CAPTCHA_MAX_ATTEMPTS);
-    }
-
-    #[test]
-    fn runtime_captcha_normalizers_enforce_boolean_and_ranges() {
-        assert_eq!(
-            normalize_auth_bool_config_value(AUTH_CAPTCHA_ENABLED_KEY, "yes").unwrap(),
-            "true"
-        );
-        assert_eq!(
-            normalize_auth_bool_config_value(AUTH_CAPTCHA_LOGIN_REQUIRED_KEY, "off").unwrap(),
-            "false"
-        );
-        assert!(
-            normalize_auth_bool_config_value(AUTH_CAPTCHA_REGISTER_REQUIRED_KEY, "sometimes")
-                .is_err()
-        );
-        assert_eq!(
-            normalize_captcha_preset_config_value(r#"["readable"]"#).unwrap(),
-            "readable"
-        );
-        assert_eq!(
-            normalize_captcha_preset_config_value("balanced").unwrap(),
-            "balanced"
-        );
-        assert!(normalize_captcha_preset_config_value(r#"[]"#).is_err());
-        assert!(normalize_captcha_preset_config_value(r#"["readable","hardened"]"#).is_err());
-        assert!(normalize_captcha_preset_config_value(r#"["nope"]"#).is_err());
-        assert_eq!(
-            normalize_captcha_length_config_value(&MIN_AUTH_CAPTCHA_LENGTH.to_string()).unwrap(),
-            MIN_AUTH_CAPTCHA_LENGTH.to_string()
-        );
-        assert_eq!(
-            normalize_captcha_length_config_value(&MAX_AUTH_CAPTCHA_LENGTH.to_string()).unwrap(),
-            MAX_AUTH_CAPTCHA_LENGTH.to_string()
-        );
-        assert!(normalize_captcha_length_config_value("0").is_err());
-        assert!(
-            normalize_captcha_length_config_value(&(MAX_AUTH_CAPTCHA_LENGTH + 1).to_string())
-                .is_err()
-        );
-        assert_eq!(
-            normalize_captcha_max_attempts_config_value(&MIN_AUTH_CAPTCHA_MAX_ATTEMPTS.to_string())
-                .unwrap(),
-            MIN_AUTH_CAPTCHA_MAX_ATTEMPTS.to_string()
-        );
-        assert_eq!(
-            normalize_captcha_max_attempts_config_value(&MAX_AUTH_CAPTCHA_MAX_ATTEMPTS.to_string())
-                .unwrap(),
-            MAX_AUTH_CAPTCHA_MAX_ATTEMPTS.to_string()
-        );
-        assert!(normalize_captcha_max_attempts_config_value("0").is_err());
-        assert!(
-            normalize_captcha_max_attempts_config_value(
-                &(MAX_AUTH_CAPTCHA_MAX_ATTEMPTS + 1).to_string()
-            )
-            .is_err()
-        );
-    }
-}
+mod tests;

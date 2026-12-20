@@ -1,4 +1,8 @@
 //! Integration tests for administrator overview routes.
+#![expect(
+    clippy::indexing_slicing,
+    reason = "Test-only code: assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
 
 #[macro_use]
 mod common;
@@ -9,7 +13,6 @@ use serde_json::Value;
 #[actix_web::test]
 async fn admin_overview_route_is_admin_only() {
     let state = common::setup().await;
-    common::disable_registration_activation(&state);
     let app = create_test_app!(state);
     let admin_token = setup_admin!(app);
     let user_token = register_user!(
@@ -19,18 +22,18 @@ async fn admin_overview_route_is_admin_only() {
         "password1234"
     );
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/overview")
         .to_request();
     assert_service_status!(app, req, 401);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/overview")
         .insert_header(common::bearer_header(user_token))
         .to_request();
     assert_service_status!(app, req, 403);
 
-    let req = test::TestRequest::get()
+    let req = crate::common::request::get()
         .uri("/api/v1/admin/overview")
         .insert_header(("Cookie", common::access_cookie_header(admin_token)))
         .to_request();

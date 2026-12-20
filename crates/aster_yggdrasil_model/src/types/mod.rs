@@ -7,7 +7,9 @@
 pub mod audit;
 pub mod auth;
 pub mod external_auth;
+pub mod locale;
 pub mod passkey;
-pub mod task;
+pub mod permission;
+pub mod permission_localization;
 pub mod user;
 pub mod yggdrasil;

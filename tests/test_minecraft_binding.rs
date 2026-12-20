@@ -1,17 +1,25 @@
 //! Integration tests for Microsoft Minecraft account binding.
+#![expect(
+    clippy::indexing_slicing,
+    reason = "Test-only code: assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
 
 #[macro_use]
 mod common;
 
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, test, web};
-use aster_yggdrasil::db::repository::{external_auth_identity_repo, minecraft_profile_repo};
-use aster_yggdrasil::entities::{external_auth_provider, user};
+use aster_forge_api::PageLimit;
+use aster_forge_auth::AccountId;
+use aster_forge_db::clock::WaitBound;
+use aster_yggdrasil::db::repository::minecraft_profile_repo;
+use aster_yggdrasil::entities::external_auth_provider;
+use aster_yggdrasil::runtime::AccountRuntimeState as _;
 use aster_yggdrasil::types::external_auth::{
-    ExternalAuthProtocol, ExternalAuthProviderKind, StoredExternalAuthProviderOptions,
+    ExternalAuthAccountCreation, ExternalAuthProtocol, ExternalAuthProviderKind,
+    StoredExternalAuthProviderOptions,
 };
 use aster_yggdrasil::types::yggdrasil::MinecraftProfileSource;
-use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -120,7 +128,7 @@ async fn mock_token(
         .device_token_attempts
         .lock()
         .expect("device token attempts lock should not be poisoned");
-    *attempts += 1;
+    *attempts = attempts.saturating_add(1);
     if *attempts == 1 {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "authorization_pending",
@@ -190,7 +198,9 @@ async fn mock_minecraft_profile(req: HttpRequest) -> impl Responder {
 }
 
 fn microsoft_binding_provider_model(base_url: &str) -> external_auth_provider::ActiveModel {
-    let now = Utc::now();
+    let now = aster_yggdrasil::runtime::clock::system_clock()
+        .now_unlocked(WaitBound::NoLock)
+        .expect("system clock");
     external_auth_provider::ActiveModel {
         key: Set("ms-bind".to_string()),
         display_name: Set("Microsoft Minecraft".to_string()),
@@ -209,12 +219,10 @@ fn microsoft_binding_provider_model(base_url: &str) -> external_auth_provider::A
         token_url: Set(Some(format!("{base_url}/oauth2/v2.0/token"))),
         userinfo_url: Set(None),
         client_id: Set(TEST_CLIENT_ID.to_string()),
-        client_secret: Set(None),
+        sealed_client_secret: Set(None),
         scopes: Set("openid email profile".to_string()),
         enabled: Set(true),
-        auto_provision_enabled: Set(false),
-        auto_link_verified_email_enabled: Set(false),
-        require_email_verified: Set(false),
+        account_creation: Set(ExternalAuthAccountCreation::AfterMailConfirmation),
         subject_claim: Set(None),
         username_claim: Set(None),
         display_name_claim: Set(None),
@@ -223,6 +231,8 @@ fn microsoft_binding_provider_model(base_url: &str) -> external_auth_provider::A
         groups_claim: Set(None),
         avatar_url_claim: Set(None),
         allowed_domains: Set(None),
+        authoritative_domains: Set(None),
+        trusted_tenant: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -233,11 +243,12 @@ fn microsoft_binding_provider_model(base_url: &str) -> external_auth_provider::A
 async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
     let (mock_provider, server) = start_mock_microsoft_minecraft_provider().await;
     let state = common::setup().await;
-    common::disable_registration_activation(&state);
-    state.runtime_config.apply(common::system_config_model(
-        aster_yggdrasil::config::site_url::PUBLIC_SITE_URL_KEY,
+    common::store_setting(
+        &state,
+        aster_yggdrasil::config::site_url::PUBLIC_SITE_URL.key(),
         r#"["http://localhost:8080"]"#,
-    ));
+    )
+    .await;
     let provider = microsoft_binding_provider_model(&mock_provider.base_url)
         .insert(state.writer_db())
         .await
@@ -245,14 +256,11 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
 
     let app = create_test_app!(state.clone());
     let access_token = register_user!(app, "binduser", "binduser@example.com", "password1234");
-    let user = user::Entity::find()
-        .filter(user::Column::Username.eq("binduser"))
-        .one(state.reader_db())
+    let user = common::accounts::account_by_identifier(&state, "binduser")
         .await
-        .expect("user query should succeed")
         .expect("user should exist");
 
-    let req = test::TestRequest::get()
+    let req = common::request::get()
         .uri("/api/v1/auth/external-auth/microsoft/providers")
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -260,7 +268,7 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(body["data"]["total"], 0);
 
-    let req = test::TestRequest::get()
+    let req = common::request::get()
         .uri("/api/v1/auth/external-auth/microsoft/binding/providers")
         .insert_header(("Cookie", common::access_cookie_header(&access_token)))
         .to_request();
@@ -271,12 +279,12 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
     assert_eq!(body["data"]["items"][0]["key"], "microsoft");
     assert_eq!(body["data"]["items"][0]["kind"], "microsoft");
 
-    let req = test::TestRequest::post()
+    let req = common::request::post()
         .uri("/api/v1/auth/external-auth/microsoft/microsoft/binding/start")
         .insert_header(("Cookie", common::access_cookie_header(&access_token)))
         .insert_header(common::csrf_header_for(&access_token))
         .set_json(serde_json::json!({
-            "return_path": "/account/settings?tab=profiles"
+            "return_path": "/app/account/settings?tab=profiles"
         }))
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -294,7 +302,7 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
     );
     assert_eq!(body["data"]["interval"], 1);
 
-    let req = test::TestRequest::post()
+    let req = common::request::post()
         .uri("/api/v1/auth/external-auth/device-code/check")
         .insert_header(("Cookie", common::access_cookie_header(&access_token)))
         .insert_header(common::csrf_header_for(&access_token))
@@ -307,7 +315,7 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(body["data"]["status"], "pending");
 
-    let req = test::TestRequest::post()
+    let req = common::request::post()
         .uri("/api/v1/auth/external-auth/device-code/check")
         .insert_header(("Cookie", common::access_cookie_header(&access_token)))
         .insert_header(common::csrf_header_for(&access_token))
@@ -328,11 +336,11 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
         .await
         .expect("profile query should succeed")
         .expect("bound profile should exist");
-    assert_eq!(profile.user_id, user.id);
+    assert_eq!(profile.user_id, user.id());
     assert_eq!(profile.name, TEST_MINECRAFT_NAME);
     assert_eq!(profile.source, MinecraftProfileSource::Microsoft);
 
-    let req = test::TestRequest::put()
+    let req = common::request::put()
         .uri(&format!(
             "/api/v1/profiles/minecraft/{TEST_MINECRAFT_UUID}/name"
         ))
@@ -345,29 +353,28 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(body["code"], "minecraft_profile.official_name_readonly");
 
-    let identity = external_auth_identity_repo::find_by_provider_subject(
-        state.reader_db(),
-        provider.id,
-        TEST_MINECRAFT_UUID,
-    )
-    .await
-    .expect("identity query should succeed")
-    .expect("Microsoft identity should exist");
-    assert_eq!(identity.user_id, user.id);
+    let identities = state
+        .accounts()
+        .external_identities()
+        .list_for_account(AccountId::new(user.id()), PageLimit::new(10, 10), None)
+        .await
+        .expect("identity query should succeed");
+    let identity = identities
+        .items
+        .into_iter()
+        .find(|item| {
+            item.provider.get() == provider.id && item.subject.as_str() == TEST_MINECRAFT_UUID
+        })
+        .expect("Microsoft identity should exist");
+    assert_eq!(identity.account.get(), user.id());
     assert_eq!(
-        identity.identity_namespace,
+        identity.namespace.as_str(),
         "https://api.minecraftservices.com/minecraft/profile"
     );
     assert_eq!(
         identity.display_name_snapshot.as_deref(),
         Some(TEST_MINECRAFT_NAME)
     );
-    let metadata: Value =
-        serde_json::from_str(identity.metadata.as_deref().expect("metadata should exist"))
-            .expect("metadata should be JSON");
-    assert_eq!(metadata["minecraft_uuid"], TEST_MINECRAFT_UUID);
-    assert_eq!(metadata["minecraft_name"], TEST_MINECRAFT_NAME);
-    assert_eq!(metadata["xbox_user_hash"], "mock-user-hash");
 
     let mut provider_update: external_auth_provider::ActiveModel = provider.clone().into();
     provider_update.options = Set(StoredExternalAuthProviderOptions(
@@ -382,7 +389,7 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
         .await
         .expect("provider unlink option should update");
 
-    let req = test::TestRequest::get()
+    let req = common::request::get()
         .uri("/api/v1/auth/external-auth/links")
         .insert_header(("Cookie", common::access_cookie_header(&access_token)))
         .to_request();
@@ -396,7 +403,7 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
         .as_i64()
         .expect("link id should exist");
 
-    let req = test::TestRequest::delete()
+    let req = common::request::delete()
         .uri(&format!("/api/v1/auth/external-auth/links/{link_id}"))
         .insert_header(("Cookie", common::access_cookie_header(&access_token)))
         .insert_header(common::csrf_header_for(&access_token))

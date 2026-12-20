@@ -13,6 +13,14 @@ port = 3000
 workers = 0
 temp_dir = ".tmp"
 
+[worker]
+# Per-process shutdown budgets, in seconds. In-flight HTTP requests drain for
+# drain_timeout_secs; background workers get drain plus cancellation (plus a
+# small join margin) before the remaining ones are aborted. Their sum may not
+# exceed 24 hours.
+drain_timeout_secs = 20
+cancellation_timeout_secs = 5
+
 [database]
 url = "sqlite://asteryggdrasil.db?mode=rwc"
 # Structured credentials are also accepted and keep raw credentials out of
@@ -22,9 +30,20 @@ pool_size = 10
 retry_count = 3
 
 [auth]
-jwt_secret = "replace-with-a-long-random-secret"
-mfa_secret_key = "replace-with-another-long-random-secret"
-bootstrap_insecure_cookies = false
+# jwt_secret is generated on first start and written back to config.toml.
+# Every instance sharing the database needs the same value.
+# Per-process cap for concurrent Argon2 hash/verify jobs. Each job reserves
+# about 64 MiB of working memory, so 2 allows roughly 128 MiB of concurrent
+# Argon2 memory. Small instances can use 1; restart required. The default
+# mirrors aster_forge_auth::DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY.
+password_hash_max_concurrency = 2
+
+[secrets]
+# master_key seals the secrets stored in the database (external sign-in client
+# secrets). It is generated on first start and written back to config.toml.
+# Every instance sharing the database uses the same key; losing it loses those
+# secrets. To set your own: 32 to 1024 printable ASCII characters, no
+# surrounding whitespace, such as 64 hex characters from 32 random bytes.
 
 [cache]
 backend = "memory"
@@ -56,24 +75,86 @@ file = ""
 enable_rotation = true
 max_backups = 5
 
+# Exporters are off by default, including when upgrading a metrics-enabled build.
+# Changes take effect at restart. Environment overrides use ASTER__OBSERVABILITY__*.
+[observability]
+# Replaces ASTER_DEPLOYMENT_ENVIRONMENT; override with ASTER__OBSERVABILITY__ENVIRONMENT.
+environment = "production"
+
+[observability.prometheus]
+# Requires --features metrics. Scrape /health/metrics on the service listener.
+# Restrict access to the scrape path with a reverse proxy or a private network.
+enabled = false
+
+[observability.prometheus.basic_auth]
+# Optional Basic auth for the scrape route. Requires [observability.prometheus].
+# password_hash is an Argon2id PHC verifier, not the password.
+enabled = false
+username = "prometheus"
+password_hash = ""
+
+[observability.otlp_metrics]
+# Requires --features otlp-metrics. Use the complete OTLP HTTP metrics URL.
+enabled = false
+endpoint = "http://127.0.0.1:4318/v1/metrics"
+interval_seconds = 60
+timeout_seconds = 5
+
+[observability.otlp_metrics.headers]
+# Optional HTTP headers, such as Authorization. Use HTTPS with credentials.
+
+# Proxies whose X-Forwarded-For (and X-Forwarded-Proto/Host) are honored.
+# Leave empty when the service faces the internet directly. Behind a reverse
+# proxy or CDN, list every proxy hop in front of this service (the proxy's
+# address as this service sees it, plus the CDN's published ranges), or all
+# players share the proxy's IP. See docs/deployment/docker.md.
 [network_trust]
 trusted_proxies = []
 
 [rate_limit]
 enabled = true
 
+# Per client IP on the site's login, registration, password/email flows,
+# passkey login and external-auth flows; also the per-username attempt bucket
+# every password attempt draws from. Behind a reverse proxy, list it in
+# network_trust.trusted_proxies or all players share its IP.
 [rate_limit.auth]
 seconds_per_request = 2
 burst_size = 5
 
+# Per client IP on the launcher's password endpoints (Yggdrasil authenticate
+# and signout), looser than auth: players behind one address add accounts in
+# their launchers together. Launcher token traffic (Yggdrasil
+# refresh/validate/invalidate) is exempt.
+[rate_limit.yggdrasil_auth]
+seconds_per_request = 1
+burst_size = 20
+
+# Per client IP on anonymous site reads: texture library browsing, the
+# frontend bootstrap config, session check, captcha and external-auth provider
+# discovery. Launcher and game-server protocol traffic and texture previews
+# are exempt.
 [rate_limit.public]
 seconds_per_request = 1
 burst_size = 30
 
+# Per client IP on the signed-in site API (account, profiles, wardrobe,
+# profile and session management) and the admin API, plus the Yggdrasil
+# texture upload/delete API in its own bucket.
 [rate_limit.api]
 seconds_per_request = 1
 burst_size = 120
 
-[rate_limit.write]
-seconds_per_request = 2
-burst_size = 10
+[frontend]
+# Directory replacing the embedded app served under /app/ (build it with the
+# /app/ base path). Empty uses the embedded app.
+app_dir = ""
+# builtin | dir | disabled | redirect
+landing_mode = "builtin"
+# Static site served for / and every non-/app path when landing_mode = "dir".
+landing_dir = ""
+# External landing page when landing_mode = "redirect".
+landing_redirect_url = ""
+# Content-Security-Policy for a dir landing or the redirect bridge page;
+# empty keeps the built-in policy. Rejected in the other modes.
+landing_csp = ""

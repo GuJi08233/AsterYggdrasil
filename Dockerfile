@@ -1,10 +1,12 @@
 # Stage 1: Build frontend
 FROM node:24-alpine AS frontend
 
-RUN npm install -g bun@1.4.3
+RUN npm install -g bun@latest
 
 WORKDIR /build/frontend-panel
-COPY frontend-panel/package.json frontend-panel/bun.lock ./
+# bunfig.toml must land before `bun install`: it enforces the 1-day
+# minimum-release-age cooldown; bun.lock keeps the install reproducible.
+COPY frontend-panel/package.json frontend-panel/bunfig.toml frontend-panel/bun.lock ./
 RUN bun install --frozen-lockfile
 
 COPY frontend-panel/ ./
@@ -19,23 +21,19 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
-ARG CARGO_FEATURES="server"
-ARG ASTER_BUILD_VERSION="unknown"
-ENV RUSTFLAGS="-C link-arg=-s"
+ARG CARGO_FEATURES="server,operations-cli"
 
-# Pre-build dependencies as a cache layer.
-RUN mkdir src && \
-    echo '' > src/lib.rs && \
-    echo 'fn main() {}' > src/main.rs && \
-    cargo build --release --features "${CARGO_FEATURES}" && \
+# Pre-build dependencies as a cache layer using the final feature selection.
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs && \
+    cargo build --release --locked --no-default-features --features "${CARGO_FEATURES}" && \
     rm -rf src
 
 COPY src/ src/
 COPY build.rs ./
 COPY --from=frontend /build/frontend-panel/dist/ frontend-panel/dist/
 
-RUN ASTER_BUILD_VERSION="${ASTER_BUILD_VERSION}" \
-    cargo build --release --features "${CARGO_FEATURES}"
+ARG ASTER_BUILD_REVISION="unknown"
+RUN cargo build --release --locked --no-default-features --features "${CARGO_FEATURES}"
 
 # Stage 3: Alpine runtime
 FROM alpine:3.23

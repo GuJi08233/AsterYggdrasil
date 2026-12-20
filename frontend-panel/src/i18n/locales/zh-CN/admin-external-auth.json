@@ -20,32 +20,25 @@
 			"clientSecret": "客户端密钥",
 			"issuerUrl": "签发者 URL",
 			"authorizationUrl": "授权地址",
-			"tokenUrl": "令牌地址",
+			"tokenUrl": "Token 地址",
 			"userinfoUrl": "用户信息地址",
 			"scopes": "授权范围",
 			"callbackUrl": "回调 URL",
-			"bindingCallbackUrl": "绑定回调 URL",
-			"callbackUrlHint": "将此 URL 复制到 OAuth 提供方的回调配置中。",
+			"callbackUrlUnavailable": "配置公开站点 URL 后才有回调 URL",
 			"kindLabel": "提供方类型",
 			"primaryEndpoint": "主端点",
 			"status": "状态",
 			"enabled": "启用",
 			"disabled": "禁用",
+			"optionsUnreadable": "选项无法读取",
+			"optionsUnreadableDesc": "已保存的选项无法读取，该提供方会拒绝所有登录。请编辑该提供方并重新保存其选项。",
 			"enabledDesc": "禁用后登录页不再展示该提供方，已有账号绑定关系会保留。",
-			"allowLogin": "允许用于登录",
-			"allowLoginDesc": "关闭后不会出现在登录页，也不能发起登录；仍可保留为账号绑定或正版绑定用途。",
-			"allowUnlink": "允许用户解绑",
-			"allowUnlinkDesc": "关闭后用户不能主动解除该身份绑定，适合正版 UUID 等不可解绑关系。",
-			"loginPolicy": "登录策略",
-			"unlinkPolicy": "解绑策略",
-			"loginDisabled": "仅用于绑定",
-			"unlinkDisabled": "不可解绑",
-			"requireEmailVerified": "要求邮箱已验证",
-			"requireEmailVerifiedDesc": "外部身份未声明邮箱已验证时，需要额外完成邮箱验证或人工绑定。",
-			"autoLinkVerifiedEmail": "自动绑定已验证邮箱",
-			"autoLinkVerifiedEmailDesc": "外部账号邮箱与现有站点账号匹配且已验证时，自动建立绑定。",
-			"autoProvision": "自动创建站点账号",
-			"autoProvisionDesc": "没有匹配账号时，允许根据外部身份自动创建站点账号。",
+			"accountCreationImmediate": "首次登录时创建账号",
+			"accountCreationImmediateDesc": "提供方为邮箱地址担保时，首次登录立即创建站点账号；关闭时需先通过邮件确认地址。已属于某个账号的地址绝不会自动绑定，需由其所有者登录后绑定。",
+			"authoritativeDomains": "权威域名",
+			"authoritativeDomainsDesc": "该提供方具有权威性的邮箱域名：这些域名下已验证的地址视为已证明。用逗号或换行分隔，留空表示无。",
+			"trustedTenant": "受信任的租户 ID",
+			"trustedTenantDesc": "该提供方所配置的 Microsoft Entra 租户 ID（UUID），对权威域名受信任。需在应用注册中启用 xms_edov 可选声明，否则任何地址都不计入。",
 			"allowedDomains": "允许邮箱域名",
 			"allowedDomainsDesc": "可选。用逗号或换行分隔域名；留空表示不限制邮箱域名。",
 			"secretHint": "如果提供方不要求 secret，可以留空。",
@@ -66,19 +59,19 @@
 				"generic_oauth2": "通用 OAuth2",
 				"github": "GitHub",
 				"google": "Google",
-				"linuxdo": "LinuxDO",
 				"microsoft": "Microsoft",
 				"oidc": "OpenID Connect",
-				"qq": "QQ"
+				"qq": "QQ",
+				"linuxdo": "LinuxDO"
 			},
 			"kindDesc": {
-				"generic_oauth2": "手动配置授权、令牌和用户信息端点，适合非标准 OAuth2 服务。",
+				"generic_oauth2": "手动配置授权、token 和用户信息端点，适合非标准 OAuth2 服务。",
 				"github": "使用 GitHub OAuth App 登录，并从用户邮箱 API 读取已验证主邮箱。",
 				"google": "使用 Google OpenID Connect 登录，issuer 和邮箱验证语义由系统固定。",
-				"linuxdo": "使用 LinuxDO OAuth2 登录，端点由系统固定；可设置最低信任等级，低于该等级的用户将被拒绝。",
 				"microsoft": "使用 Microsoft 或 Entra ID 登录，issuer 由 Microsoft provider 规则处理。",
 				"oidc": "通过 issuer 发现文档读取授权端点，适合标准 OIDC 服务。",
-				"qq": "使用 QQ 互联 OAuth2 登录，令牌、openid 和用户信息端点由系统固定。"
+				"qq": "使用 QQ 互联 OAuth2 登录，token、openid 和用户信息端点由系统固定。",
+				"linuxdo": "使用 LinuxDO OAuth2 登录，端点由系统固定；可设置最低信任等级，低于该等级的用户将被拒绝。"
 			},
 			"fixedConnection": {
 				"title": "固定连接参数",
@@ -90,32 +83,28 @@
 					"description": "Google 使用固定 OpenID Connect issuer，不支持覆盖 issuer 或手动端点。",
 					"summary": "Google OIDC 固定 issuer"
 				},
-				"linuxdo": {
-					"description": "LinuxDO 使用固定 OAuth2 端点和默认授权范围；只需填写应用凭据，可选设置最低信任等级。",
-					"summary": "LinuxDO 固定 OAuth2 端点"
-				},
 				"microsoft": {
-					"description": "Microsoft 使用固定标识平台规则生成发行方，无需填写自定义授权、令牌或用户信息端点。",
-					"summary": "Microsoft 标识平台"
+					"description": "Microsoft 使用固定 identity platform 规则生成 issuer，无需填写自定义授权、token 或用户信息端点。",
+					"summary": "Microsoft identity platform"
 				},
 				"qq": {
 					"description": "QQ 使用固定 OAuth2、openid、用户信息端点和默认授权范围；只需填写 QQ 互联应用凭据。",
 					"summary": "QQ 互联固定端点"
+				},
+				"linuxdo": {
+					"description": "LinuxDO 使用固定 OAuth2 端点和默认授权范围；只需填写应用凭据，可选设置最低信任等级。",
+					"summary": "LinuxDO 固定 OAuth2 端点"
 				}
 			},
 			"microsoftTenant": {
 				"label": "Microsoft 租户",
-				"hint": "选择 Microsoft 标识平台租户范围；自定义值可填写租户 ID 或域名。",
+				"hint": "选择 Microsoft identity platform 租户范围；自定义值可填写租户 ID 或域名。",
 				"consumers": "个人 Microsoft 账户",
 				"organizations": "任意组织租户",
 				"common": "个人和组织账户",
 				"custom": "自定义租户",
 				"customLabel": "自定义租户"
 			},
-			"linuxdoMinTrustLevel": "最低信任等级",
-			"linuxdoMinTrustLevelHint": "信任等级低于此值的用户在登录时将被拒绝。有效值：0–4。",
-			"linuxdoAutoCreateProfile": "自动创建角色档案",
-			"linuxdoAutoCreateProfileHint": "首次通过 LinuxDO 自动创建站点账号时，同时用 LinuxDO 用户名创建角色档案；名称冲突时改用 linuxdo_数字 ID。",
 			"claims": {
 				"subject": "Subject claim",
 				"username": "用户名 claim",
@@ -156,7 +145,21 @@
 				"noEndpoint": "未配置端点",
 				"updatedAt": "更新于 {{value}}",
 				"updatedAtPrefix": "更新于"
-			}
+			},
+			"bindingCallbackUrl": "绑定回调 URL",
+			"callbackUrlHint": "将此 URL 复制到 OAuth 提供方的回调配置中。",
+			"allowLogin": "允许用于登录",
+			"allowLoginDesc": "关闭后不会出现在登录页，也不能发起登录；仍可保留为账号绑定或正版绑定用途。",
+			"allowUnlink": "允许用户解绑",
+			"allowUnlinkDesc": "关闭后用户不能主动解除该身份绑定，适合正版 UUID 等不可解绑关系。",
+			"loginPolicy": "登录策略",
+			"unlinkPolicy": "解绑策略",
+			"loginDisabled": "仅用于绑定",
+			"unlinkDisabled": "不可解绑",
+			"linuxdoMinTrustLevel": "最低信任等级",
+			"linuxdoMinTrustLevelHint": "信任等级低于此值的用户在登录时将被拒绝。有效值：0–4。",
+			"linuxdoAutoCreateProfile": "自动创建角色档案",
+			"linuxdoAutoCreateProfileHint": "首次通过 LinuxDO 自动创建站点账号时，同时用 LinuxDO 用户名创建角色档案；名称冲突时改用 linuxdo_数字 ID。"
 		}
 	}
 }

@@ -1,0 +1,399 @@
+//! Per-account login failure backoff on the web login and Yggdrasil
+//! `authenticate`: engagement, enumeration safety, recovery, reset on success,
+//! and its order relative to the captcha.
+#![expect(
+    clippy::indexing_slicing,
+    reason = "Test-only code: assertions index freshly built rows, JSON bodies and fixture buffers with known shapes."
+)]
+
+#[macro_use]
+mod common;
+
+use std::num::{NonZeroU32, NonZeroU64};
+use std::time::Duration;
+
+use actix_web::http::StatusCode;
+use actix_web::test;
+use aster_yggdrasil::api::error_code::AsterErrorCode;
+use aster_yggdrasil::runtime::AppState;
+use serde_json::{Value, json};
+
+/// Rate limiting on (the backoff follows the static switch) with token
+/// buckets wide enough that only the backoff can reject, and a memory cache.
+async fn setup_with_backoff() -> AppState {
+    let wide = aster_forge_cache::GcraLimitConfig::new(
+        NonZeroU64::new(1).unwrap(),
+        NonZeroU32::new(1_000).unwrap(),
+    )
+    .unwrap();
+    let state = common::setup_with_config(|config| {
+        config.rate_limit = aster_yggdrasil::config::RateLimitConfig {
+            enabled: true,
+            auth: wide,
+            yggdrasil_auth: wide,
+            public: wide,
+            api: wide,
+            ..Default::default()
+        };
+        config.cache = common::memory_cache_config();
+    })
+    .await;
+    crate::common::apply_setting(
+        &state,
+        aster_yggdrasil::config::site_url::PUBLIC_SITE_URL.key(),
+        r#"["http://localhost"]"#,
+    );
+    state
+}
+
+/// One web login attempt; returns the status, body code, and Retry-After.
+async fn web_login<S, B>(
+    app: &S,
+    identifier: &str,
+    password: &str,
+) -> (StatusCode, String, Option<u64>)
+where
+    S: actix_web::dev::Service<
+            actix_http::Request,
+            Response = actix_web::dev::ServiceResponse<B>,
+            Error = actix_web::Error,
+        >,
+    B: actix_web::body::MessageBody,
+{
+    let req = crate::common::request::post()
+        .uri("/api/v1/auth/login")
+        .peer_addr("127.0.0.1:12345".parse().unwrap())
+        .set_json(json!({ "identifier": identifier, "password": password }))
+        .to_request();
+    let resp = test::call_service(app, req).await;
+    let status = resp.status();
+    let retry_after = retry_after(resp.headers());
+    let body: Value = test::read_body_json(resp).await;
+    (
+        status,
+        body["code"].as_str().unwrap_or_default().to_string(),
+        retry_after,
+    )
+}
+
+/// One Yggdrasil authenticate attempt; returns the status, protocol error
+/// name, and Retry-After.
+async fn ygg_authenticate<S, B>(
+    app: &S,
+    username: &str,
+    password: &str,
+) -> (StatusCode, String, Option<u64>)
+where
+    S: actix_web::dev::Service<
+            actix_http::Request,
+            Response = actix_web::dev::ServiceResponse<B>,
+            Error = actix_web::Error,
+        >,
+    B: actix_web::body::MessageBody,
+{
+    let req = crate::common::request::post()
+        .uri("/api/yggdrasil/authserver/authenticate")
+        .peer_addr("127.0.0.1:12345".parse().unwrap())
+        .set_json(json!({
+            "username": username,
+            "password": password,
+            "agent": { "name": "Minecraft", "version": 1 }
+        }))
+        .to_request();
+    let resp = test::call_service(app, req).await;
+    let status = resp.status();
+    let retry_after = retry_after(resp.headers());
+    let body: Value = test::read_body_json(resp).await;
+    (
+        status,
+        body["error"].as_str().unwrap_or_default().to_string(),
+        retry_after,
+    )
+}
+
+fn without_retry_after(
+    transcript: &[(StatusCode, String, Option<u64>)],
+) -> Vec<(StatusCode, &str)> {
+    transcript
+        .iter()
+        .map(|(status, code, _)| (*status, code.as_str()))
+        .collect()
+}
+
+fn retry_after(headers: &actix_web::http::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("Retry-After")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+/// Three failures start a 2 second backoff for both an existing and an
+/// unknown identifier, with identical statuses, codes, and Retry-After.
+#[actix_web::test]
+async fn web_login_backoff_engages_identically_for_known_and_unknown_accounts() {
+    let state = setup_with_backoff().await;
+    let app = create_test_app!(state);
+    let _ = setup_admin!(app);
+
+    let mut transcripts = Vec::new();
+    for identifier in ["admin", "nobody-here"] {
+        let mut transcript = Vec::new();
+        for _ in 0..3 {
+            transcript.push(web_login(&app, identifier, "wrong-password").await);
+        }
+        // Even the right password is refused while backing off.
+        transcript.push(web_login(&app, identifier, "password1234").await);
+        transcripts.push(transcript);
+    }
+    for transcript in &transcripts {
+        for attempt in &transcript[..3] {
+            assert_eq!(attempt.0, StatusCode::UNAUTHORIZED, "{transcript:?}");
+            assert_eq!(attempt.1, AsterErrorCode::AuthCredentialsFailed.as_str());
+        }
+        let blocked = &transcript[3];
+        assert_eq!(blocked.0, StatusCode::TOO_MANY_REQUESTS, "{transcript:?}");
+        assert_eq!(blocked.1, AsterErrorCode::RateLimited.as_str());
+        assert!(matches!(blocked.2, Some(1..=2)), "{transcript:?}");
+    }
+    // Status and code must match exactly; Retry-After is range-checked above
+    // because the two windows started at different instants.
+    assert_eq!(
+        without_retry_after(&transcripts[0]),
+        without_retry_after(&transcripts[1]),
+        "known and unknown identifiers must be indistinguishable"
+    );
+}
+
+/// The backoff expires on its own, a success clears the failure count, and
+/// a blocked attempt neither counts nor extends the block.
+#[actix_web::test]
+async fn web_login_backoff_expires_and_success_resets_the_count() {
+    let state = setup_with_backoff().await;
+    let app = create_test_app!(state);
+    let _ = setup_admin!(app);
+
+    for _ in 0..3 {
+        web_login(&app, "Admin", "wrong-password").await;
+    }
+    // Case and whitespace variants share the identifier's backoff.
+    let blocked = web_login(&app, " admin ", "wrong-password").await;
+    assert_eq!(blocked.0, StatusCode::TOO_MANY_REQUESTS);
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+
+    // Window over: the real owner gets in, which forgets every failure.
+    let (status, ..) = web_login(&app, "admin", "password1234").await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        assert_eq!(web_login(&app, "admin", "wrong-password").await.0, expected);
+    }
+}
+
+/// The captcha runs before the backoff: requests that fail the captcha are
+/// rejected before any credential check and cannot push a real account into
+/// backoff.
+#[actix_web::test]
+async fn web_login_captcha_failures_do_not_feed_the_backoff() {
+    let state = setup_with_backoff().await;
+    let app = create_test_app!(state.clone());
+    let _ = setup_admin!(app);
+    crate::common::apply_setting(
+        &state,
+        aster_yggdrasil::config::auth_runtime::AUTH_CAPTCHA_ENABLED.key(),
+        "true",
+    );
+    for _ in 0..5 {
+        let (status, code, _) = web_login(&app, "admin", "wrong-password").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, AsterErrorCode::AuthCaptchaRequired.as_str());
+    }
+    crate::common::apply_setting(
+        &state,
+        aster_yggdrasil::config::auth_runtime::AUTH_CAPTCHA_ENABLED.key(),
+        "false",
+    );
+    let (status, ..) = web_login(&app, "admin", "password1234").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Yggdrasil `authenticate` shares the identifier's backoff, answers with the
+/// protocol `TooManyRequestsException`, and treats unknown accounts the same.
+#[actix_web::test]
+async fn yggdrasil_authenticate_backoff_is_protocol_shaped_and_enumeration_safe() {
+    let state = setup_with_backoff().await;
+    let app = create_test_app!(state);
+    let _ = setup_admin!(app);
+
+    let mut transcripts = Vec::new();
+    for username in ["admin@example.com", "ghost@example.com"] {
+        let mut transcript = Vec::new();
+        for _ in 0..3 {
+            transcript.push(ygg_authenticate(&app, username, "wrong-password").await);
+        }
+        transcript.push(ygg_authenticate(&app, username, "password1234").await);
+        // The web login sees the same identifier's backoff: spraying cannot
+        // switch endpoints to double its budget. Checked right away, while
+        // the 2s window is certainly still open.
+        let (status, ..) = web_login(&app, username, "password1234").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{username}");
+        transcripts.push(transcript);
+    }
+    for transcript in &transcripts {
+        for attempt in &transcript[..3] {
+            assert_eq!(attempt.0, StatusCode::FORBIDDEN, "{transcript:?}");
+            assert_eq!(attempt.1, "ForbiddenOperationException");
+        }
+        let blocked = &transcript[3];
+        assert_eq!(blocked.0, StatusCode::TOO_MANY_REQUESTS, "{transcript:?}");
+        assert_eq!(blocked.1, "TooManyRequestsException");
+        assert!(matches!(blocked.2, Some(1..=2)), "{transcript:?}");
+    }
+    assert_eq!(
+        without_retry_after(&transcripts[0]),
+        without_retry_after(&transcripts[1])
+    );
+
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    let (status, ..) = ygg_authenticate(&app, "admin@example.com", "password1234").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        ygg_authenticate(&app, "admin@example.com", "wrong-password")
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "a success must reset the failure count"
+    );
+}
+
+/// With rate limiting switched off (as in the default test config), the
+/// backoff never engages.
+#[actix_web::test]
+async fn backoff_follows_the_rate_limit_switch() {
+    let state = common::setup_with_memory_cache().await;
+    let app = create_test_app!(state);
+    let _ = setup_admin!(app);
+    for _ in 0..5 {
+        assert_eq!(
+            web_login(&app, "admin", "wrong-password").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        web_login(&app, "admin", "password1234").await.0,
+        StatusCode::OK
+    );
+}
+
+/// Disables a fresh account named `username` (password `password1234`) through the admin API.
+async fn disabled_account<S, B>(app: &S, admin: &str, username: &str)
+where
+    S: actix_web::dev::Service<
+            actix_http::Request,
+            Response = actix_web::dev::ServiceResponse<B>,
+            Error = actix_web::Error,
+        >,
+    B: actix_web::body::MessageBody,
+{
+    let user_id = admin_create_user!(
+        *app,
+        admin,
+        username,
+        &format!("{username}@example.com"),
+        "password1234"
+    );
+    let req = crate::common::request::patch()
+        .uri(&format!("/api/v1/admin/users/{user_id}"))
+        .insert_header(("Cookie", common::access_cookie_header(admin)))
+        .insert_header(common::csrf_header_for(admin))
+        .peer_addr("127.0.0.1:12345".parse().unwrap())
+        .set_json(json!({ "status": "disabled" }))
+        .to_request();
+    let resp = test::call_service(app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK, "the account should disable");
+}
+
+/// Sign-in does not tell a disabled account from an unknown name, whatever the password: both
+/// answer the one "invalid credentials" refusal.
+#[actix_web::test]
+async fn web_login_answers_disabled_accounts_like_unknown_names() {
+    let state = common::setup().await;
+    let app = create_test_app!(state);
+    let admin = setup_admin!(app);
+    disabled_account(&app, &admin, "disabled-player").await;
+
+    let unknown = web_login(&app, "nobody-at-all", "wrong-password").await;
+    assert_eq!(unknown.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown.1, AsterErrorCode::AuthCredentialsFailed.as_str());
+    for password in ["wrong-password", "password1234"] {
+        let disabled = web_login(&app, "disabled-player", password).await;
+        assert_eq!(
+            (disabled.0, &disabled.1),
+            (unknown.0, &unknown.1),
+            "{password}"
+        );
+    }
+}
+
+/// A disabled account's right password counts toward the backoff as an unknown name's guesses
+/// do, on the web login and on `authenticate`: the transcripts cannot be told apart.
+#[actix_web::test]
+async fn disabled_accounts_feed_the_backoff_like_unknown_names() {
+    let state = setup_with_backoff().await;
+    let app = create_test_app!(state);
+    let admin = setup_admin!(app);
+    disabled_account(&app, &admin, "disabled-web").await;
+    disabled_account(&app, &admin, "off-launcher").await;
+
+    let mut web = Vec::new();
+    for identifier in ["disabled-web", "nobody-web"] {
+        let mut transcript = Vec::new();
+        for _ in 0..4 {
+            transcript.push(web_login(&app, identifier, "password1234").await);
+        }
+        web.push(transcript);
+    }
+    let mut launcher = Vec::new();
+    for username in ["off-launcher@example.com", "ghost-launcher@example.com"] {
+        let mut transcript = Vec::new();
+        for _ in 0..4 {
+            transcript.push(ygg_authenticate(&app, username, "password1234").await);
+        }
+        launcher.push(transcript);
+    }
+
+    for transcript in &web {
+        assert!(
+            transcript[..3]
+                .iter()
+                .all(|attempt| attempt.0 == StatusCode::UNAUTHORIZED),
+            "{transcript:?}"
+        );
+        assert_eq!(
+            transcript[3].0,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{transcript:?}"
+        );
+    }
+    for transcript in &launcher {
+        assert!(
+            transcript[..3]
+                .iter()
+                .all(|attempt| attempt.0 == StatusCode::FORBIDDEN),
+            "{transcript:?}"
+        );
+        assert_eq!(
+            transcript[3].0,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{transcript:?}"
+        );
+    }
+    assert_eq!(without_retry_after(&web[0]), without_retry_after(&web[1]));
+    assert_eq!(
+        without_retry_after(&launcher[0]),
+        without_retry_after(&launcher[1])
+    );
+}

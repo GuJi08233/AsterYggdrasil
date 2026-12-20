@@ -41,7 +41,7 @@ import {
 	swapPackedPixelColors,
 } from "@/lib/skinEditor";
 import { cn } from "@/lib/utils";
-import { accountPaths, accountWardrobeEditorPath } from "@/routes/routePaths";
+import { accountPaths, accountWardrobeEditorPath } from "@/router/routePaths";
 import { formatUnknownError } from "@/services/http";
 import { yggdrasilService } from "@/services/yggdrasilService";
 import { useFrontendConfigStore } from "@/stores/frontendConfigStore";
