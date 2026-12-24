@@ -7,14 +7,12 @@
 use super::tests::{png, test_state};
 use crate::db::repository::{minecraft_texture_repo, texture_blob_repo};
 use crate::services::texture::*;
+use aster_forge_api::NullablePatch;
 use aster_forge_api::PageLimit;
 use aster_yggdrasil_model::entities::texture_blob;
 use aster_yggdrasil_model::types::{
     user::UserRole,
-    yggdrasil::{
-        MinecraftTextureBlobState, MinecraftTextureModel, MinecraftTextureType,
-        MinecraftTextureVisibility,
-    },
+    yggdrasil::{MinecraftTextureBlobState, MinecraftTextureModel, MinecraftTextureType},
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
@@ -46,7 +44,6 @@ pub(super) async fn upload(
         owner,
         MinecraftTextureType::Skin,
         model,
-        MinecraftTextureVisibility::Private,
         name,
         source,
     )
@@ -311,7 +308,6 @@ async fn invalid_name_fails_before_reading_the_upload_file() {
         owner,
         MinecraftTextureType::Skin,
         MinecraftTextureModel::Default,
-        MinecraftTextureVisibility::Private,
         Some(&"猫".repeat(97)),
         root.join("does-not-exist"),
     )
@@ -348,9 +344,8 @@ async fn old_report_and_stale_review_cannot_mutate_a_new_round() {
         &state,
         owner,
         stored.texture.id,
+        NullablePatch::Absent,
         None,
-        None,
-        Some(MinecraftTextureVisibility::Public),
     )
     .await
     .unwrap();
@@ -426,9 +421,8 @@ async fn unpublishing_a_round_decides_only_its_own_reports() {
         &state,
         owner,
         stored.texture.id,
+        NullablePatch::Absent,
         None,
-        None,
-        Some(MinecraftTextureVisibility::Public),
     )
     .await
     .unwrap();
@@ -492,16 +486,9 @@ pub(super) async fn publish_public_texture(
     root: &std::path::Path,
 ) -> (StoredWardrobeTexture, i64) {
     let stored = upload(state, owner, root, MinecraftTextureModel::Default, None).await;
-    update_wardrobe_texture_metadata(
-        state,
-        owner,
-        stored.texture.id,
-        None,
-        None,
-        Some(MinecraftTextureVisibility::Public),
-    )
-    .await
-    .unwrap();
+    update_wardrobe_texture_metadata(state, owner, stored.texture.id, NullablePatch::Absent, None)
+        .await
+        .unwrap();
     let round = submit_texture_library_review(state, owner, stored.texture.id)
         .await
         .unwrap()
@@ -811,7 +798,6 @@ async fn failed_asset_insert_rolls_back_blob_reference_acquisition() {
                 texture_model: MinecraftTextureModel::Default,
                 width: 64,
                 height: 64,
-                visibility: MinecraftTextureVisibility::Private,
             },
             now,
         )

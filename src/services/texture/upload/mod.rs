@@ -1,11 +1,15 @@
 //! Cross-flow query and normalization helpers shared by library, report, and
 //! wardrobe moderation flows.
 
+pub(super) mod multipart;
+mod official;
 pub(super) mod processing;
 #[cfg(test)]
 mod tests;
 
-use crate::db::repository::wardrobe_item_repo;
+pub use official::{apply_official_texture_to_profile, import_official_texture_to_profile};
+
+use crate::db::repository::{texture_library_round_repo, wardrobe_item_repo};
 use crate::services::texture::asset::deletion;
 use crate::services::texture::shared::{object_storage_key, temporary_processed_path};
 use aster_forge_db::clock::WaitBound;
@@ -19,11 +23,8 @@ use crate::runtime::{
     CacheRuntimeState, DatabaseRuntimeState, RuntimeConfigRuntimeState, TextureStorageRuntimeState,
 };
 use crate::services::commit_effects::CommitEffects;
-use crate::services::texture::shared::{
-    PNG_CONTENT_TYPE, invalidate_profile_texture_caches, invalidate_texture_hash_caches,
-};
+use crate::services::texture::shared::PNG_CONTENT_TYPE;
 use crate::services::user as user_services;
-use crate::utils::OUTBOUND_HTTP_USER_AGENT;
 use aster_forge_db::lock::Locked;
 use aster_forge_db::transaction::with_transaction_effects;
 use aster_yggdrasil_model::entities::minecraft_profile;
@@ -31,14 +32,10 @@ use aster_yggdrasil_model::types::permission::capability;
 use aster_yggdrasil_model::types::{
     yggdrasil::MinecraftProfileSource, yggdrasil::MinecraftTextureModel,
     yggdrasil::MinecraftTextureSource, yggdrasil::MinecraftTextureType,
-    yggdrasil::MinecraftTextureVisibility,
 };
 use futures::StreamExt;
-use reqwest::Url;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
-
-const OFFICIAL_TEXTURE_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
 
 use crate::services::texture::asset::maintenance::cleanup_texture_blob_if_unreferenced;
 
@@ -210,48 +207,96 @@ where
             source: MinecraftTextureSource::Local,
             texture_model,
             source_path,
-            visibility: MinecraftTextureVisibility::Private,
             display_name: None,
             cleanup_reason: "launcher texture wardrobe registration failure",
         },
     )
     .await?;
-    let previous = minecraft_profile_texture_repo::find_by_profile_and_type(
-        state.reader_db(),
-        profile.id,
-        texture_type,
-    )
-    .await
-    .map_err(TextureError::from)?;
-
-    let texture = minecraft_profile_texture_repo::upsert_for_profile(
+    // Same rule as the wardrobe bind path, judged the same way: identical
+    // content reuses the existing texture row, so re-uploading a
+    // library-withdrawn texture would re-arm the serving grant a takedown
+    // removed. The verdict is read inside the binding transaction under the
+    // texture row lock — every round write holds that lock — so a withdrawal
+    // committing after the upload finished cannot slip between an outside
+    // read and the write (review 2026-12-21 m7). New bindings stay refused
+    // until resubmission; already-bound slots keep wearing.
+    let outcome: std::result::Result<
+        (
+            minecraft_profile_texture_repo::ProfileTexture,
+            Option<minecraft_profile_texture_repo::ProfileTexture>,
+        ),
+        TextureError,
+    > = aster_forge_db::transaction::with_transaction_effects(
         state.writer_db(),
-        minecraft_profile_texture_repo::UpsertMinecraftProfileTexture {
-            profile_id: profile.id,
-            texture_id: wardrobe_texture.id,
-            texture_type,
-        },
-        // No lock: one upsert statement; waiting for the slot's writers only ages the stamp.
-        state
-            .clock()
-            .now_unlocked(TEXTURE_TRANSACTIONS)
-            .map_err(AsterError::from)?,
-    )
-    .await;
-    let texture = match texture {
-        Ok(texture) => texture,
-        Err(error) => {
-            if let Err(cleanup_error) = deletion::delete_asset(
-                state,
-                wardrobe_texture.id,
-                deletion::AssetDeletionGuard::Unreferenced,
-                "texture bind failure",
+        CommitEffects::new(state),
+        async |txn, effects| {
+            let Some(locked) = minecraft_texture_repo::lock_by_id(txn, wardrobe_texture.id).await?
+            else {
+                return Err(TextureError::with_detail(
+                    TextureErrorKind::NotFound,
+                    format!("wardrobe texture #{}", wardrobe_texture.id),
+                ));
+            };
+            if texture_library_round_repo::latest_round_is_withdrawn(txn, wardrobe_texture.id)
+                .await?
+            {
+                return Err(TextureError::with_detail(
+                    TextureErrorKind::LibraryWithdrawn,
+                    format!("wardrobe texture #{}", wardrobe_texture.id),
+                ));
+            }
+            let previous = minecraft_profile_texture_repo::find_by_profile_and_type(
+                txn,
+                profile.id,
+                texture_type,
+            )
+            .await?;
+            let texture = minecraft_profile_texture_repo::upsert_for_profile(
+                txn,
+                minecraft_profile_texture_repo::UpsertMinecraftProfileTexture {
+                    profile_id: profile.id,
+                    texture_id: wardrobe_texture.id,
+                    texture_type,
+                },
+                state
+                    .clock()
+                    .now(&locked)
+                    .map_err(|error| TextureError::from(AsterError::from(error)))?,
             )
             .await
+            .map_err(TextureError::from)?;
+            // Cache invalidation rides the commit boundary (committed and
+            // unknown alike), same as the wardrobe bind path.
+            effects.invalidate_profile_textures(profile.id);
+            effects.invalidate_texture_hash(&texture.texture.hash);
+            if let Some(previous) = previous.as_ref()
+                && previous.texture.id != texture.texture.id
+            {
+                effects.invalidate_texture_hash(&previous.texture.hash);
+            }
+            Ok((texture, previous))
+        },
+    )
+    .await;
+    let (texture, previous) = match outcome {
+        Ok(pair) => pair,
+        Err(error) => {
+            // A refusal carries no write; every other failure (a vanished
+            // bind target included) releases the just-stored asset when it
+            // truly has no other reference. A reused wardrobe asset is
+            // protected by its membership either way.
+            if error.kind() != TextureErrorKind::LibraryWithdrawn
+                && let Err(cleanup_error) = deletion::delete_asset(
+                    state,
+                    wardrobe_texture.id,
+                    deletion::AssetDeletionGuard::Unreferenced,
+                    "texture bind failure",
+                )
+                .await
             {
                 tracing::warn!(?cleanup_error, "unreferenced texture asset cleanup failed");
             }
-            return Err(TextureError::from(error));
+            return Err(error);
         }
     };
 
@@ -299,11 +344,6 @@ where
     {
         tracing::warn!(?cleanup_error, "unreferenced texture asset cleanup failed");
     }
-    invalidate_profile_texture_caches(state, profile.id).await;
-    invalidate_texture_hash_caches(state, &texture.texture.hash).await;
-    if let Some(previous) = previous.as_ref() {
-        invalidate_texture_hash_caches(state, &previous.texture.hash).await;
-    }
 
     tracing::debug!(
         profile_id = profile.id,
@@ -320,309 +360,6 @@ where
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OfficialTextureBindingMode {
-    PreserveLocal,
-    ReplaceCurrent,
-}
-
-fn official_texture_display_name(texture_type: MinecraftTextureType) -> &'static str {
-    match texture_type {
-        MinecraftTextureType::Skin => "Official Minecraft Skin",
-        MinecraftTextureType::Cape => "Official Minecraft Cape",
-    }
-}
-
-/// Downloads and imports an official Mojang texture (`textures.minecraft.net`)
-/// into the user's wardrobe and binds it to `profile` unless a local override
-/// is currently equipped.
-pub async fn import_official_texture_to_profile<S>(
-    state: &S,
-    profile: &minecraft_profile::Model,
-    texture_type: MinecraftTextureType,
-    texture_model: MinecraftTextureModel,
-    source_url: &str,
-) -> std::result::Result<(), TextureError>
-where
-    S: CacheRuntimeState
-        + DatabaseRuntimeState
-        + RuntimeConfigRuntimeState
-        + TextureStorageRuntimeState,
-{
-    import_official_texture_to_profile_with_mode(
-        state,
-        profile,
-        texture_type,
-        texture_model,
-        source_url,
-        OfficialTextureBindingMode::PreserveLocal,
-    )
-    .await
-}
-
-/// Downloads and imports an official Mojang texture (`textures.minecraft.net`)
-/// and forcibly equips it on `profile`, replacing any local override.
-pub async fn apply_official_texture_to_profile<S>(
-    state: &S,
-    profile: &minecraft_profile::Model,
-    texture_type: MinecraftTextureType,
-    texture_model: MinecraftTextureModel,
-    source_url: &str,
-) -> std::result::Result<(), TextureError>
-where
-    S: CacheRuntimeState
-        + DatabaseRuntimeState
-        + RuntimeConfigRuntimeState
-        + TextureStorageRuntimeState,
-{
-    import_official_texture_to_profile_with_mode(
-        state,
-        profile,
-        texture_type,
-        texture_model,
-        source_url,
-        OfficialTextureBindingMode::ReplaceCurrent,
-    )
-    .await
-}
-
-async fn import_official_texture_to_profile_with_mode<S>(
-    state: &S,
-    profile: &minecraft_profile::Model,
-    texture_type: MinecraftTextureType,
-    texture_model: MinecraftTextureModel,
-    source_url: &str,
-    binding_mode: OfficialTextureBindingMode,
-) -> std::result::Result<(), TextureError>
-where
-    S: CacheRuntimeState
-        + DatabaseRuntimeState
-        + RuntimeConfigRuntimeState
-        + TextureStorageRuntimeState,
-{
-    let policy = state.runtime_config().yggdrasil();
-    let source_path =
-        download_official_texture_to_temp_file(source_url, policy.max_texture_upload_bytes).await?;
-    let result = async {
-        let wardrobe_texture = store_or_reuse_wardrobe_texture(
-            state,
-            StoreTextureAssetInput {
-                user_id: profile.user_id,
-                texture_type,
-                source: MinecraftTextureSource::Mojang,
-                texture_model,
-                source_path: source_path.clone(),
-                visibility: MinecraftTextureVisibility::Private,
-                display_name: Some(official_texture_display_name(texture_type)),
-                cleanup_reason: "official texture import failure",
-            },
-        )
-        .await?;
-        let previous = minecraft_profile_texture_repo::find_by_profile_and_type(
-            state.reader_db(),
-            profile.id,
-            texture_type,
-        )
-        .await
-        .map_err(TextureError::from)?;
-        let should_bind = binding_mode == OfficialTextureBindingMode::ReplaceCurrent
-            || previous.as_ref().is_none_or(|previous| {
-                previous.texture.source == MinecraftTextureSource::Mojang
-                    && previous.texture.texture_type == texture_type
-            });
-        if !should_bind {
-            invalidate_texture_hash_caches(state, &wardrobe_texture.hash).await;
-            return Ok(());
-        }
-
-        let texture = minecraft_profile_texture_repo::upsert_for_profile(
-            state.writer_db(),
-            minecraft_profile_texture_repo::UpsertMinecraftProfileTexture {
-                profile_id: profile.id,
-                texture_id: wardrobe_texture.id,
-                texture_type,
-            },
-            state
-                .clock()
-                .now_unlocked(TEXTURE_TRANSACTIONS)
-                .map_err(AsterError::from)?,
-        )
-        .await;
-        let texture = match texture {
-            Ok(texture) => texture,
-            Err(error) => {
-                if let Err(cleanup_error) = deletion::delete_asset(
-                    state,
-                    wardrobe_texture.id,
-                    deletion::AssetDeletionGuard::Unreferenced,
-                    "official texture bind failure",
-                )
-                .await
-                {
-                    tracing::warn!(
-                        ?cleanup_error,
-                        "unreferenced official texture cleanup failed"
-                    );
-                }
-                return Err(TextureError::from(error));
-            }
-        };
-
-        if let Some(previous) = previous.as_ref()
-            && previous.texture.id != texture.texture.id
-            && let Err(cleanup_error) = deletion::delete_asset(
-                state,
-                previous.texture.id,
-                deletion::AssetDeletionGuard::Unreferenced,
-                "official texture sync",
-            )
-            .await
-        {
-            tracing::warn!(?cleanup_error, "unreferenced texture cleanup failed");
-        }
-        invalidate_profile_texture_caches(state, profile.id).await;
-        invalidate_texture_hash_caches(state, &texture.texture.hash).await;
-        if let Some(previous) = previous.as_ref() {
-            invalidate_texture_hash_caches(state, &previous.texture.hash).await;
-        }
-        Ok(())
-    }
-    .await;
-    aster_forge_utils::fs::cleanup_temp_file(&source_path).await;
-    result
-}
-
-async fn download_official_texture_to_temp_file(
-    source_url: &str,
-    max_texture_bytes: u64,
-) -> std::result::Result<PathBuf, TextureError> {
-    let url = parse_official_texture_url(source_url)?;
-    let temp_path = std::env::temp_dir().join(format!(
-        "asteryggdrasil-official-texture-{}.png",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let result = async {
-        let http_client = reqwest::Client::builder()
-            .user_agent(OUTBOUND_HTTP_USER_AGENT)
-            .timeout(std::time::Duration::from_secs(
-                OFFICIAL_TEXTURE_DOWNLOAD_TIMEOUT_SECS,
-            ))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| {
-                TextureError::with_detail(
-                    TextureErrorKind::Storage,
-                    format!("Failed to build official texture HTTP client: {error}"),
-                )
-            })?;
-        let response = http_client
-            .get(url)
-            .header("Accept", PNG_CONTENT_TYPE)
-            .send()
-            .await
-            .map_err(|error| {
-                TextureError::with_detail(
-                    TextureErrorKind::Storage,
-                    format!("Failed to download official texture: {error}"),
-                )
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(TextureError::with_detail(
-                TextureErrorKind::Storage,
-                format!("Official texture download returned {status}"),
-            ));
-        }
-        if let Some(content_length) = response.content_length()
-            && content_length > max_texture_bytes
-        {
-            return Err(TextureError::with_detail(
-                TextureErrorKind::InvalidDimensions,
-                format!("Official texture exceeds {max_texture_bytes} bytes."),
-            ));
-        }
-
-        let mut file = tokio::fs::File::create(&temp_path).await.map_err(|error| {
-            TextureError::with_detail(
-                TextureErrorKind::Storage,
-                format!("Failed to create official texture temp file: {error}"),
-            )
-        })?;
-        let mut written: u64 = 0;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| {
-                TextureError::with_detail(
-                    TextureErrorKind::Storage,
-                    format!("Failed to read official texture response: {error}"),
-                )
-            })?;
-            let chunk_len =
-                aster_forge_utils::numbers::usize_to_u64(chunk.len(), "official texture chunk")
-                    .map_err(AsterError::from)
-                    .map_err(TextureError::from)?;
-            written = written.checked_add(chunk_len).ok_or_else(|| {
-                TextureError::with_detail(
-                    TextureErrorKind::InvalidDimensions,
-                    "Official texture is too large.",
-                )
-            })?;
-            if written > max_texture_bytes {
-                return Err(TextureError::with_detail(
-                    TextureErrorKind::InvalidDimensions,
-                    format!("Official texture exceeds {max_texture_bytes} bytes."),
-                ));
-            }
-            file.write_all(&chunk).await.map_err(|error| {
-                TextureError::with_detail(
-                    TextureErrorKind::Storage,
-                    format!("Failed to write official texture temp file: {error}"),
-                )
-            })?;
-        }
-        file.flush().await.map_err(|error| {
-            TextureError::with_detail(
-                TextureErrorKind::Storage,
-                format!("Failed to flush official texture temp file: {error}"),
-            )
-        })?;
-        Ok(())
-    }
-    .await;
-    if let Err(error) = result {
-        aster_forge_utils::fs::cleanup_temp_file(&temp_path).await;
-        return Err(error);
-    }
-    Ok(temp_path)
-}
-
-fn parse_official_texture_url(source_url: &str) -> std::result::Result<Url, TextureError> {
-    let mut url = Url::parse(source_url).map_err(|error| {
-        TextureError::with_detail(
-            TextureErrorKind::InvalidContentType,
-            format!("Invalid official texture URL: {error}"),
-        )
-    })?;
-    let is_official_host = url
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("textures.minecraft.net"));
-    if !matches!(url.scheme(), "http" | "https") || !is_official_host {
-        return Err(TextureError::with_detail(
-            TextureErrorKind::InvalidContentType,
-            "Official texture URL must use textures.minecraft.net.",
-        ));
-    }
-    if url.scheme() == "http" {
-        url.set_scheme("https").map_err(|()| {
-            TextureError::with_detail(
-                TextureErrorKind::InvalidContentType,
-                "Invalid official texture URL scheme.",
-            )
-        })?;
-    }
-    Ok(url)
-}
-
 /// Sanitizes and stores an uploaded texture as a wardrobe asset owned by
 /// `user_id` without binding it to any profile, deduplicating by content
 /// fingerprint when an identical asset already exists.
@@ -631,7 +368,6 @@ pub async fn store_wardrobe_texture<S>(
     user_id: i64,
     texture_type: MinecraftTextureType,
     texture_model: MinecraftTextureModel,
-    visibility: MinecraftTextureVisibility,
     display_name: Option<&str>,
     source_path: PathBuf,
 ) -> std::result::Result<StoredWardrobeTexture, TextureError>
@@ -656,7 +392,6 @@ where
         user_id,
         texture_type = ?texture_type,
         texture_model = ?texture_model,
-        visibility = ?visibility,
         "storing wardrobe texture"
     );
     let texture = store_or_reuse_wardrobe_texture(
@@ -667,7 +402,6 @@ where
             source: MinecraftTextureSource::Local,
             texture_model,
             source_path,
-            visibility,
             display_name: display_name.as_deref(),
             cleanup_reason: "wardrobe texture insert failure",
         },
@@ -882,7 +616,6 @@ struct StoreTextureAssetInput<'a> {
     source: MinecraftTextureSource,
     texture_model: MinecraftTextureModel,
     source_path: PathBuf,
-    visibility: MinecraftTextureVisibility,
     display_name: Option<&'a str>,
     cleanup_reason: &'a str,
 }
@@ -900,7 +633,6 @@ where
         source,
         texture_model,
         source_path,
-        visibility,
         cleanup_reason,
         ..
     } = input;
@@ -910,7 +642,6 @@ where
         user_id,
         texture_type = ?texture_type,
         texture_model = ?texture_model,
-        visibility = ?visibility,
         max_texture_pixels = policy.max_texture_pixels,
         "processing texture asset"
     );
@@ -1042,7 +773,6 @@ where
                         width,
                         height,
                         texture_model,
-                        visibility,
                     },
                     source,
                     now,

@@ -10,6 +10,7 @@ use crate::config::site_url;
 use crate::errors::{AsterError, Result};
 use crate::runtime::{AccountRuntimeState as _, AppState};
 use crate::services::auth::local::AuthUserInfo;
+use crate::services::ops::audit;
 use crate::services::{auth::external, auth::local};
 use actix_web::http::header;
 use actix_web::{HttpRequest, HttpResponse, ResponseError as _, web};
@@ -25,6 +26,18 @@ use aster_forge_middleware::browser::BrowserHeaders;
 use aster_yggdrasil_model::types::external_auth::ExternalAuthProviderKind;
 use serde::{Deserialize, Serialize};
 
+mod binding;
+#[cfg(all(debug_assertions, feature = "openapi"))]
+pub use binding::{
+    __path_check_device_code_status, __path_finish_minecraft_binding,
+    __path_list_minecraft_binding_providers, __path_start_minecraft_binding,
+};
+pub use binding::{
+    DeviceCodeCheckProfile, DeviceCodeCheckRequest, DeviceCodeCheckResponse,
+    check_device_code_status, finish_minecraft_binding, list_minecraft_binding_providers,
+    start_minecraft_binding,
+};
+
 const AUTH_REDIRECT_PARAM: &str = "auth_redirect";
 const AUTH_REDIRECT_LOGIN_SUCCESS: &str = "login_success";
 /// The app page of the mail step (the mailed link opens it too, at Forge's link URL).
@@ -32,92 +45,99 @@ const EXTERNAL_MAIL_STEP_PAGE: &str = "/external-auth/confirm-email";
 /// The app page where a signed-in account links a pending sign-in.
 const EXTERNAL_LINK_PAGE: &str = "/external-auth/link";
 
-/// Configures the external identity endpoints under `/auth/external-auth`:
-/// provider discovery, the sign-in (start, callback, mail step, link page),
+/// Builds the external identity endpoints scope nested inside the `/auth`
+/// scope (served at `/api/v1/auth/external-auth`): provider discovery, the
+/// sign-in (start, callback, mail step, link page), Minecraft binding flows,
 /// and link management for the signed-in user.
 ///
 /// The per-IP `auth` tier (shared with the `/auth` credential endpoints)
 /// wraps the flow endpoints: login start and the provider callback (it
 /// carries the authorization code and state), the mail step (it sends mail
-/// and confirms a mailed link) and the link page. Provider discovery carries the
-/// `public` tier and the session-authenticated link management the `api`
-/// tier, which runs before `JwtAuth` so an over-limit client is rejected
-/// before its token is verified.
-pub fn configure(cfg: &mut web::ServiceConfig, rate_limits: &IpRateLimits) {
-    cfg.service(
-        web::scope("/auth/external-auth")
-            .service(
-                web::resource("/providers")
-                    .wrap(rate_limits.public())
-                    .route(web::get().to(list_providers)),
-            )
-            .service(
-                web::resource("/{kind}/providers")
-                    .wrap(rate_limits.public())
-                    .route(web::get().to(list_providers_by_kind)),
-            )
-            .service(
-                web::resource("/{kind}/binding/providers")
-                    .wrap(JwtAuth)
-                    .wrap(rate_limits.api())
-                    .route(web::get().to(list_minecraft_binding_providers)),
-            )
-            .service(
-                web::resource("/email-verification/start")
-                    .wrap(rate_limits.auth())
-                    .route(web::post().to(start_email_verification)),
-            )
-            .service(
-                web::resource("/email-verification/confirm")
-                    .wrap(rate_limits.auth())
-                    .route(web::post().to(confirm_email_verification)),
-            )
-            .service(
-                web::resource("/link")
-                    .wrap(rate_limits.auth())
-                    .route(web::get().to(describe_link))
-                    .route(web::post().to(complete_link)),
-            )
-            .service(
-                web::resource("/link/decline")
-                    .wrap(rate_limits.auth())
-                    .route(web::post().to(decline_link)),
-            )
-            .service(
-                web::scope("/links")
-                    .wrap(JwtAuth)
-                    .wrap(rate_limits.api())
-                    .route("", web::get().to(list_links))
-                    .route("/{id}", web::delete().to(delete_link)),
-            )
-            .service(
-                web::resource("/{kind}/{provider}/start")
-                    .wrap(rate_limits.auth())
-                    .route(web::post().to(start_login)),
-            )
-            .service(
-                web::resource("/{kind}/{provider}/binding/start")
-                    .wrap(JwtAuth)
-                    .wrap(rate_limits.auth())
-                    .route(web::post().to(start_minecraft_binding)),
-            )
-            .service(
-                web::resource("/{kind}/{provider}/binding/callback")
-                    .wrap(rate_limits.auth())
-                    .route(web::get().to(finish_minecraft_binding)),
-            )
-            .service(
-                web::resource("/device-code/check")
-                    .wrap(JwtAuth)
-                    .wrap(rate_limits.api())
-                    .route(web::post().to(check_device_code_status)),
-            )
-            .service(
-                web::resource("/callback")
-                    .wrap(rate_limits.auth())
-                    .route(web::get().to(finish_login)),
-            ),
-    );
+/// and confirms a mailed link), Minecraft binding start/callback, and the link
+/// page. Provider discovery carries the `public` tier and the
+/// session-authenticated link management / binding provider list / device-code
+/// polling carry the `api` tier, which runs before `JwtAuth` so an over-limit
+/// client is rejected before its token is verified.
+///
+/// Nesting this scope inside [`super::configure`] instead of registering it
+/// as a sibling of `/auth` keeps every URL identical while removing the
+/// registration-order hazard: actix matches scope prefixes first and never
+/// backtracks, so a `/auth` scope registered before a sibling
+/// `/auth/external-auth` would swallow the subtree's requests into its own
+/// 404.
+pub(super) fn scope(rate_limits: &IpRateLimits) -> actix_web::Scope {
+    web::scope("/external-auth")
+        .service(
+            web::resource("/providers")
+                .wrap(rate_limits.public())
+                .route(web::get().to(list_providers)),
+        )
+        .service(
+            web::resource("/{kind}/providers")
+                .wrap(rate_limits.public())
+                .route(web::get().to(list_providers_by_kind)),
+        )
+        .service(
+            web::resource("/{kind}/binding/providers")
+                .wrap(JwtAuth)
+                .wrap(rate_limits.api())
+                .route(web::get().to(list_minecraft_binding_providers)),
+        )
+        .service(
+            web::resource("/email-verification/start")
+                .wrap(rate_limits.auth())
+                .route(web::post().to(start_email_verification)),
+        )
+        .service(
+            web::resource("/email-verification/confirm")
+                .wrap(rate_limits.auth())
+                .route(web::post().to(confirm_email_verification)),
+        )
+        .service(
+            web::resource("/link")
+                .wrap(rate_limits.auth())
+                .route(web::get().to(describe_link))
+                .route(web::post().to(complete_link)),
+        )
+        .service(
+            web::resource("/link/decline")
+                .wrap(rate_limits.auth())
+                .route(web::post().to(decline_link)),
+        )
+        .service(
+            web::scope("/links")
+                .wrap(JwtAuth)
+                .wrap(rate_limits.api())
+                .route("", web::get().to(list_links))
+                .route("/{id}", web::delete().to(delete_link)),
+        )
+        .service(
+            web::resource("/{kind}/{provider}/start")
+                .wrap(rate_limits.auth())
+                .route(web::post().to(start_login)),
+        )
+        .service(
+            web::resource("/{kind}/{provider}/binding/start")
+                .wrap(JwtAuth)
+                .wrap(rate_limits.auth())
+                .route(web::post().to(start_minecraft_binding)),
+        )
+        .service(
+            web::resource("/{kind}/{provider}/binding/callback")
+                .wrap(rate_limits.auth())
+                .route(web::get().to(finish_minecraft_binding)),
+        )
+        .service(
+            web::resource("/device-code/check")
+                .wrap(JwtAuth)
+                .wrap(rate_limits.api())
+                .route(web::post().to(check_device_code_status)),
+        )
+        .service(
+            web::resource("/callback")
+                .wrap(rate_limits.auth())
+                .route(web::get().to(finish_login)),
+        )
 }
 
 fn parse_kind(value: &str) -> Result<ExternalAuthProviderKind> {
@@ -204,44 +224,6 @@ pub async fn list_providers_by_kind(
 }
 
 #[aster_forge_api_docs_macros::path(
-    get,
-    path = "/api/v1/auth/external-auth/{kind}/binding/providers",
-    tag = "external-auth",
-    operation_id = "auth_external_auth_list_minecraft_binding_providers",
-    params(("kind" = ExternalAuthProviderKind, Path, description = "External auth provider kind"), LimitQuery, ExternalAuthProviderCursorQuery),
-    responses(
-        (status = 200, description = "Enabled Microsoft providers available for Minecraft account binding", body = inline(ApiResponse<CursorPage<external::ExternalAuthPublicProvider, StringIdCursor>>)),
-        (status = 400, description = "Provider kind cannot be used for Minecraft account binding"),
-        (status = 401, description = "Not authenticated"),
-        (status = 404, description = "Provider kind not found"),
-        (status = 429, description = "Per-IP api rate limit"),
-    ),
-    security(("bearer" = [])),
-)]
-/// Lists enabled Microsoft providers eligible for official Minecraft account binding.
-pub async fn list_minecraft_binding_providers(
-    state: web::Data<AppState>,
-    path: web::Path<String>,
-    page: web::Query<LimitQuery>,
-    cursor: web::Query<ExternalAuthProviderCursorQuery>,
-) -> Result<HttpResponse> {
-    let kind = parse_kind(&path)?;
-    let after = parse_string_id_cursor(
-        cursor.after_display_name.clone(),
-        cursor.after_id,
-        "external auth provider",
-    )?;
-    let providers = external::list_minecraft_binding_providers_by_kind_paginated(
-        state.get_ref(),
-        kind,
-        page.limit_or(20, 100),
-        after,
-    )
-    .await?;
-    Ok(HttpResponse::Ok().json(ApiResponse::ok(providers)))
-}
-
-#[aster_forge_api_docs_macros::path(
     post,
     path = "/api/v1/auth/external-auth/{kind}/{provider}/start",
     tag = "external-auth",
@@ -292,291 +274,6 @@ pub async fn start_login(
             }),
         ),
     )
-}
-
-#[aster_forge_api_docs_macros::path(
-    post,
-    path = "/api/v1/auth/external-auth/{kind}/{provider}/binding/start",
-    tag = "external-auth",
-    operation_id = "auth_external_auth_start_minecraft_binding",
-    params(
-        ("kind" = ExternalAuthProviderKind, Path, description = "External auth provider kind"),
-        ("provider" = String, Path, description = "External auth provider slug"),
-    ),
-    request_body = StartExternalAuthReq,
-    responses(
-        (status = 200, description = "Microsoft Minecraft binding authorization or device-code start response", body = inline(ApiResponse<external::ExternalAuthStartLoginResponse>)),
-        (status = 400, description = "Provider is misconfigured or request is invalid"),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Provider is disabled"),
-        (status = 404, description = "Provider not found"),
-        (status = 429, description = "Per-IP auth rate limit"),
-    ),
-    security(("bearer" = [])),
-)]
-/// Starts a Microsoft official Minecraft account binding flow (authorization code or device code).
-pub async fn start_minecraft_binding(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    user: web::ReqData<AuthUserInfo>,
-    path: web::Path<(String, String)>,
-    body: web::Json<StartExternalAuthReq>,
-) -> Result<HttpResponse> {
-    validate_request(&*body)?;
-    let (kind, provider) = path.into_inner();
-    let kind = parse_kind(&kind)?;
-    let data = external::start_minecraft_binding(
-        state.get_ref(),
-        &req,
-        user.id,
-        kind,
-        &provider,
-        body.return_path.as_deref(),
-    )
-    .await?;
-    Ok(HttpResponse::Ok().json(ApiResponse::ok(data)))
-}
-
-#[aster_forge_api_docs_macros::path(
-    get,
-    path = "/api/v1/auth/external-auth/{kind}/{provider}/binding/callback",
-    tag = "external-auth",
-    operation_id = "auth_external_auth_finish_minecraft_binding",
-    params(
-        ("kind" = ExternalAuthProviderKind, Path, description = "External auth provider kind"),
-        ("provider" = String, Path, description = "External auth provider slug"),
-        ExternalAuthCallbackQuery,
-    ),
-    responses(
-        (status = 302, description = "Minecraft account binding callback completed and redirected"),
-    ),
-)]
-/// Completes a Microsoft Minecraft account binding OAuth2 callback and redirects back into the app.
-pub async fn finish_minecraft_binding(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    path: web::Path<(String, String)>,
-    query: web::Query<ExternalAuthCallbackQuery>,
-) -> Result<HttpResponse> {
-    validate_request(&*query)?;
-    let (kind, provider) = path.into_inner();
-    let kind = match parse_kind(&kind) {
-        Ok(kind) => kind,
-        Err(error) => {
-            return Ok(external_auth_binding_error_redirect_response(
-                state.get_ref(),
-                &error,
-            ));
-        }
-    };
-    let query = external::ExternalAuthCallbackQuery {
-        code: query.code.clone(),
-        state: query.state.clone(),
-        error: query.error.clone(),
-        error_description: query.error_description.clone(),
-    };
-    let result = match external::finish_minecraft_binding_callback(
-        state.get_ref(),
-        kind,
-        Some(&provider),
-        &query,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            return Ok(external_auth_binding_error_redirect_response(
-                state.get_ref(),
-                &error,
-            ));
-        }
-    };
-
-    log_minecraft_binding_audit(state.get_ref(), &req, &result).await;
-    Ok(external_auth_binding_success_redirect_response(
-        state.get_ref(),
-        &result,
-    ))
-}
-
-/// Request body for polling a Microsoft device code binding flow.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(all(debug_assertions, feature = "openapi"), derive(utoipa::ToSchema))]
-pub struct DeviceCodeCheckRequest {
-    /// Device code returned by `/binding/start`.
-    pub device_code: String,
-}
-
-/// Bound Minecraft profile summary returned when a device code flow completes.
-#[derive(Debug, Serialize)]
-#[cfg_attr(all(debug_assertions, feature = "openapi"), derive(utoipa::ToSchema))]
-pub struct DeviceCodeCheckProfile {
-    /// Unsigned lowercase Minecraft profile UUID.
-    pub uuid: String,
-    /// Official Minecraft player name.
-    pub name: String,
-}
-
-/// Status response for polling a Microsoft device code binding flow.
-#[derive(Debug, Serialize)]
-#[cfg_attr(all(debug_assertions, feature = "openapi"), derive(utoipa::ToSchema))]
-pub struct DeviceCodeCheckResponse {
-    /// Either `"pending"` or `"completed"`.
-    pub status: &'static str,
-    /// Bound profile summary once completed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<DeviceCodeCheckProfile>,
-    /// Whether the Minecraft profile row was newly created.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_created: Option<bool>,
-    /// Whether the external identity row was newly created.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity_linked: Option<bool>,
-}
-
-#[aster_forge_api_docs_macros::path(
-    post,
-    path = "/api/v1/auth/external-auth/device-code/check",
-    tag = "external-auth",
-    operation_id = "auth_external_auth_check_device_code_status",
-    request_body = DeviceCodeCheckRequest,
-    responses(
-        (status = 200, description = "Microsoft Minecraft device code binding status", body = inline(ApiResponse<DeviceCodeCheckResponse>)),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Device code flow belongs to another user"),
-        (status = 429, description = "Per-IP api rate limit"),
-    ),
-    security(("bearer" = [])),
-)]
-/// Polls the current user's Microsoft device code binding flow.
-pub async fn check_device_code_status(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    user: web::ReqData<AuthUserInfo>,
-    body: web::Json<DeviceCodeCheckRequest>,
-) -> Result<HttpResponse> {
-    let result =
-        external::check_device_code_status(state.get_ref(), user.id, &body.device_code).await?;
-
-    match result {
-        Some(binding_result) => {
-            log_minecraft_binding_audit(state.get_ref(), &req, &binding_result).await;
-            let profile = &binding_result.profile;
-            Ok(
-                HttpResponse::Ok().json(ApiResponse::ok(DeviceCodeCheckResponse {
-                    status: "completed",
-                    profile: Some(DeviceCodeCheckProfile {
-                        uuid: profile.uuid.clone(),
-                        name: profile.name.clone(),
-                    }),
-                    profile_created: Some(binding_result.profile_created),
-                    identity_linked: Some(binding_result.identity_linked),
-                })),
-            )
-        }
-        None => Ok(
-            HttpResponse::Ok().json(ApiResponse::ok(DeviceCodeCheckResponse {
-                status: "pending",
-                profile: None,
-                profile_created: None,
-                identity_linked: None,
-            })),
-        ),
-    }
-}
-
-async fn log_minecraft_binding_audit(
-    state: &AppState,
-    req: &HttpRequest,
-    result: &external::ExternalAuthMinecraftBindingCallbackResult,
-) {
-    use crate::services::ops::audit;
-    let ctx = audit::AuditContext::from_request(req, result.user_id);
-    if result.identity_linked {
-        audit::log_with_details(
-            state,
-            &ctx,
-            audit::AuditAction::UserExternalAuthLink,
-            audit::AuditEntityType::ExternalAuthIdentity,
-            Some(result.identity_id),
-            Some(&result.profile.name),
-            || None,
-        )
-        .await;
-    }
-    if result.profile_created {
-        audit::log_with_details(
-            state,
-            &ctx,
-            audit::AuditAction::MinecraftProfileCreate,
-            audit::AuditEntityType::MinecraftProfile,
-            Some(result.profile.id),
-            Some(&result.profile.name),
-            || {
-                audit::details(audit::MinecraftProfileAuditDetails {
-                    profile_uuid: &result.profile.uuid,
-                    profile_name: &result.profile.name,
-                    deleted_texture_count: None,
-                    revoked_token_count: None,
-                })
-            },
-        )
-        .await;
-    }
-}
-
-fn external_auth_binding_success_redirect_response(
-    state: &AppState,
-    result: &external::ExternalAuthMinecraftBindingCallbackResult,
-) -> HttpResponse {
-    let redirect_url = add_query_params(
-        site_url::public_app_url_or_path(state.runtime_config(), &result.return_path),
-        &[
-            ("minecraft_binding", "success".to_string()),
-            ("profile_uuid", result.profile.uuid.clone()),
-            ("profile_created", result.profile_created.to_string()),
-        ],
-    );
-    found(redirect_url)
-}
-
-fn external_auth_binding_error_redirect_response(
-    state: &AppState,
-    error: &AsterError,
-) -> HttpResponse {
-    tracing::warn!(error = %error, "external auth Minecraft binding callback failed");
-    let mut params = vec![("minecraft_binding", "error".to_string())];
-    if !error.status_code().is_server_error() {
-        params.push(("code", error.api_error_code().as_str().to_string()));
-    }
-    let redirect_url = add_query_params(
-        site_url::public_app_url_or_path(state.runtime_config(), &app_path("/account")),
-        &params,
-    );
-    found(redirect_url)
-}
-
-fn add_query_params(location: String, params: &[(&str, String)]) -> String {
-    let (base, hash) = location
-        .split_once('#')
-        .map_or((location.as_str(), ""), |(base, hash)| (base, hash));
-    let mut next = base.to_string();
-    for (index, (key, value)) in params.iter().enumerate() {
-        let separator = if index == 0 {
-            if next.contains('?') { '&' } else { '?' }
-        } else {
-            '&'
-        };
-        next.push(separator);
-        next.push_str(&urlencoding::encode(key));
-        next.push('=');
-        next.push_str(&urlencoding::encode(value));
-    }
-    if !hash.is_empty() {
-        next.push('#');
-        next.push_str(hash);
-    }
-    next
 }
 
 #[aster_forge_api_docs_macros::path(
@@ -917,15 +614,20 @@ pub async fn list_links(
     ),
     security(("bearer" = [])),
 )]
-/// Unlinks one external identity from the current user's account.
+/// Unlinks one external identity from the current user's account. Forge's flow-level unlink
+/// audits the removal itself (as `identity_unlinked`, naming the provider, issuer and subject
+/// it saw on the identity's row); the route only refuses an identity that is not this
+/// account's.
 pub async fn delete_link(
     state: web::Data<AppState>,
     req: HttpRequest,
     path: web::Path<i64>,
 ) -> Result<HttpResponse> {
     let id = path.into_inner();
-    let proof = local::current_user(state.get_ref(), &req).await?.proof()?;
-    if let Unlink::NotLinked = external::delete_link(state.get_ref(), &proof, id).await? {
+    let signed_in = local::current_user(state.get_ref(), &req).await?;
+    let proof = signed_in.proof()?;
+    let info = audit::AuditRequestInfo::from_request(&req);
+    if let Unlink::NotLinked = external::delete_link(state.get_ref(), &proof, id, info).await? {
         return Err(AsterError::record_not_found(format!(
             "external auth identity link #{id}"
         )));

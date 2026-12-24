@@ -131,12 +131,59 @@ pub(super) fn test_config(database_url: &str) -> Config {
     }
 }
 
+/// What [`build_state_inner`] does with the account flows' worker it connects.
+#[derive(Clone, Copy)]
+pub(super) enum FlowWorkerStart {
+    /// The worker runs on the test's runtime until the runtime ends, as the role's component
+    /// runs it in a server process.
+    Run,
+    /// The worker starts and ends at once: every request the flows queue is refused, which is
+    /// what a process whose mail worker stopped looks like.
+    StopAgain,
+}
+
 /// Builds the state the way startup does, on `database`: the Forge stores from its proof,
 /// the runtime settings loaded from the stored rows, and mail going to `mailbox`.
 pub(super) async fn build_state(
     database: TestDatabase,
     config: Config,
     mail_sender: Arc<dyn aster_forge_mail::MailSender>,
+    time_source: Arc<dyn aster_forge_utils::time::TimeSource>,
+) -> AppState {
+    build_state_inner(
+        database,
+        config,
+        mail_sender,
+        time_source,
+        FlowWorkerStart::Run,
+    )
+    .await
+}
+
+/// [`build_state`], with the account flows' worker ended again: a flow that queues a mail
+/// gets `RequestRefused::WorkerStopped` for it.
+pub(super) async fn build_state_without_flow_worker(
+    database: TestDatabase,
+    config: Config,
+    mail_sender: Arc<dyn aster_forge_mail::MailSender>,
+    time_source: Arc<dyn aster_forge_utils::time::TimeSource>,
+) -> AppState {
+    build_state_inner(
+        database,
+        config,
+        mail_sender,
+        time_source,
+        FlowWorkerStart::StopAgain,
+    )
+    .await
+}
+
+async fn build_state_inner(
+    database: TestDatabase,
+    config: Config,
+    mail_sender: Arc<dyn aster_forge_mail::MailSender>,
+    time_source: Arc<dyn aster_forge_utils::time::TimeSource>,
+    flow_worker_start: FlowWorkerStart,
 ) -> AppState {
     let TestDatabase {
         handles,
@@ -172,7 +219,7 @@ pub(super) async fn build_state(
             audit_store: audit_store.clone(),
         }),
     );
-    let rate_limiter = rate_limit::rate_limiter_for(&cache, &config.rate_limit).await;
+    let rate_limiter = rate_limit::rate_limiter_for(&cache, &config.rate_limit, time_source).await;
     let task_queue = aster_forge_tasks::TaskQueue::new(
         aster_forge_tasks::TaskStore::connect(&ready, RuntimeId::generate())
             .expect("the test task store should connect"),
@@ -227,6 +274,7 @@ pub(super) async fn build_state(
         mail_outbox,
         accounts,
         task_queue,
+        logging_health: Arc::new(aster_forge_logging::SinkHealth::default),
     })
     .expect("integration test AppState should build");
 
@@ -249,9 +297,18 @@ pub(super) async fn build_state(
         .start()
         .await
         .expect("integration test audit writer should start");
-    // The account flows' worker runs on the test's runtime until the runtime ends, as the
-    // role's component runs it in a server process.
-    tokio::spawn(flow_worker.run(std::future::pending()));
+    match flow_worker_start {
+        FlowWorkerStart::Run => {
+            // The account flows' worker runs on the test's runtime until the runtime ends, as
+            // the role's component runs it in a server process.
+            tokio::spawn(flow_worker.run(std::future::pending()));
+        }
+        FlowWorkerStart::StopAgain => {
+            // Started, then ended at once: every request the flows queue from here on is
+            // refused (the queue's `Stopped` answer), as in a process whose worker stopped.
+            drop(flow_worker.run(std::future::pending::<()>()));
+        }
+    }
 
     state
 }

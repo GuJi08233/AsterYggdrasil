@@ -1,10 +1,6 @@
 use actix_web::{HttpMessage, HttpRequest};
 use aster_forge_db::clock::WaitBound;
-use base64::Engine;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use rand::RngExt;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::time::Duration;
 use validator::Validate;
 
@@ -13,7 +9,7 @@ use crate::runtime::{
     AccountRuntimeState, AppConfigRuntimeState, CacheRuntimeState, DatabaseRuntimeState,
     RuntimeConfigRuntimeState, SharedRuntimeState, YggdrasilSessionForwardRuntimeState,
 };
-use crate::services::{ops::audit, user, yggdrasil::signature};
+use crate::services::{ops::audit, user};
 use aster_forge_crypto::sha256_hex;
 use aster_forge_utils::net::ClientAddress;
 use aster_yggdrasil_model::entities::yggdrasil_session_forward_server;
@@ -21,12 +17,21 @@ use aster_yggdrasil_model::types::permission::capability;
 use aster_yggdrasil_model::types::{
     yggdrasil::YggdrasilSessionForwardEndpointKind, yggdrasil::YggdrasilSessionForwardProviderKind,
 };
-use aster_yggdrasil_protocol::{YggdrasilJoinReq, YggdrasilProfile, YggdrasilProfileProperty};
-use secrecy::ExposeSecret;
+use aster_yggdrasil_protocol::{YggdrasilJoinReq, YggdrasilProfile};
 
 use super::error::{YggdrasilError, YggdrasilErrorKind};
+use super::forward_body::read_forwarded_body;
 use super::properties;
 use super::token::{TokenUse, live};
+
+mod forward_texture;
+pub use forward_texture::forwarded_texture_url;
+use forward_texture::rewrite_forwarded_texture_urls;
+#[cfg(test)]
+use forward_texture::{
+    FORWARD_TEXTURE_TICKET_KEY_LABEL, FORWARD_TEXTURE_TICKET_TTL_SECS,
+    encode_forwarded_texture_ticket, forwarded_texture_ticket_key,
+};
 
 const DEFAULT_FORWARD_TIMEOUT_MS: u64 = 1500;
 const MIN_FORWARD_TIMEOUT_MS: u64 = 100;
@@ -338,68 +343,50 @@ where
                 .await
             }
         };
-        match result {
-            Ok(Some(mut profile)) => {
+        let result = match result {
+            Ok(Some(profile))
                 if requires_bound_microsoft_profile(&upstream)
-                    && !forwarded_mojang_profile_is_bound(state, &profile).await?
-                {
-                    if let Err(error) = yggdrasil_session_forward_server_repo::mark_success(
-                        state.writer_db(),
-                        upstream.id,
-                        checked_at,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            error = %error,
+                    && !forwarded_mojang_profile_is_bound(state, &profile).await? =>
+            {
+                tracing::debug!(
+                    upstream_id = upstream.id,
+                    upstream_name = %upstream.display_name,
+                    profile_uuid = %profile.id,
+                    profile_name = %profile.name,
+                    server_id_hash = %server_id_hash,
+                    "yggdrasil Mojang forwarded profile is not bound to a local Microsoft profile"
+                );
+                Ok(None)
+            }
+            other => other,
+        };
+        // A matched profile from an upstream with texture forwarding is only
+        // complete once its texture URLs point at this instance's proxy:
+        // serving the raw upstream URLs would bypass the policy the operator
+        // configured (and the property would keep the upstream's signature,
+        // which clients verify against this instance's public key). A failed
+        // rewrite is therefore judged this upstream's failure, the same path
+        // a failed upstream check takes below.
+        let result = match result {
+            Ok(Some(mut profile)) if upstream.texture_forward_enabled => {
+                match rewrite_forwarded_texture_urls(state, &upstream, &mut profile).await {
+                    Ok(rewritten_count) => {
+                        tracing::debug!(
                             upstream_id = upstream.id,
-                            "failed to record yggdrasil session forward unbound-profile check"
+                            upstream_name = %upstream.display_name,
+                            profile_uuid = %profile.id,
+                            rewritten_count,
+                            "finished forwarded yggdrasil texture URL rewrite"
                         );
+                        Ok(Some(profile))
                     }
-                    tracing::debug!(
-                        upstream_id = upstream.id,
-                        upstream_name = %upstream.display_name,
-                        profile_uuid = %profile.id,
-                        profile_name = %profile.name,
-                        server_id_hash = %server_id_hash,
-                        "yggdrasil Mojang forwarded profile is not bound to a local Microsoft profile"
-                    );
-                    log_forward_check(
-                        state,
-                        request_info,
-                        ForwardCheckAuditEvent {
-                            username,
-                            server_id_hash: &server_id_hash,
-                            upstream: &upstream,
-                            result: "no_match",
-                            profile_uuid: None,
-                            error: None,
-                        },
-                    )
-                    .await;
-                    continue;
+                    Err(error) => Err(error),
                 }
-                if upstream.texture_forward_enabled {
-                    match rewrite_forwarded_texture_urls(state, &upstream, &mut profile).await {
-                        Ok(rewritten_count) => {
-                            tracing::debug!(
-                                upstream_id = upstream.id,
-                                upstream_name = %upstream.display_name,
-                                profile_uuid = %profile.id,
-                                rewritten_count,
-                                "finished forwarded yggdrasil texture URL rewrite"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                upstream_id = upstream.id,
-                                upstream_name = %upstream.display_name,
-                                "failed to rewrite forwarded yggdrasil texture URLs"
-                            );
-                        }
-                    }
-                }
+            }
+            other => other,
+        };
+        match result {
+            Ok(Some(profile)) => {
                 if let Err(error) = yggdrasil_session_forward_server_repo::mark_success(
                     state.writer_db(),
                     upstream.id,
@@ -604,169 +591,6 @@ async fn log_forward_check<S>(
     .await;
 }
 
-async fn rewrite_forwarded_texture_urls<S>(
-    state: &S,
-    upstream: &yggdrasil_session_forward_server::Model,
-    profile: &mut YggdrasilProfile,
-) -> std::result::Result<usize, String>
-where
-    S: AppConfigRuntimeState + RuntimeConfigRuntimeState + CacheRuntimeState,
-{
-    let Some(properties) = profile.properties.as_mut() else {
-        tracing::debug!(
-            upstream_id = upstream.id,
-            upstream_name = %upstream.display_name,
-            profile_uuid = %profile.id,
-            "forwarded yggdrasil texture rewrite skipped because profile has no properties"
-        );
-        return Ok(0);
-    };
-    let Some(textures_property) = properties
-        .iter_mut()
-        .find(|property| property.name == "textures")
-    else {
-        tracing::debug!(
-            upstream_id = upstream.id,
-            upstream_name = %upstream.display_name,
-            profile_uuid = %profile.id,
-            property_count = properties.len(),
-            "forwarded yggdrasil texture rewrite skipped because profile has no textures property"
-        );
-        return Ok(0);
-    };
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(&textures_property.value)
-        .map_err(|error| format!("textures property is not valid base64: {error}"))?;
-    let mut payload: Value = serde_json::from_slice(&decoded)
-        .map_err(|error| format!("textures property is not valid JSON: {error}"))?;
-    let Some(textures) = payload.get_mut("textures").and_then(Value::as_object_mut) else {
-        tracing::debug!(
-            upstream_id = upstream.id,
-            upstream_name = %upstream.display_name,
-            profile_uuid = %profile.id,
-            "forwarded yggdrasil texture rewrite skipped because textures payload has no textures object"
-        );
-        return Ok(0);
-    };
-
-    let policy = state.runtime_config().yggdrasil();
-    let Some(public_base_url) = policy.public_base_urls.first() else {
-        return Err("public base URL is required for forwarded texture proxy URLs".to_string());
-    };
-
-    let mut rewritten_count: usize = 0;
-    for (texture_type, texture) in textures.iter_mut() {
-        let Some(url_value) = texture.get_mut("url") else {
-            tracing::debug!(
-                upstream_id = upstream.id,
-                upstream_name = %upstream.display_name,
-                profile_uuid = %profile.id,
-                texture_type,
-                "forwarded yggdrasil texture rewrite skipped texture without url"
-            );
-            continue;
-        };
-        let Some(original_url) = url_value.as_str() else {
-            tracing::debug!(
-                upstream_id = upstream.id,
-                upstream_name = %upstream.display_name,
-                profile_uuid = %profile.id,
-                texture_type,
-                "forwarded yggdrasil texture rewrite skipped texture with non-string url"
-            );
-            continue;
-        };
-        let original_url = original_url.to_string();
-        let texture_hash = forwarded_texture_hash(&original_url);
-        let ticket = encode_forwarded_texture_ticket(
-            state,
-            ForwardedTextureTicket {
-                s: upstream.id,
-                h: texture_hash.clone(),
-                u: original_url.clone(),
-            },
-        )
-        .map_err(|error| format!("failed to sign forwarded texture ticket: {error}"))?;
-        let forwarded_url = format!(
-            "{}/sessionserver/session/minecraft/forwardedTextures/{}/{}/{}",
-            public_base_url.trim_end_matches('/'),
-            upstream.id,
-            texture_hash,
-            ticket
-        );
-        let forwarded_host = reqwest::Url::parse(&forwarded_url)
-            .ok()
-            .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()));
-        let forwarded_host_allowed = forwarded_host.as_ref().is_some_and(|host| {
-            policy
-                .skin_domains
-                .iter()
-                .any(|domain| skin_domain_matches_host(domain, host))
-        });
-        tracing::warn!(
-            upstream_id = upstream.id,
-            upstream_name = %upstream.display_name,
-            profile_uuid = %profile.id,
-            texture_type,
-            texture_hash = %texture_hash,
-            forwarded_host = forwarded_host.as_deref().unwrap_or("invalid"),
-            forwarded_host_allowed,
-            forwarded_texture_path = %reqwest::Url::parse(&forwarded_url)
-                .ok()
-                .map(|url| url.path().to_string())
-                .unwrap_or_else(|| "/sessionserver/session/minecraft/forwardedTextures/<invalid>".to_string()),
-            "rewrote forwarded yggdrasil texture URL"
-        );
-        *url_value = Value::String(forwarded_url);
-        rewritten_count = rewritten_count.saturating_add(1);
-    }
-
-    if rewritten_count == 0 {
-        tracing::debug!(
-            upstream_id = upstream.id,
-            upstream_name = %upstream.display_name,
-            profile_uuid = %profile.id,
-            texture_count = textures.len(),
-            "forwarded yggdrasil texture rewrite found no texture URLs"
-        );
-        return Ok(0);
-    }
-
-    let encoded = serde_json::to_vec(&payload)
-        .map(|payload| base64::engine::general_purpose::STANDARD.encode(payload))
-        .map_err(|error| format!("failed to serialize rewritten textures property: {error}"))?;
-    let signature =
-        signature::sign_texture_property(&policy, &state.config().secrets.keys(), &encoded)
-            .map_err(|error| error.to_string())?;
-    let Some(signature) = signature else {
-        return Err(
-            "forwarded texture URL rewrite requires a configured Yggdrasil signature private key"
-                .to_string(),
-        );
-    };
-    tracing::warn!(
-        upstream_id = upstream.id,
-        upstream_name = %upstream.display_name,
-        profile_uuid = %profile.id,
-        value_hash = %sha256_hex(encoded.as_bytes()),
-        signature_len = signature.len(),
-        "re-signed forwarded yggdrasil textures property"
-    );
-    *textures_property = YggdrasilProfileProperty {
-        name: textures_property.name.clone(),
-        value: encoded,
-        signature: Some(signature),
-    };
-    Ok(rewritten_count)
-}
-
-fn skin_domain_matches_host(domain: &str, host: &str) -> bool {
-    domain
-        .strip_prefix('.')
-        .is_some_and(|suffix| host.ends_with(suffix))
-        || domain == host
-}
-
 async fn query_forward_server(
     client: &aster_forge_http::HttpClient,
     upstream: &yggdrasil_session_forward_server::Model,
@@ -818,9 +642,10 @@ async fn query_forward_server(
         return Err(format!("upstream returned HTTP {status}"));
     }
 
-    let profile = response
-        .json::<YggdrasilProfile>()
+    let body = read_forwarded_body(response)
         .await
+        .map_err(|error| format!("upstream profile body rejected: {error}"))?;
+    let profile = serde_json::from_slice::<YggdrasilProfile>(&body)
         .map_err(|error| format!("invalid profile JSON: {error}"))?;
     profile
         .validate()
@@ -835,132 +660,6 @@ fn session_forward_has_joined_path(kind: YggdrasilSessionForwardEndpointKind) ->
         }
         YggdrasilSessionForwardEndpointKind::MojangSession => "/session/minecraft/hasJoined",
     }
-}
-
-/// Resolves a forwarded texture request to the upstream texture URL recorded
-/// in the signed ticket: the hash must look valid and the ticket (HMAC-signed
-/// with the instance JWT secret) must match the requested upstream id, hash,
-/// and an http(s) URL. `None` on any mismatch, so invalid tickets never
-/// become open redirects.
-pub async fn forwarded_texture_url<S>(
-    state: &S,
-    upstream_id: i64,
-    texture_hash: &str,
-    ticket: &str,
-) -> std::result::Result<Option<String>, YggdrasilError>
-where
-    S: AppConfigRuntimeState,
-{
-    if !is_forwarded_texture_hash(texture_hash) {
-        tracing::debug!("forwarded texture lookup rejected invalid texture hash");
-        return Ok(None);
-    }
-    let ticket = match decode_forwarded_texture_ticket(state, ticket) {
-        Ok(ticket) => ticket,
-        Err(error) => {
-            tracing::warn!(
-                upstream_id,
-                texture_hash,
-                error = %error,
-                "forwarded yggdrasil texture ticket was invalid"
-            );
-            return Ok(None);
-        }
-    };
-    if ticket.s != upstream_id || ticket.h != texture_hash {
-        tracing::warn!(
-            upstream_id,
-            texture_hash,
-            ticket_upstream_id = ticket.s,
-            ticket_texture_hash = %ticket.h,
-            "forwarded yggdrasil texture ticket did not match request path"
-        );
-        return Ok(None);
-    }
-    let parsed_url = match reqwest::Url::parse(&ticket.u) {
-        Ok(url) if matches!(url.scheme(), "http" | "https") => url,
-        Ok(url) => {
-            tracing::warn!(
-                upstream_id,
-                texture_hash,
-                scheme = %url.scheme(),
-                "forwarded yggdrasil texture ticket rejected unsupported URL scheme"
-            );
-            return Ok(None);
-        }
-        Err(error) => {
-            tracing::warn!(
-                upstream_id,
-                texture_hash,
-                error = %error,
-                "forwarded yggdrasil texture ticket contained invalid URL"
-            );
-            return Ok(None);
-        }
-    };
-    Ok(Some(parsed_url.to_string()))
-}
-
-fn encode_forwarded_texture_ticket<S>(
-    state: &S,
-    ticket: ForwardedTextureTicket,
-) -> crate::errors::Result<String>
-where
-    S: AppConfigRuntimeState,
-{
-    let encoding_key =
-        EncodingKey::from_secret(state.config().auth.jwt_secret.expose_secret().as_bytes())
-            .map_err(|error| {
-                crate::errors::AsterError::internal_error(format!("jwt encoding key: {error}"))
-            })?;
-    encode(&Header::new(Algorithm::HS256), &ticket, &encoding_key).map_err(|error| {
-        crate::errors::AsterError::internal_error(format!(
-            "failed to sign forwarded texture ticket: {error}"
-        ))
-    })
-}
-
-fn decode_forwarded_texture_ticket<S>(
-    state: &S,
-    ticket: &str,
-) -> crate::errors::Result<ForwardedTextureTicket>
-where
-    S: AppConfigRuntimeState,
-{
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.validate_exp = false;
-    validation.required_spec_claims.clear();
-    let decoding_key =
-        DecodingKey::from_secret(state.config().auth.jwt_secret.expose_secret().as_bytes())
-            .map_err(|error| {
-                crate::errors::AsterError::internal_error(format!("jwt decoding key: {error}"))
-            })?;
-    decode::<ForwardedTextureTicket>(ticket, &decoding_key, &validation)
-        .map(|data| data.claims)
-        .map_err(|error| {
-            crate::errors::AsterError::internal_error(format!(
-                "forwarded texture ticket was invalid: {error}"
-            ))
-        })
-}
-
-fn forwarded_texture_hash(url: &str) -> String {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|url| {
-            url.path_segments()
-                .and_then(|segments| {
-                    segments
-                        .rev()
-                        .find(|segment| is_forwarded_texture_hash(segment))
-                })
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_else(|| sha256_hex(url.as_bytes()))
-}
-
-fn is_forwarded_texture_hash(value: &str) -> bool {
-    matches!(value.len(), 32 | 40 | 64) && value.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
 fn normalize_forward_timeout_ms(timeout_ms: i32) -> u64 {
@@ -1012,9 +711,5 @@ fn weighted_group_order(
     ordered
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ForwardedTextureTicket {
-    s: i64,
-    h: String,
-    u: String,
-}
+#[cfg(test)]
+mod tests;

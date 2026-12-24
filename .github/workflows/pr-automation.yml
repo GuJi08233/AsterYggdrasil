@@ -23,6 +23,7 @@ permissions:
 jobs:
   synchronize:
     name: Synchronize PR metadata
+    if: vars.ASTER_AUTOMATION_APP_ID != ''
     runs-on: ubuntu-latest
     steps:
       # pull_request_target runs trusted default-branch code. Never change this
@@ -44,7 +45,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Apply labels and linked-issue lifecycle
-        uses: AsterCommunity/aster-automation@4d98c24422333f2d1044f3a2b7b5fc57d43b13d0 # v0.1.8
+        uses: AsterCommunity/aster-automation@v0.1
         with:
           mode: pr-automation
           token: ${{ steps.app-token.outputs.token }}

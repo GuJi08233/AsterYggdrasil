@@ -2,7 +2,7 @@
 //! - local auth registration/login toggles & reserved `linuxdo_<digits>` usernames
 //! - `PUT /api/v1/auth/password/local` for external-auth-linked users
 //! - profile creation & rename limits, Mojang name reservation checks
-//! - wardrobe skin editor `GET /wardrobe/textures/{id}` & `PUT /wardrobe/textures/{id}/content`
+//! - wardrobe skin editor `GET /me/wardrobe/textures/{id}` & `PUT /me/wardrobe/textures/{id}/content`
 //! - `hasJoined` Mojang session forwarding requiring a bound Microsoft profile
 //! - PCL2 `/user/closet` redirect to `/app/account/wardrobe`
 #![expect(
@@ -298,7 +298,7 @@ async fn profile_limits_rename_limits_and_mojang_name_check_work() {
 
     // Reserved by Mojang -> rejected.
     let req = common::request::post()
-        .uri("/api/v1/profiles/minecraft")
+        .uri("/api/v1/me/minecraft-profiles")
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .set_json(serde_json::json!({ "name": "TakenOnMojang" }))
@@ -310,7 +310,7 @@ async fn profile_limits_rename_limits_and_mojang_name_check_work() {
 
     // Mojang upstream error -> fails closed.
     let req = common::request::post()
-        .uri("/api/v1/profiles/minecraft")
+        .uri("/api/v1/me/minecraft-profiles")
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .set_json(serde_json::json!({ "name": "UpstreamError" }))
@@ -322,7 +322,7 @@ async fn profile_limits_rename_limits_and_mojang_name_check_work() {
 
     // Reserved linuxdo_<digits> profile name rejected.
     let req = common::request::post()
-        .uri("/api/v1/profiles/minecraft")
+        .uri("/api/v1/me/minecraft-profiles")
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .set_json(serde_json::json!({ "name": "linuxdo_999" }))
@@ -332,7 +332,7 @@ async fn profile_limits_rename_limits_and_mojang_name_check_work() {
 
     // Free name succeeds and marks source as "local".
     let req = common::request::post()
-        .uri("/api/v1/profiles/minecraft")
+        .uri("/api/v1/me/minecraft-profiles")
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .set_json(serde_json::json!({ "name": "FreeLocalOne" }))
@@ -345,7 +345,7 @@ async fn profile_limits_rename_limits_and_mojang_name_check_work() {
 
     // 2nd profile rejected by default limit (1).
     let req = common::request::post()
-        .uri("/api/v1/profiles/minecraft")
+        .uri("/api/v1/me/minecraft-profiles")
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .set_json(serde_json::json!({ "name": "FreeLocalTwo" }))
@@ -357,7 +357,7 @@ async fn profile_limits_rename_limits_and_mojang_name_check_work() {
 
     // First rename succeeds.
     let req = common::request::put()
-        .uri(&format!("/api/v1/profiles/minecraft/{uuid}/name"))
+        .uri(&format!("/api/v1/me/minecraft-profiles/{uuid}/name"))
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .set_json(serde_json::json!({ "name": "RenamedOnce" }))
@@ -367,7 +367,7 @@ async fn profile_limits_rename_limits_and_mojang_name_check_work() {
 
     // Second rename blocked by default rename limit (1).
     let req = common::request::put()
-        .uri(&format!("/api/v1/profiles/minecraft/{uuid}/name"))
+        .uri(&format!("/api/v1/me/minecraft-profiles/{uuid}/name"))
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .set_json(serde_json::json!({ "name": "RenamedTwice" }))
@@ -389,7 +389,7 @@ async fn wardrobe_skin_editor_get_and_in_place_content_replace_work() {
     let boundary = "----AsterSkinEditorBoundary";
     let png_v1 = png_64x64([20, 80, 140, 255]);
     let req = common::request::post()
-        .uri("/api/v1/wardrobe/textures/skin")
+        .uri("/api/v1/me/wardrobe/textures/skin")
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .insert_header((
@@ -407,7 +407,7 @@ async fn wardrobe_skin_editor_get_and_in_place_content_replace_work() {
 
     // GET single wardrobe texture.
     let req = common::request::get()
-        .uri(&format!("/api/v1/wardrobe/textures/{texture_id}"))
+        .uri(&format!("/api/v1/me/wardrobe/textures/{texture_id}"))
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .to_request();
     let resp = test::call_service(&app, req).await;
@@ -419,7 +419,9 @@ async fn wardrobe_skin_editor_get_and_in_place_content_replace_work() {
     // PUT in-place content replacement with different PNG and slim model.
     let png_v2 = png_64x64([200, 40, 90, 255]);
     let req = common::request::put()
-        .uri(&format!("/api/v1/wardrobe/textures/{texture_id}/content"))
+        .uri(&format!(
+            "/api/v1/me/wardrobe/textures/{texture_id}/content"
+        ))
         .insert_header(("Cookie", common::access_cookie_header(&access)))
         .insert_header(common::csrf_header_for(&access))
         .insert_header((

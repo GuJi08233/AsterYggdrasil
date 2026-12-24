@@ -13,7 +13,7 @@ use aster_yggdrasil_model::entities::minecraft_profile;
 use aster_yggdrasil_model::types::{
     permission::capability, user::UserRole, yggdrasil::MinecraftProfileSource,
 };
-use aster_yggdrasil_protocol::YggdrasilProfile;
+use aster_yggdrasil_protocol::{YggdrasilProfile, minecraft_profile_name_is_valid};
 use serde::Serialize;
 
 /// Outcome of deleting a Minecraft profile: the profile snapshot plus the
@@ -41,7 +41,7 @@ pub struct RenameMinecraftProfileResult {
     pub temporarily_invalidated_token_count: u64,
 }
 
-/// User-facing Minecraft profile summary returned by `/api/v1/profiles/minecraft`.
+/// User-facing Minecraft profile summary returned by `/api/v1/me/minecraft-profiles`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(all(debug_assertions, feature = "openapi"), derive(utoipa::ToSchema))]
 pub struct ProjectMinecraftProfile {
@@ -79,6 +79,23 @@ pub struct MinecraftProfileInfo {
     /// When the profile was last updated (UTC).
     #[cfg_attr(all(debug_assertions, feature = "openapi"), schema(value_type = String))]
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Client-facing message for a rejected Minecraft profile name. The rule
+/// itself lives in the protocol crate (`minecraft_profile_name_is_valid`);
+/// this text mirrors the protocol validator's message so every layer answers
+/// with the same wording.
+const PROFILE_NAME_INVALID_MESSAGE: &str =
+    "profile name must be 3-16 ASCII letters, numbers, or underscores";
+
+/// Validates a Minecraft profile name against the protocol rule (3-16 ASCII
+/// letters, digits, or underscores).
+pub fn validate_profile_name(name: &str) -> Result<()> {
+    if minecraft_profile_name_is_valid(name) {
+        Ok(())
+    } else {
+        Err(AsterError::validation_error(PROFILE_NAME_INVALID_MESSAGE))
+    }
 }
 
 fn profile_name_taken_error() -> AsterError {
@@ -218,6 +235,8 @@ where
 {
     tracing::debug!(user_id, name_len = name.len(), "creating minecraft profile");
     user::ban::ensure_user_not_banned(state, user_id, capability::profile::MANAGE).await?;
+    validate_profile_name(name)?;
+    validate_reserved_profile_name(name, allow_reserved_linuxdo_name)?;
     let user_role = account_profile_repo::find_by_id(state.reader_db(), user_id)
         .await?
         .map_or(UserRole::User, |profile| profile.role);
@@ -238,8 +257,6 @@ where
             ));
         }
     }
-    validate_profile_name(name)?;
-    validate_reserved_profile_name(name, allow_reserved_linuxdo_name)?;
     ensure_name_not_reserved_by_mojang(state, name).await?;
     let profile = aster_forge_db::transaction::with_transaction(
         state.writer_db(),
@@ -665,18 +682,6 @@ where
         Err(error) => {
             Err(map_profile_name_conflict(state, error, new_name, Some(profile.id)).await)
         }
-    }
-}
-
-/// Validates a player name against the shared Yggdrasil rule: 3-16 ASCII
-/// letters, digits, or underscores.
-pub fn validate_profile_name(name: &str) -> Result<()> {
-    if aster_yggdrasil_protocol::minecraft_profile_name_is_valid(name) {
-        Ok(())
-    } else {
-        Err(AsterError::validation_error(
-            "profile name must be 3-16 ASCII letters, numbers, or underscores",
-        ))
     }
 }
 

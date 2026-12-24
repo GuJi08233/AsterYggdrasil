@@ -2,7 +2,8 @@
 //!
 //! Forge's setting types refuse with their own errors (`SettingError`, `ValidationError`,
 //! `MailConfigError`, ...). The product's types (origin lists, skin domains, signing keys, ...)
-//! refuse with [`SettingValueError`], which names the setting and the rule and never the value:
+//! refuse with [`SettingValueError`](crate::config::setting_error::SettingValueError), which
+//! names the setting and the rule and never the value:
 //! it is the source of a `ConfigReadError` or a `ConfigCoreError`, both of which reach logs.
 
 use aster_forge_config::ConfigValueProblem;
@@ -70,9 +71,6 @@ pub enum SettingValueProblem {
     /// `*` and explicit origins in one list.
     #[error("cannot mix '*' with explicit origins")]
     WildcardWithOrigins,
-    /// Credentials allowed with every origin (`*`).
-    #[error("cannot allow credentials while every origin ('*') is allowed")]
-    CredentialsWithWildcard,
     /// Not an RSA public key in PEM (SPKI or PKCS#1).
     #[error("must be an RSA public key PEM (SPKI or PKCS#1)")]
     NotRsaPublicKey,

@@ -13,7 +13,7 @@ use aster_forge_db::clock::Clock;
 use aster_forge_mail::{MailOutboxStore, MailSender};
 use aster_forge_metrics::SharedMetricsRecorder;
 use sea_orm::DatabaseConnection;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const YGGDRASIL_SESSION_FORWARD_USER_AGENT: &str = concat!(
@@ -21,6 +21,12 @@ const YGGDRASIL_SESSION_FORWARD_USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " yggdrasil-session-forward"
 );
+
+/// Reads the cumulative log-sink counters from the process logging guard. It is a
+/// boxed closure because the guard exists only after logging is initialized in
+/// bootstrap: the closure owns the `Arc<LoggingGuard>` it reads from, which a
+/// bare function pointer cannot capture.
+pub type LoggingHealth = Arc<dyn Fn() -> aster_forge_logging::SinkHealth + Send + Sync>;
 
 /// Shared per-process runtime state handed to HTTP handlers, services, and
 /// background workers. Built once during startup and cloned cheaply via `Arc`
@@ -70,6 +76,10 @@ pub struct AppState {
     /// Per-IP rate limit tiers installed by route registration; built once so
     /// every HTTP worker shares one quota state.
     pub ip_rate_limits: IpRateLimits,
+    /// The process's one GCRA limiter on `cache`: services with their own
+    /// attempt budgets (the captcha's per-challenge buckets) acquire through
+    /// it. `Clone` shares the backend's limiter state.
+    pub rate_limiter: aster_forge_cache::GcraLimiter,
     /// Outbound HTTP client dedicated to Yggdrasil session forwarding.
     pub yggdrasil_session_forward_http_client: aster_forge_http::HttpClient,
     /// Registry of valid permission identifiers used at authorization
@@ -77,6 +87,12 @@ pub struct AppState {
     pub permission_registry: Arc<aster_yggdrasil_model::types::permission::PermissionRegistry>,
     /// Forge's account kernel: accounts, sessions, the password verifier.
     pub accounts: AccountKernel,
+    /// Reads the process logging guard's cumulative dropped-line and refused-write counters.
+    pub logging_health: LoggingHealth,
+    /// Audit writer refusal checkpoint the diagnostics check advances across runs.
+    pub audit_health_checkpoint: Arc<Mutex<aster_forge_audit::AuditWriterCheckpoint>>,
+    /// Previous log sink counters the diagnostics logging check diffs against.
+    pub logging_sink_baseline: Arc<Mutex<aster_forge_logging::SinkHealth>>,
 }
 
 /// Injectable subset of [`AppState`]: the components built during startup
@@ -123,6 +139,8 @@ pub struct AppStateParts {
     pub rate_limiter: aster_forge_cache::GcraLimiter,
     /// Forge's account kernel, connected from the migrated database.
     pub accounts: AccountKernel,
+    /// Reads the process logging guard's cumulative sink counters.
+    pub logging_health: LoggingHealth,
 }
 
 impl AppState {
@@ -147,8 +165,11 @@ impl AppState {
             mail_sender: parts.mail_sender,
             config_sync: parts.config_sync,
             metrics: parts.metrics,
+            audit_health_checkpoint: Arc::new(Mutex::new(parts.audit_writer.checkpoint())),
             audit_writer: parts.audit_writer,
             accounts: parts.accounts,
+            logging_health: parts.logging_health,
+            logging_sink_baseline: Arc::new(Mutex::new(aster_forge_logging::SinkHealth::default())),
             audit_store: parts.audit_store,
             system_config: parts.system_config,
             mail_outbox_store: parts.mail_outbox_store,
@@ -159,6 +180,7 @@ impl AppState {
             task_queue: parts.task_queue,
             started_at: Self::new_started_at(),
             ip_rate_limits,
+            rate_limiter: parts.rate_limiter,
             yggdrasil_session_forward_http_client,
             permission_registry: Arc::new(
                 aster_yggdrasil_model::types::permission::PermissionRegistry::builtin().map_err(
@@ -197,7 +219,8 @@ impl AppState {
 
     /// Connection for reads outside a write transaction: the writer pool, or
     /// a `query_only` pool on the same file SQLite database. It observes
-    /// every committed write; see [`DatabaseRuntimeState::reader_db`].
+    /// every committed write; see
+    /// [`DatabaseRuntimeState::reader_db`](crate::runtime::DatabaseRuntimeState::reader_db).
     pub fn reader_db(&self) -> &DatabaseConnection {
         self.db_handles.reader()
     }
@@ -215,6 +238,11 @@ impl AppState {
     /// Selected cache backend.
     pub fn cache(&self) -> &Arc<dyn CacheBackend> {
         &self.cache
+    }
+
+    /// The process's one GCRA limiter, shared with every rate-limit tier.
+    pub fn rate_limiter(&self) -> &aster_forge_cache::GcraLimiter {
+        &self.rate_limiter
     }
 
     /// Object storage handle for Minecraft texture files.
@@ -301,6 +329,21 @@ impl AppState {
     /// The product's task queue.
     pub fn task_queue(&self) -> &aster_forge_tasks::TaskQueue {
         &self.task_queue
+    }
+
+    /// Reads the process logging guard's cumulative sink counters.
+    pub fn logging_health(&self) -> &LoggingHealth {
+        &self.logging_health
+    }
+
+    /// Audit writer refusal checkpoint shared across diagnostics runs.
+    pub fn audit_health_checkpoint(&self) -> &Arc<Mutex<aster_forge_audit::AuditWriterCheckpoint>> {
+        &self.audit_health_checkpoint
+    }
+
+    /// Previous log sink counters shared across diagnostics runs.
+    pub fn logging_sink_baseline(&self) -> &Arc<Mutex<aster_forge_logging::SinkHealth>> {
+        &self.logging_sink_baseline
     }
 
     /// Registry of valid permission identifiers used at authorization

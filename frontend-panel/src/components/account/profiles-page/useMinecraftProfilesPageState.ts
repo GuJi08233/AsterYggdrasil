@@ -3,7 +3,6 @@ import type {
 	MinecraftTextureMetadata,
 	MinecraftTextureModel,
 	MinecraftTextureType,
-	MinecraftTextureVisibility,
 } from "@/types/api";
 
 export type MinecraftProfilesPageState = {
@@ -29,7 +28,6 @@ export type MinecraftProfilesPageState = {
 	textureManageDialogOpen: boolean;
 	textureType: MinecraftTextureType;
 	uploadTextureType: MinecraftTextureType;
-	visibility: MinecraftTextureVisibility;
 };
 
 export type MinecraftProfilesPageAction =
@@ -54,8 +52,7 @@ export type MinecraftProfilesPageAction =
 	| { type: "textureDialogOpen"; value: boolean }
 	| { type: "textureManageDialogOpen"; value: boolean }
 	| { type: "textureType"; value: MinecraftTextureType }
-	| { type: "uploadTextureType"; value: MinecraftTextureType }
-	| { type: "visibility"; value: MinecraftTextureVisibility };
+	| { type: "uploadTextureType"; value: MinecraftTextureType };
 
 const initialState: MinecraftProfilesPageState = {
 	deleteDialogOpen: false,
@@ -80,7 +77,6 @@ const initialState: MinecraftProfilesPageState = {
 	textureManageDialogOpen: false,
 	textureType: "skin",
 	uploadTextureType: "skin",
-	visibility: "private",
 };
 
 function reducer(
@@ -110,7 +106,6 @@ function reducer(
 		case "textureManageDialogOpen":
 		case "textureType":
 		case "uploadTextureType":
-		case "visibility":
 			return { ...state, [action.type]: action.value };
 	}
 }

@@ -11,10 +11,14 @@ const authServiceMock = vi.hoisted(() => ({
 	updateProfile: vi.fn(),
 	setAvatarSource: vi.fn(),
 	uploadAvatar: vi.fn(),
+	invalidateMeCache: vi.fn(),
 }));
 
 vi.mock("@/services/authService", () => ({
 	authService: authServiceMock,
+	invalidateMeCache: (
+		...args: Parameters<typeof authServiceMock.invalidateMeCache>
+	) => authServiceMock.invalidateMeCache(...args),
 }));
 
 const fullUser = {
@@ -57,6 +61,7 @@ describe("authStore persistence", () => {
 		authServiceMock.updateProfile.mockReset();
 		authServiceMock.setAvatarSource.mockReset();
 		authServiceMock.uploadAvatar.mockReset();
+		authServiceMock.invalidateMeCache.mockReset();
 		authServiceMock.me.mockResolvedValue(fullUser);
 		authServiceMock.login.mockResolvedValue({ expires_in: 3600 });
 		authServiceMock.register.mockResolvedValue({ expires_in: 3600 });

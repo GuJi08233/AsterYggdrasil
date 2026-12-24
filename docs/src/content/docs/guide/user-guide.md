@@ -27,11 +27,11 @@ Minecraft profile 是进服时使用的玩家身份。它包含协议里的 `id`
 当前用户可用的 profile 操作包括：
 
 ```text
-GET    /api/v1/profiles/minecraft
-POST   /api/v1/profiles/minecraft
-PUT    /api/v1/profiles/minecraft/{uuid}/name
-GET    /api/v1/profiles/minecraft/{uuid}/textures
-DELETE /api/v1/profiles/minecraft/{uuid}
+GET    /api/v1/me/minecraft-profiles
+POST   /api/v1/me/minecraft-profiles
+PUT    /api/v1/me/minecraft-profiles/{uuid}/name
+GET    /api/v1/me/minecraft-profiles/{uuid}/textures
+DELETE /api/v1/me/minecraft-profiles/{uuid}
 ```
 
 创建 profile 时只需要提供名称。名称支持受控改名；改名后 UUID、材质绑定和审计链路保持不变，已绑定旧名称的启动器 token 会暂时失效，重新 refresh 或重新登录即可拿到新名称。
@@ -46,11 +46,11 @@ DELETE /api/v1/profiles/minecraft/{uuid}
 第一条是“衣柜”路线：先把材质上传到自己的 wardrobe，再把其中一张绑定到某个 profile。这适合网页端管理体验，也适合以后给同一账号下多个 profile 复用材质。
 
 ```text
-GET    /api/v1/wardrobe/textures
-POST   /api/v1/wardrobe/textures/{skin|cape}
-DELETE /api/v1/wardrobe/textures/{texture_id}
-PUT    /api/v1/profiles/minecraft/{uuid}/textures/{skin|cape}
-DELETE /api/v1/profiles/minecraft/{uuid}/textures/{skin|cape}
+GET    /api/v1/me/wardrobe/textures
+POST   /api/v1/me/wardrobe/textures/{skin|cape}
+DELETE /api/v1/me/wardrobe/textures/{texture_id}
+PUT    /api/v1/me/minecraft-profiles/{uuid}/textures/{skin|cape}
+DELETE /api/v1/me/minecraft-profiles/{uuid}/textures/{skin|cape}
 ```
 
 第二条是 Yggdrasil/authlib-injector 的直接上传路线。它把材质直接写到目标 profile 上，适合启动器或兼容工具调用。
@@ -81,13 +81,12 @@ GET /api/yggdrasil/textures/{hash}
 如果管理员启用了公共材质库，用户可以把 wardrobe 里的公开材质提交到公共库。基本流程是：
 
 1. 上传材质到 wardrobe。
-2. 把材质可见性改为公开。
-3. 提交到公共材质库。
-4. 等待审核，或在站点配置不需要审核时直接发布。
+2. 提交到公共材质库——提交即发布意图，没有“先把材质可见性改为公开”的步骤。
+3. 等待审核，或在站点配置不需要审核时直接发布。
 
-公共材质库只展示已经发布的公开材质。其他用户可以把公共库里的材质复制到自己的 wardrobe，复制后的材质默认是自己的私有 wardrobe 材质，不会自动再次发布。
+公共材质库只展示已经发布的材质。其他用户可以把公共库里的材质复制到自己的 wardrobe，复制后的材质默认是自己的私有 wardrobe 材质，不会自动再次发布。
 
-如果材质被管理员打回或下架，wardrobe 中会显示公共库状态和审核/处理意见。材质文件本身仍保留在自己的 wardrobe，除非用户主动删除。
+如果材质被管理员打回或下架，wardrobe 中会显示公共库状态和审核/处理意见。材质文件本身仍保留在自己的 wardrobe，除非用户主动删除。被下架的材质需要重新提交审核，通过后才能再次绑定到 profile。
 
 登录用户可以举报公共材质库中已经发布的材质。不能举报自己的材质，也不能举报未发布、私有、待审核或已下架的材质。同一用户对同一材质只能保留一条待处理举报。
 

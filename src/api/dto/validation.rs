@@ -7,22 +7,6 @@ pub(crate) fn validate_request<T: Validate>(value: &T) -> Result<()> {
     value.validate().map_err(validation_errors_to_aster)
 }
 
-pub(crate) fn validate_non_blank(value: &str) -> std::result::Result<(), ValidationError> {
-    if value.trim().is_empty() {
-        return Err(message_validation_error("value cannot be empty"));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_unsigned_uuid(value: &str) -> std::result::Result<(), ValidationError> {
-    if value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(());
-    }
-    Err(message_validation_error(
-        "uuid must be a 32-character unsigned hexadecimal UUID",
-    ))
-}
-
 pub(crate) fn validate_auth_username(value: &str) -> std::result::Result<(), ValidationError> {
     crate::services::auth::local::validate_username(value).map_err(aster_to_validation_error)
 }
@@ -37,34 +21,16 @@ pub(crate) fn validate_auth_email(value: &str) -> std::result::Result<(), Valida
     crate::services::auth::local::validate_email(value).map_err(aster_to_validation_error)
 }
 
-pub(crate) fn validate_minecraft_profile_name(
-    value: &str,
-) -> std::result::Result<(), ValidationError> {
-    crate::services::yggdrasil::session_flow::validate_profile_name(value)
-        .map_err(aster_to_validation_error)
-}
-
-pub(crate) fn validate_optional_minecraft_profile_name(
-    value: &str,
-) -> std::result::Result<(), ValidationError> {
-    validate_minecraft_profile_name(value)
-}
-
-pub(crate) fn validate_optional_unsigned_uuid(
-    value: &str,
-) -> std::result::Result<(), ValidationError> {
-    validate_unsigned_uuid(value)
-}
+// The protocol crate owns both the rule (`minecraft_profile_name_is_valid`)
+// and the validator message; these re-exports keep the DTO layer free of a
+// second copy of either.
+pub(crate) use aster_yggdrasil_protocol::validation::{
+    validate_minecraft_profile_name, validate_optional_minecraft_profile_name,
+};
 
 fn aster_to_validation_error(error: AsterError) -> ValidationError {
     let mut validation_error = ValidationError::new("invalid");
     validation_error.message = Some(Cow::Owned(error.message().to_string()));
-    validation_error
-}
-
-pub(crate) fn message_validation_error(message: impl Into<String>) -> ValidationError {
-    let mut validation_error = ValidationError::new("invalid");
-    validation_error.message = Some(Cow::Owned(message.into()));
     validation_error
 }
 
@@ -126,10 +92,11 @@ fn validation_error_message(field: Option<&str>, error: &ValidationError) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aster_yggdrasil_protocol::validation::message_validation_error;
 
     #[derive(validator::Validate)]
     struct NonBlankReq {
-        #[validate(custom(function = "crate::api::dto::validation::validate_non_blank"))]
+        #[validate(custom(function = "aster_yggdrasil_protocol::validation::validate_non_blank"))]
         name: String,
     }
 
@@ -137,6 +104,26 @@ mod tests {
     struct SizeReq {
         #[validate(range(min = 1, message = "page_size must be positive"))]
         page_size: i64,
+    }
+
+    #[derive(validator::Validate)]
+    struct ProfileNameReq {
+        #[validate(custom(
+            function = "crate::api::dto::validation::validate_minecraft_profile_name"
+        ))]
+        name: String,
+    }
+
+    #[test]
+    fn profile_name_message_comes_from_the_protocol_rule() {
+        let err = validate_request(&ProfileNameReq {
+            name: "has space".to_string(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.message(),
+            "profile name must be 3-16 ASCII letters, numbers, or underscores"
+        );
     }
 
     #[test]

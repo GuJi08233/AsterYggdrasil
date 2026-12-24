@@ -28,6 +28,10 @@ pub enum TextureErrorKind {
     InvalidDisplayName,
     /// Texture content update conflicted with an existing wardrobe entry or concurrent edit.
     Conflict,
+    /// The texture's latest library round is `Withdrawn`: a takedown or
+    /// self-withdrawal removed its public grant, so new profile bindings are
+    /// refused until it is resubmitted. Existing bindings keep wearing.
+    LibraryWithdrawn,
     /// Object storage or the local upload staging files failed; details stay
     /// server-side.
     Storage,
@@ -108,7 +112,8 @@ impl TextureError {
             TextureErrorKind::InvalidToken => actix_web::http::StatusCode::UNAUTHORIZED,
             TextureErrorKind::ForbiddenProfile
             | TextureErrorKind::UploadDisabled
-            | TextureErrorKind::UserBanForbidden => actix_web::http::StatusCode::FORBIDDEN,
+            | TextureErrorKind::UserBanForbidden
+            | TextureErrorKind::LibraryWithdrawn => actix_web::http::StatusCode::FORBIDDEN,
             TextureErrorKind::NotFound => actix_web::http::StatusCode::NOT_FOUND,
             TextureErrorKind::Conflict => actix_web::http::StatusCode::CONFLICT,
             TextureErrorKind::InvalidTextureType
@@ -130,7 +135,8 @@ impl TextureError {
             TextureErrorKind::InvalidToken
             | TextureErrorKind::ForbiddenProfile
             | TextureErrorKind::UploadDisabled
-            | TextureErrorKind::UserBanForbidden => "ForbiddenOperationException",
+            | TextureErrorKind::UserBanForbidden
+            | TextureErrorKind::LibraryWithdrawn => "ForbiddenOperationException",
             TextureErrorKind::NotFound
             | TextureErrorKind::Conflict
             | TextureErrorKind::InvalidTextureType
@@ -156,6 +162,10 @@ impl TextureError {
             TextureErrorKind::InvalidToken => "Invalid token.".to_string(),
             TextureErrorKind::ForbiddenProfile => {
                 "Profile does not belong to this user.".to_string()
+            }
+            TextureErrorKind::LibraryWithdrawn => {
+                "This texture was withdrawn from the texture library and cannot be equipped until it is resubmitted."
+                    .to_string()
             }
             TextureErrorKind::NotFound => self
                 .detail
@@ -215,6 +225,24 @@ impl From<AsterError> for TextureError {
             detail: None,
             source: Some(value),
         }
+    }
+}
+
+/// Lets a texture service closure run directly under
+/// `aster_forge_db::transaction::with_transaction`, whose error type must
+/// convert Forge's transaction-boundary failures. The mapping is the
+/// [`AsterError`] chain's, unchanged.
+impl From<aster_forge_db::DbError> for TextureError {
+    fn from(value: aster_forge_db::DbError) -> Self {
+        Self::from(AsterError::from(value))
+    }
+}
+
+/// The stable client-facing message; internal details stay server-side (see
+/// [`Self::protocol_message`]).
+impl std::fmt::Display for TextureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.protocol_message())
     }
 }
 

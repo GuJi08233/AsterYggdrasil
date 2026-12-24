@@ -342,7 +342,7 @@ async fn microsoft_provider_with_login_disabled_can_bind_minecraft_profile() {
 
     let req = common::request::put()
         .uri(&format!(
-            "/api/v1/profiles/minecraft/{TEST_MINECRAFT_UUID}/name"
+            "/api/v1/me/minecraft-profiles/{TEST_MINECRAFT_UUID}/name"
         ))
         .insert_header(("Cookie", common::access_cookie_header(&access_token)))
         .insert_header(common::csrf_header_for(&access_token))

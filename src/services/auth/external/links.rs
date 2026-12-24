@@ -12,6 +12,7 @@ use aster_yggdrasil_model::entities::external_auth_provider;
 use crate::db::repository::external_auth_provider_repo;
 use crate::errors::Result;
 use crate::runtime::SharedRuntimeState;
+use crate::services::ops::audit::AuditRequestInfo;
 
 use super::provider_config::stored_product_options;
 use super::{ExternalAuthLinkInfo, MINECRAFT_IDENTITY_NAMESPACE};
@@ -139,17 +140,22 @@ async fn find_account_identity(
     }
 }
 
-/// Unlinks the identity `id` from the account of the session `by`, under the account's lock.
-/// [`Unlink::NotLinked`] when the session ended or the identity is not that account's.
+/// Unlinks the identity `id` from the account of the session `by`, under the account's lock,
+/// through Forge's flow-level unlink: Forge deletes the identity in the transaction and audits
+/// [`AccountEvent::IdentityUnlinked`](aster_forge_auth::accounts::lifecycle::AccountEvent::IdentityUnlinked)
+/// itself, naming the identity, through the product's `flow_audit` hook. `info` is the request's
+/// audit context (the audit entry's ip and user agent). [`Unlink::NotLinked`] when the session
+/// ended or the identity is not that account's: nothing written, nothing audited.
 ///
 /// # Errors
 ///
 /// `ExternalAuthProviderUnlinkDisabled` when unlinking this provider/identity is disallowed,
-/// or the store's database error.
+/// or the flow's error (its store, hook or database step).
 pub async fn delete_link<S: SharedRuntimeState>(
     state: &S,
     by: &SessionProof,
     id: i64,
+    info: AuditRequestInfo,
 ) -> Result<Unlink> {
     if let Some(identity) = find_account_identity(state, by.account(), id).await? {
         let provider =
@@ -179,8 +185,8 @@ pub async fn delete_link<S: SharedRuntimeState>(
                 return Ok(Unlink::NotLinked);
             };
             Ok(kernel
-                .external_identities()
-                .unlink_in(held.into_held(), IdentityId::new(id))
+                .external()
+                .unlink_in(held, IdentityId::new(id), &info)
                 .await?)
         },
     )

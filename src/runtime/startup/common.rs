@@ -4,7 +4,7 @@ use crate::config::definitions::{CONFIG_REGISTRY, DEPRECATED_SYSTEM_CONFIG_KEYS}
 use crate::config::{Config, RuntimeConfig};
 use crate::errors::{AsterError, Result};
 use crate::runtime::accounts::{AccountKernel, AccountKernelInputs, FlowWorker};
-use crate::runtime::{AppState, AppStateParts};
+use crate::runtime::{AppState, AppStateParts, LoggingHealth};
 use crate::services::mail::outbox::{OutboxMailHandler, OutboxMailHandlerParts, mail_outbox};
 use crate::texture_storage;
 use aster_forge_audit::AuditLogStore;
@@ -26,7 +26,10 @@ pub struct PreparedState {
 /// temp dir, re-runs config validation at the runtime entry, then wires
 /// database handles, runtime config, cache, texture storage, mail, audit,
 /// metrics, and config sync into one assembled state.
-pub async fn prepare_common_state(config: Arc<Config>) -> Result<PreparedState> {
+pub async fn prepare_common_state(
+    config: Arc<Config>,
+    logging_health: LoggingHealth,
+) -> Result<PreparedState> {
     aster_forge_runtime::ensure_runtime_temp_dir(&config.server.temp_dir)
         .await
         .map_err(|error| {
@@ -38,6 +41,14 @@ pub async fn prepare_common_state(config: Arc<Config>) -> Result<PreparedState> 
     // runs again at the runtime entry.
     aster_forge_config::ValidatableConfig::validate(config.as_ref())?;
 
+    // The mail template registry is process-constant data, so an inconsistency
+    // is a build defect: refuse startup instead of failing per mail later.
+    crate::services::mail::template::validate_template_registry().map_err(|error| {
+        AsterError::config_error(format!(
+            "the mail template registry is inconsistent: {error}"
+        ))
+    })?;
+
     let config_sync = aster_forge_config::system::build_config_sync_runtime(
         &config.config_sync,
         crate::config::PRODUCT_NAMESPACE,
@@ -47,7 +58,7 @@ pub async fn prepare_common_state(config: Arc<Config>) -> Result<PreparedState> 
         &config.observability,
         &config_sync.runtime_id().to_string(),
     )?;
-    let result = prepare_state(config, &metrics, config_sync).await;
+    let result = prepare_state(config, &metrics, config_sync, logging_health).await;
     if result.is_err() {
         // Preserve the startup failure if draining the exporter also fails.
         let _shutdown = crate::runtime::shutdown::shutdown_metrics(&metrics).await;
@@ -59,6 +70,7 @@ async fn prepare_state(
     config: Arc<Config>,
     metrics: &aster_forge_metrics::SharedMetricsRecorder,
     config_sync: aster_forge_config::system::ConfigSyncRuntime,
+    logging_health: LoggingHealth,
 ) -> Result<PreparedState> {
     let time_source: Arc<dyn aster_forge_utils::time::TimeSource> =
         Arc::new(aster_forge_utils::time::SystemClock);
@@ -188,6 +200,7 @@ async fn prepare_state(
         task_queue,
         rate_limiter,
         accounts,
+        logging_health,
     })?;
     Ok(PreparedState { state, flow_worker })
 }
@@ -219,7 +232,7 @@ async fn create_runtime_cache(
 }
 
 #[cfg(test)]
-mod seeded_tests;
+mod upgrade_startup_tests;
 
 #[cfg(test)]
 mod observability_startup_tests {
@@ -250,6 +263,10 @@ mod observability_startup_tests {
         }
     }
 
+    pub(super) fn default_logging_health() -> crate::runtime::LoggingHealth {
+        Arc::new(aster_forge_logging::SinkHealth::default)
+    }
+
     pub(super) fn isolated_config(root: &std::path::Path) -> Config {
         let mut config = Config::default();
         config.database.url = Some(
@@ -271,7 +288,7 @@ mod observability_startup_tests {
         let mut config = isolated_config(root.path());
         config.observability.prometheus.enabled = cfg!(feature = "metrics");
 
-        let state = prepare_common_state(Arc::new(config))
+        let state = prepare_common_state(Arc::new(config), default_logging_health())
             .await
             .expect("runtime state should prepare with an isolated SQLite database")
             .state;
@@ -301,7 +318,7 @@ mod observability_startup_tests {
         config.worker.drain_timeout_secs = 86_400;
         config.worker.cancellation_timeout_secs = 1;
 
-        let error = match prepare_common_state(Arc::new(config)).await {
+        let error = match prepare_common_state(Arc::new(config), default_logging_health()).await {
             Ok(_) => panic!("section validation should reject the oversized shutdown budget"),
             Err(error) => error,
         };
@@ -316,7 +333,7 @@ mod observability_startup_tests {
         let mut config = isolated_config(root.path());
         config.deployment.profile = crate::config::DeploymentProfile::Cluster;
 
-        let error = match prepare_common_state(Arc::new(config)).await {
+        let error = match prepare_common_state(Arc::new(config), default_logging_health()).await {
             Ok(_) => {
                 panic!(
                     "cross-section validation should reject a cluster profile with local dependencies"
@@ -373,7 +390,7 @@ mod observability_startup_tests {
         config.observability.otlp_metrics.endpoint = endpoint;
         config.observability.otlp_metrics.interval_seconds = 300;
 
-        let error = match prepare_common_state(Arc::new(config)).await {
+        let error = match prepare_common_state(Arc::new(config), default_logging_health()).await {
             Ok(_) => panic!("database connection should fail for a missing parent directory"),
             Err(error) => error,
         };

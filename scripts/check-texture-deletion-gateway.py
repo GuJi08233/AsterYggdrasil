@@ -21,6 +21,9 @@ import unittest
 
 ALLOWED = {
     "src/db/repository/minecraft_texture_repo.rs",
+    # The repository split (#246) moved the gateway primitive's definition into the
+    # create submodule; the parent keeps only the re-export.
+    "src/db/repository/minecraft_texture_repo/create.rs",
     "src/services/texture/asset/deletion.rs",
 }
 # Match the identifier itself, not path or line layout: grouped imports,
@@ -34,6 +37,8 @@ RAW_SQL_DELETE = re.compile(
 )
 # Test fixtures that deliberately reproduce a half-finished deletion (a worker
 # paused between the gateway's statements) may delete the entity directly.
+# The exemption covers entity deletes only: raw `DELETE FROM` SQL bypasses the
+# gateway everywhere and is forbidden in fixtures too.
 ENTITY_DELETE_TEST_FIXTURES = {
     "src/services/texture/asset/lifecycle_tests.rs",
 }
@@ -201,7 +206,9 @@ def forbidden(source, *, allow_entity_delete=False):
     if DESTRUCTIVE.search(code):
         return True
     if allow_entity_delete:
-        return False
+        # The fixture exemption covers only direct entity deletes; raw SQL DELETE
+        # bypasses the gateway and stays forbidden even there.
+        return bool(any(RAW_SQL_DELETE.search(text) for text in strings))
     # SQL lives in string literals: match their decoded contents (so escaped
     # quotes around the table name still match) and never comments.
     return bool(
@@ -290,6 +297,14 @@ class GatewayTests(unittest.TestCase):
         self.assertFalse(
             forbidden(
                 "minecraft_texture::Entity::delete_by_id(id)",
+                allow_entity_delete=True,
+            )
+        )
+        # The fixture exemption never covers raw SQL DELETE: the fixture form
+        # (a direct entity delete) passes, a raw DELETE FROM alongside it fails.
+        self.assertTrue(
+            forbidden(
+                'db.execute_unprepared("DELETE FROM minecraft_textures WHERE id = 1")',
                 allow_entity_delete=True,
             )
         )

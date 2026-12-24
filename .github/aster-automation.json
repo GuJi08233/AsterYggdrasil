@@ -18,6 +18,10 @@
     "requireApproval": false,
     "highRiskLabel": "Risk: High"
   },
+  "aiAttribution": {
+    "policyPath": ".github/ai-policy.md",
+    "optOutLabel": "Review: Ignore"
+  },
   "labels": {
     "definitions": {
       "Risk: High": {
@@ -106,7 +110,8 @@
           "**/Cargo.lock",
           "crates/aster_yggdrasil_migration/**",
           "crates/aster_yggdrasil_model/**",
-          "crates/aster_yggdrasil_render/**"
+          "crates/aster_yggdrasil_render/**",
+          "tests/fixtures/**"
         ]
       },
       {
@@ -319,8 +324,7 @@
       "name": "Rust CI",
       "paths": [
         "**/*.rs",
-        "tests/fixtures/cli_terminal.py",
-        "tests/fixtures/database_migration.sql",
+        "tests/fixtures/**",
         "Cargo.toml",
         "Cargo.lock",
         ".config/nextest.toml",
@@ -329,6 +333,9 @@
         "scripts/coverage-summary.mjs",
         "scripts/check-texture-deletion-gateway.py",
         "scripts/check-crates-alone.py",
+        "scripts/check-file-length.py",
+        "scripts/check-layering.py",
+        "scripts/check-route-doc-paths.py",
         ".github/workflows/rust.yml"
       ]
     },
@@ -336,6 +343,7 @@
       "name": "Frontend CI",
       "paths": [
         "frontend-panel/**",
+        "scripts/check-frontend-protocol-routes.py",
         "scripts/coverage-summary.mjs",
         "scripts/rewrite-frontend-lcov-paths.mjs",
         ".github/workflows/frontend.yml"

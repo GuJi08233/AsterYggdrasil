@@ -1,5 +1,7 @@
 services:
   asteryggdrasil:
+    # For reproducible deployments pin a version tag (vX.Y.Z) or an image digest
+    # instead of `:latest`; see docs/deployment/docker.md.
     image: ghcr.io/guji08233/asteryggdrasil:latest
     ports:
       - "3000:3000"

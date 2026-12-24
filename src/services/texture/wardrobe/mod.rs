@@ -9,18 +9,15 @@ use crate::services::texture::asset::deletion;
 
 use crate::db::repository::{
     minecraft_profile_texture_repo, minecraft_texture_repo, minecraft_texture_tag_repo,
-    wardrobe_item_repo,
+    texture_library_round_repo, wardrobe_item_repo,
 };
 use crate::errors::{AsterError, Result};
 use crate::runtime::{
     CacheRuntimeState, DatabaseRuntimeState, RuntimeConfigRuntimeState, TextureStorageRuntimeState,
 };
 use crate::services::commit_effects::CommitEffects;
-use crate::services::texture::shared::{
-    invalidate_profile_texture_caches, invalidate_texture_hash_caches,
-};
 use crate::services::texture::validation::{
-    normalize_texture_display_name_patch, normalize_texture_tag_ids,
+    normalize_texture_display_name, normalize_texture_tag_ids,
 };
 use crate::services::user;
 use aster_forge_api::{CursorPage, NullablePatch, PageLimit};
@@ -29,7 +26,6 @@ use aster_yggdrasil_model::entities::minecraft_profile;
 use aster_yggdrasil_model::types::permission::capability;
 use aster_yggdrasil_model::types::{
     yggdrasil::MinecraftTextureModel, yggdrasil::MinecraftTextureType,
-    yggdrasil::MinecraftTextureVisibility,
 };
 
 use crate::services::texture::*;
@@ -68,7 +64,7 @@ where
         ));
     }
     let tags = minecraft_texture_tag_repo::list_for_texture(state.reader_db(), texture.id).await?;
-    wardrobe_texture_metadata_with_tags_on(state, state.reader_db(), &texture, tags).await
+    wardrobe_texture_metadata_with_tags_on(state.reader_db(), &texture, tags).await
 }
 
 /// Replaces the PNG image content (and optionally skin arm model) of an owned
@@ -267,16 +263,15 @@ where
         .map_err(TextureError::from)
 }
 
-/// Updates a wardrobe texture's display name, skin model, or visibility on
-/// behalf of its owner. `NullablePatch` fields distinguish "clear the value"
-/// from "leave unchanged".
+/// Updates a wardrobe texture's display name or skin model on behalf of its
+/// owner. `NullablePatch` fields distinguish "clear the value" from "leave
+/// unchanged".
 pub async fn update_wardrobe_texture_metadata<S>(
     state: &S,
     user_id: i64,
     texture_id: i64,
-    display_name: Option<NullablePatch<String>>,
+    display_name: NullablePatch<String>,
     texture_model: Option<MinecraftTextureModel>,
-    visibility: Option<MinecraftTextureVisibility>,
 ) -> Result<MinecraftWardrobeTextureMetadata>
 where
     S: CacheRuntimeState
@@ -310,9 +305,11 @@ where
             format!("wardrobe texture '{texture_id}'"),
         ));
     }
-    let display_name = display_name
-        .map(normalize_texture_display_name_patch)
-        .transpose()?;
+    let display_name = match display_name {
+        NullablePatch::Absent => None,
+        NullablePatch::Null => Some(None),
+        NullablePatch::Value(value) => Some(normalize_texture_display_name(&value)?),
+    };
     let texture_model = texture_model.map(|model| {
         if texture.texture_type == MinecraftTextureType::Skin {
             model
@@ -320,10 +317,8 @@ where
             MinecraftTextureModel::Default
         }
     });
-    // The asset update and the wardrobe-label update commit together: the
-    // visibility switch to `Private` also removes the library entry inside
-    // `update_wardrobe_metadata_for_user`, so a partial failure must not
-    // leave a public texture without its moderation history.
+    // The asset update and the wardrobe-label update commit together, so a
+    // partial failure cannot leave a renamed asset without its label.
     let updated = with_transaction_effects(
         state.writer_db(),
         CommitEffects::new(state),
@@ -335,13 +330,12 @@ where
                 minecraft_texture_repo::UpdateWardrobeTextureMetadata {
                     display_name: display_name.clone(),
                     texture_model,
-                    visibility,
                 },
                 state.clock(),
             )
             .await?;
-            // `display_name` is `Option<NullablePatch<String>>`: a present
-            // patch (value or null) updates or clears the wardrobe label; an
+            // `display_name` is `NullablePatch<String>`: a present patch
+            // (value or null) updates or clears the wardrobe label; an
             // absent patch leaves it untouched. A missed update means the
             // entry vanished between the outer check and this transaction —
             // fail loudly instead of committing a renamed asset without its
@@ -395,7 +389,7 @@ where
         )
     })?;
     let tags = minecraft_texture_tag_repo::list_for_texture(state.reader_db(), updated.id).await?;
-    wardrobe_texture_metadata_with_tags_on(state, state.writer_db(), &updated, tags).await
+    wardrobe_texture_metadata_with_tags_on(state.writer_db(), &updated, tags).await
 }
 
 /// Replaces the full set of library tags on a wardrobe texture with the given
@@ -452,7 +446,7 @@ where
     )
     .await?;
     // Post-write response: derived rows come from the writer.
-    wardrobe_texture_metadata_with_tags_on(state, state.writer_db(), &texture, tags).await
+    wardrobe_texture_metadata_with_tags_on(state.writer_db(), &texture, tags).await
 }
 
 /// Cursor page over one user's wardrobe textures with tags included.
@@ -550,7 +544,7 @@ where
     S: DatabaseRuntimeState + RuntimeConfigRuntimeState + crate::runtime::AccountRuntimeState,
 {
     let tags = minecraft_texture_tag_repo::list_for_texture(state.writer_db(), texture.id).await?;
-    wardrobe_texture_metadata_with_tags_on(state, state.writer_db(), texture, tags).await
+    wardrobe_texture_metadata_with_tags_on(state.writer_db(), texture, tags).await
 }
 
 /// Loads a wardrobe texture's display label for a response that just touched
@@ -634,48 +628,99 @@ where
             "Wardrobe texture type does not match the target slot.",
         ));
     }
-
-    let previous = minecraft_profile_texture_repo::find_by_profile_and_type(
-        state.reader_db(),
-        profile.id,
-        texture_type,
-    )
-    .await
-    .map_err(TextureError::from)?;
-    let texture = minecraft_profile_texture_repo::upsert_for_profile(
+    // The bind decision runs in one transaction under the texture row lock:
+    // the target row is locked, then the withdrawn verdict is read, then the
+    // slot is written. Every library-round write — submission, withdrawal,
+    // review — holds the same texture lock, so a verdict can no longer flip
+    // between an outside read and the write (review 2026-12-21 m7). The
+    // refusal keeps its shape: a texture whose latest round is `Withdrawn`
+    // lost its public grant to a moderation verdict or an explicit
+    // departure, so new bindings stay refused until resubmission (the round
+    // enum does not distinguish the two origins, and a deliberately unbound
+    // self-withdrawn texture also needs resubmission before it can be
+    // re-equipped); existing bindings keep wearing (the byte layer judges
+    // per request), and hash-level revocation across copies stays the admin
+    // hash-cleanup path.
+    let (texture, previous) = aster_forge_db::transaction::with_transaction_effects(
         state.writer_db(),
-        minecraft_profile_texture_repo::UpsertMinecraftProfileTexture {
-            profile_id: profile.id,
-            texture_id: wardrobe_texture.id,
-            texture_type,
-        },
-        // No lock: one upsert statement; waiting for the slot's writers only ages the stamp.
-        state
-            .clock()
-            .now_unlocked(TEXTURE_TRANSACTIONS)
-            .map_err(AsterError::from)?,
-    )
-    .await
-    .map_err(|error| {
-        // The ownership read above happens outside the write, so the texture
-        // can be deleted before the upsert: the upsert's own texture read
-        // reports it as RecordNotFound, and a deletion racing the write
-        // itself fails the binding's foreign key. Both mean the bind target
-        // is gone. Concurrent binds of an empty slot cannot conflict (the
-        // upsert resolves the slot's unique index itself), so every other
-        // failure stays an internal error.
-        let gone = matches!(error, AsterError::RecordNotFound(_))
-            || error.database_error_kind()
-                == Some(aster_forge_db::DatabaseErrorKind::ForeignKeyConstraint);
-        if gone {
-            TextureError::with_detail(
-                TextureErrorKind::NotFound,
-                format!("wardrobe texture #{}", wardrobe_texture.id),
+        CommitEffects::new(state),
+        async |txn,
+               effects|
+               -> std::result::Result<
+            (
+                minecraft_profile_texture_repo::ProfileTexture,
+                Option<minecraft_profile_texture_repo::ProfileTexture>,
+            ),
+            TextureError,
+        > {
+            let Some(locked) = minecraft_texture_repo::lock_by_id(txn, wardrobe_texture.id).await?
+            else {
+                return Err(TextureError::with_detail(
+                    TextureErrorKind::NotFound,
+                    format!("wardrobe texture #{}", wardrobe_texture.id),
+                ));
+            };
+            if texture_library_round_repo::latest_round_is_withdrawn(txn, wardrobe_texture.id)
+                .await?
+            {
+                return Err(TextureError::with_detail(
+                    TextureErrorKind::LibraryWithdrawn,
+                    format!("wardrobe texture #{}", wardrobe_texture.id),
+                ));
+            }
+            let previous = minecraft_profile_texture_repo::find_by_profile_and_type(
+                txn,
+                profile.id,
+                texture_type,
             )
-        } else {
-            TextureError::from(error)
-        }
-    })?;
+            .await?;
+            let texture = minecraft_profile_texture_repo::upsert_for_profile(
+                txn,
+                minecraft_profile_texture_repo::UpsertMinecraftProfileTexture {
+                    profile_id: profile.id,
+                    texture_id: wardrobe_texture.id,
+                    texture_type,
+                },
+                state
+                    .clock()
+                    .now(&locked)
+                    .map_err(|error| TextureError::from(AsterError::from(error)))?,
+            )
+            .await
+            .map_err(|error| {
+                // The locked read above reports a vanished bind target, and a
+                // deletion racing the write itself fails the binding's
+                // foreign key; both mean the target is gone. Concurrent binds
+                // of an empty slot cannot conflict (the upsert resolves the
+                // slot's unique index itself), so every other failure stays
+                // an internal error.
+                let gone = matches!(error, AsterError::RecordNotFound(_))
+                    || error.database_error_kind()
+                        == Some(aster_forge_db::DatabaseErrorKind::ForeignKeyConstraint);
+                if gone {
+                    TextureError::with_detail(
+                        TextureErrorKind::NotFound,
+                        format!("wardrobe texture #{}", wardrobe_texture.id),
+                    )
+                } else {
+                    TextureError::from(error)
+                }
+            })?;
+            // Cache invalidation rides the commit boundary: it runs when the
+            // commit is confirmed **and** when its outcome is unknown, so a
+            // committed-but-unreported bind never leaves a stale textures
+            // property behind.
+            effects.invalidate_profile_textures(profile.id);
+            effects.invalidate_texture_hash(&texture.texture.hash);
+            if let Some(previous) = previous.as_ref()
+                && previous.texture.id != texture.texture.id
+            {
+                effects.invalidate_texture_hash(&previous.texture.hash);
+            }
+            Ok((texture, previous))
+        },
+    )
+    .await?;
 
     if profile.source == aster_yggdrasil_model::types::yggdrasil::MinecraftProfileSource::Microsoft
         && wardrobe_texture.source
@@ -723,11 +768,6 @@ where
         .await
     {
         tracing::warn!(?error, "unreferenced texture asset cleanup failed");
-    }
-    invalidate_profile_texture_caches(state, profile.id).await;
-    invalidate_texture_hash_caches(state, &texture.texture.hash).await;
-    if let Some(previous) = previous.as_ref() {
-        invalidate_texture_hash_caches(state, &previous.texture.hash).await;
     }
 
     tracing::debug!(

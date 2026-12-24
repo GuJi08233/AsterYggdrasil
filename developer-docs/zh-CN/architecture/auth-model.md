@@ -4,38 +4,38 @@
 
 每个请求按以下链路解析：
 
-1. **JWT access token**（Forge `aster_forge_auth`）：claims 携带 `sub`（字符串化的 `users.id`）、`sid`（会话 id）、`session_version`（代际围栏）、`token_type`（access/refresh）、`restriction`（密码修改门）和 `jti`（仅 refresh）。
-2. **`AuthenticatedClaims`**（`src/services/auth_service/tokens.rs`）：Forge claims 的产品视图——数值 `user_id`、`session_version`、`jti`、`password_change`、`token_type`。**角色和 operator scope 不进 token**；每请求从数据库现查，因此 scope 和 role 变更立即生效。
-3. **数据库查找**：按 `sub` 查 `users.id`；`session_version` 与 `users.session_version` 比对；`restriction` 必须与 `users.must_change_password` 完全一致。
+1. **JWT access token**（Forge `aster_forge_auth` 会话凭据）：claims 携带 `sub`（账号公开 UUID，不是内部数字 id）、`sid`（Forge 会话 id）、`session_version`（账号代际围栏）、`token_type`（access/refresh）、`restriction`（密码修改门）和 `jti`（仅 refresh）。
+2. **会话解析**（`src/api/middleware/auth.rs` 的 `JwtAuth`）：请求凭据（access cookie 或 bearer token）经 Forge 的浏览器会话传输解析为会话与账号；cookie 凭据下的不安全方法还要求可信来源与 double-submit CSRF 检查（Forge 的规则）。`session_version` 与 `restriction` 在会话验证与产品逐请求检查中核对。
+3. **每请求现查**（`services/auth/local::current_user` + `auth_request_user_info`）：**角色、operator scope、邮箱 standing 不进 token**，每请求从数据库现查并组装进 `AuthUserInfo`（`src/services/auth/local/shared.rs`），因此角色和 scope 变更立即生效。
 
-Refresh 轮换用 refresh `jti` 对照 `auth_sessions.current_refresh_jti`，记录前一个 jti（重放检测）并 bump `last_seen`。`session_version` bump 会使所有未决 token 失效（密码修改、管理员禁用、管理员 scope 变更）。
+Refresh 轮换在 Forge 会话机制内完成：refresh `jti` 对照 `auth_sessions.current_refresh_jti`，记录前一个 jti（重放检测）并 bump `last_seen`。`session_version` bump 会使所有未决 token 失效（密码修改、管理员禁用、管理员 scope 变更）。
 
 ## 角色
 
-`UserRole`（SeaORM active enum，`users.role`）：`Admin`、`Operator`、`User`。
+`UserRole`（SeaORM active enum，`account_profiles.role`——Forge 账号之上的 Yggdrasil 角色行）：`Admin`、`Operator`、`User`。
 
 - `Admin` —— 全部后台访问；受保护，其他管理员不可修改。
 - `Operator` —— 后台访问限于被授予区域。
-- `User` —— 玩家；仅 `/api/v1/account/*` 和 Yggdrasil 协议面。
+- `User` —— 玩家；仅 `/api/v1/me/*` 和 Yggdrasil 协议面。
 
 ## Operator 区域授权
 
-Operator scope 授权以命名空间标识符存于 `user_operator_scopes`（每授权一行）：
+Operator scope 授权以命名空间标识符存于 `user_operator_scopes`（每授权一行，`scope` 列是 `PermissionId`）：
 
 ```
-com.astercosm.yggdrasil.permission.admin.{overview|users|profiles|texture_library|audit|tasks|settings|external_auth}
+com.astercosm.yggdrasil.permission.admin.{overview|users|profiles|texture_library|audit|tasks}
 ```
 
-强制点是每个 admin 路由组上的 `RequireAdminOrScope`（`src/api/middleware/admin.rs`）：
+内建描述符表 `BUILTIN_DESCRIPTORS`（`crates/aster_yggdrasil_model/src/types/permission.rs`，6 个 admin 区域 + 5 个玩家能力）由 `PermissionRegistry` 承载：构造期校验每个 id，管理端从 descriptor 渲染。role/scope 变更 bump `session_version`，未决 token 立即失效。
+
+强制点是每个 admin 路由组上的 `RequireAdminOrScope`（`src/api/middleware/admin.rs`，按区域构造 `RequireAdminOrScope::new(permission::admin::TEXTURE_LIBRARY)`）：
 
 ```rust
 user.role.is_admin()
     || (user.role == UserRole::Operator && user.operator_scopes.contains(&scope))
 ```
 
-计划中的迁移（issue #13）：授权从裸区域名迁移为上面的完整命名空间 id，由 `PermissionRegistry` 承载（descriptor 优先，参照 AsterACME 的 `ProviderRegistry`），构造期校验 id，管理端从 descriptor 渲染未知条目。role/scope 变更 bump `session_version`，未决 token 立即失效。
-
-descriptor 标签由后端持有。每个 descriptor 的 `label_i18n_key` 都必须在 `BUILTIN_PERMISSION_MESSAGES` 中有翻译（用 `permission_message!` 声明），且每个 locale 的 key 集合都必须与默认 `en` 一致，否则构造 registry 时直接导致启动失败。`GET /api/v1/permissions/localizations?locale=` 返回单个 locale 的翻译包，按精确匹配、父标签、`en` 依次解析，响应带强 ETag。面板把翻译包安装到 i18n 命名空间 `aster_permissions`，缺失时先回退到前端静态 key，再回退到 descriptor 的英文 `label`。该机制沿用 AsterDrive 存储连接器本地化的做法。
+descriptor 标签由后端持有。每个 descriptor 的 `label_i18n_key` 都必须在 `BUILTIN_PERMISSION_MESSAGES` 中有翻译（用 `permission_message!` 声明），且每个 locale 的 key 集合都必须与默认 `en` 一致，否则构造 registry 时直接导致启动失败。`GET /api/v1/me/permissions/localizations?locale=` 返回单个 locale 的翻译包，按精确匹配、父标签、`en` 依次解析，响应带强 ETag。面板把翻译包安装到 i18n 命名空间 `aster_permissions`，缺失时先回退到前端静态 key，再回退到 descriptor 的英文 `label`。该机制沿用 AsterDrive 存储连接器本地化的做法。
 
 ## 玩家能力封禁
 
@@ -48,11 +48,11 @@ com.astercosm.yggdrasil.capability.texture.upload
 com.astercosm.yggdrasil.capability.texture_library.interact
 ```
 
-`ban_service` 在能力使用点（Yggdrasil 端点、材质上传、档案管理、材质库）执行 deny 规则。封禁作用于玩家；后台访问由上面的授权管理——两个词汇表（`permission.admin.*` vs `capability.*`）从不相交。
+`services::user::ban` 在能力使用点（Yggdrasil 端点、材质上传、档案管理、材质库）执行 deny 规则。封禁作用于玩家；后台访问由上面的授权管理——两个词汇表（`permission.admin.*` vs `capability.*`）从不相交。
 
 ## 密码处理
 
-哈希与验证经 `aster_forge_auth::PasswordHashRuntime`（有上限的 argon2 worker pool），宿主在 `RuntimeConfig::AuthRuntimes`。登录遇到未知标识符时燃烧 runtime 的 dummy hash，使响应时序不暴露账号是否存在。`must_change_password` 映射为 token 上的 Forge `Restriction::MustChangePassword`，并在 `current_user` 中逐请求再校验。
+哈希与验证经 `aster_forge_auth::PasswordHashRuntime`（有上限的 argon2 worker pool），由 `src/runtime/accounts.rs` 在启动时构建。登录遇到未知标识符时燃烧 runtime 的 dummy hash，使响应时序不暴露账号是否存在。`must_change_password` 映射为 token 上的 Forge `Restriction::MustChangePassword`，并逐请求再校验。
 
 ## 按 IP 限流
 
@@ -67,14 +67,14 @@ com.astercosm.yggdrasil.capability.texture_library.interact
 
 同一个 `IpRateLimits` 还持有另外三档,每档按客户端 IP 一个桶,由该档全部路由共享,与其他档互不影响。每条路由最多属于一档,且限流先于认证(`JwtAuth` 或 handler 中的 `current_user`)执行,超限客户端在凭据被检查之前就被拒绝。
 
-- **`rate_limit.public`(默认突发 30,每秒一次),API envelope。** 站点匿名读取:`texture-library/tags`、`texture-library/textures` 与 `/textures/{id}`、`public/frontend-config`、`auth/check`、`auth/captcha/policy` 与 `POST auth/captcha`,以及 `auth/external-auth/providers` 与 `/{kind}/providers`。
-- **`rate_limit.api`(默认突发 120,每秒一次),API envelope。** 需要会话认证的站点 API:`account/*`、`permissions/*`、`profiles/*`、`wardrobe/*`、`texture-library/textures/{id}/copy` 与 `/reports`、`auth/me`、`auth/refresh`、`auth/logout`、`auth/profile/*`、`auth/sessions/*`、Passkey 列表/注册/改名/删除、`auth/external-auth/links/*`,以及管理 API(`/api/v1/admin/*`),共用同一个桶。管理后台一个页面会同时加载多个列表，所以管理 API 走这一档的突发值;它原先有一个更紧的独立档(`rate_limit.write`,突发 10),一个页面就可能把它耗光。
+- **`rate_limit.public`(默认突发 30,每秒一次),API envelope。** 站点匿名读取:`pub/texture-library/tags`、`pub/texture-library/textures` 与 `/textures/{id}`、`pub/frontend-config`、`auth/check`、`auth/captcha/policy` 与 `POST auth/captcha`,以及 `auth/external-auth/providers` 与 `/{kind}/providers`。
+- **`rate_limit.api`(默认突发 120,每秒一次),API envelope。** 需要会话认证的站点 API:`me/**`(account、permissions、profiles、wardrobe 子树与 `me/texture-reports`)、`me/wardrobe/textures/{id}/copy`、`auth/me`、`auth/refresh`、`auth/logout`、`auth/profile/*`、`auth/sessions/*`、Passkey 列表/注册/改名/删除、`auth/external-auth/links/*`,以及管理 API(`/api/v1/admin/*`),共用同一个桶。管理后台一个页面会同时加载多个列表，所以管理 API 走这一档的突发值;它原先有一个更紧的独立档(`rate_limit.write`,突发 10),一个页面就可能把它耗光。
 - **Yggdrasil 材质 API,`rate_limit.api` 阈值、独立的桶、协议错误体。** `PUT`/`DELETE /api/user/profile/{uuid}/{texture_type}`:启动器只在玩家更换皮肤或披风时调用,上传需要解码并存储图片。
-- **不限流。** Yggdrasil 其余端点(metadata、sessionserver `join`/`hasJoined`/`profile`、批量名称查询、`minecraftservices`、`blockedservers`、材质字节):游戏客户端、启动器和游戏服务器在每次启动、进服和渲染玩家时调用,一个游戏服务器会从同一地址解析每个进服玩家和每个可见皮肤,任何按单人设计的按 IP 配额都会拒绝正常游戏。生成的材质预览(`/api/v1/texture-previews/*`)是内容寻址图片,材质库和衣柜网格会批量请求(一页的数量就超过 `public` 突发值);浏览器按 `ETag` 重新验证,未命中时的渲染开销由去重的预览任务队列约束,而不是请求速率。
+- **不限流。** Yggdrasil 其余端点(metadata、sessionserver `join`/`hasJoined`/`profile`、批量名称查询、`minecraftservices`、`blockedservers`、材质字节):游戏客户端、启动器和游戏服务器在每次启动、进服和渲染玩家时调用,一个游戏服务器会从同一地址解析每个进服玩家和每个可见皮肤,任何按单人设计的按 IP 配额都会拒绝正常游戏。生成的材质预览(`/api/v1/pub/texture-previews/*`)是内容寻址图片,材质库和衣柜网格会批量请求(一页的数量就超过 `public` 突发值);浏览器按 `ETag` 重新验证,未命中时的渲染开销由去重的预览任务队列约束,而不是请求速率。
 
 ## 登录失败退避
 
-`POST /api/v1/auth/login` 与 Yggdrasil `authserver/authenticate` 的密码登录共享按标识符计数的失败退避(`services::auth::login_backoff`,对齐 AsterDrive WebDAV 模式):15 分钟内第 3 次失败起,后续尝试被拒绝 2s,每次失败翻倍,上限 60s。状态存放在共享缓存(标识符规范化后哈希作键;Redis 下全集群生效),跟随静态开关 `rate_limit.enabled`,noop 缓存下不生效。
+`POST /api/v1/auth/login` 与 Yggdrasil `authserver/authenticate` 的密码登录共享按标识符计数的失败退避(Forge `aster_forge_auth::credentials` 的 `LoginBackoff`,由 `CredentialVerifier` 在凭据校验入口执行;默认阈值 3 次、窗口 15 分钟、初始 2s、上限 60s):15 分钟内第 3 次失败起,后续尝试被拒绝 2s,每次失败翻倍,上限 60s。状态存放在共享缓存(标识符规范化后哈希作键;Redis 下全集群生效),跟随静态开关 `rate_limit.enabled`,noop 缓存下不生效。
 
 - **顺序。** Web 登录:IP 限流(路由中间件)→ 验证码 → 退避 → 凭据校验。Yggdrasil `authenticate`:IP 限流(路由中间件)→ 按用户名的令牌桶 → 请求校验 → 退避 → 凭据校验。被 IP 限流拒绝的请求到不了验证码和退避,既不计为失败,也不会延长退避。验证码在退避之前:启用登录验证码时,未通过验证码的请求既不能推高也不能探测账号的退避状态,想让真实用户持续处于退避,每次尝试都要解一个验证码。验证码关闭(默认)以及 Yggdrasil 端点上,攻击者维持退避的成本只受 IP 与按用户名令牌桶限制;60s 上限保证每次失败尝试最多让账号主人多等一分钟。
 - **不泄露账号存在性。** 键是提交的标识符本身而非解析出的账号,未知标识符与密码错误同样计数,已存在与不存在账号的状态码、响应体和 `Retry-After` 序列完全一致;被拦截的尝试对两者都在任何查询或 Argon2 计算之前返回。Yggdrasil `authenticate` 也改为先校验密码(未知标识符则燃烧 dummy hash)再看账号状态,禁用、待激活、被封禁账号与密码错误耗时一致。代价:同一账号的用户名与邮箱分开计数——合并计数会暴露邮箱与用户名的对应关系。
@@ -84,4 +84,4 @@ com.astercosm.yggdrasil.capability.texture_library.interact
 
 ## 协议凭据
 
-Yggdrasil token 是独立凭据族（`yggdrasil_token` 表、sha256 哈希的 access token、`selected_profile` 绑定）。它与站点 JWT 会话相互独立，由档案删除、管理员删号、封禁（`yggdrasil_access`）以及 `invalidate`/`signout` 吊销。
+Yggdrasil launcher 凭据跑在 Forge 的账号内核上：一个 launcher 会话是 Forge 会话（bearer access token）加产品侧协议扩展行 `yggdrasil_session_extras`（client token 以 `secrets.master_key` 密封存储、`selected_profile` 绑定、rename 后的临时失效戳）。它与站点 JWT 会话共用一套会话存储，由档案删除、管理员删号、封禁（`capability.yggdrasil.access`）以及 `invalidate`/`signout` 吊销。

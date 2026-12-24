@@ -58,17 +58,29 @@ fn enabled_cors_reads_every_setting() {
     assert_eq!(policy.max_age_secs, 0);
 }
 
-/// A stored wildcard with credentials admits no origin instead of leaking credentials.
+/// A stored wildcard with credentials is refused: valid key by key, leaking together, so the
+/// kernel's policy validation fails the configuration change instead of serving it silently.
 #[test]
-fn a_stored_wildcard_with_credentials_admits_no_origin() {
-    let policy = build_cors_policy(&snapshot(&[
+fn a_stored_wildcard_with_credentials_refuses_the_configuration() {
+    let error = build_cors_policy(&snapshot(&[
         (CORS_ENABLED.key(), "true"),
         (CORS_ALLOWED_ORIGINS.key(), "*"),
         (CORS_ALLOW_CREDENTIALS.key(), "true"),
     ]))
-    .unwrap();
-    assert_eq!(policy.allowed_origins, CorsAllowedOrigins::None);
-    assert!(!policy.allow_credentials);
+    .unwrap_err();
+    assert_eq!(error.key(), CORS_ALLOW_CREDENTIALS.key());
+    assert_eq!(
+        error.to_string(),
+        "the stored value of cors_allow_credentials is invalid"
+    );
+    let chain = format!(
+        "{error}: {}; {error:?}",
+        std::error::Error::source(&error).expect("the kernel's refusal")
+    );
+    assert!(
+        chain.contains("allows any origin with credentials"),
+        "{chain}"
+    );
 }
 
 /// The old boolean spelling the strict CORS switches never accepted is still refused.
@@ -78,8 +90,9 @@ fn the_cors_switches_take_only_true_and_false() {
     assert_eq!(error.key(), CORS_ENABLED.key());
 }
 
-/// Each side of the wildcard-with-credentials combination is refused on write, given the other
-/// side as stored.
+/// Each side of the wildcard-with-credentials combination is refused on write,
+/// given the other side as stored: the check delegates to the kernel's policy
+/// validation.
 #[test]
 fn the_write_checks_refuse_credentials_with_a_wildcard() {
     let credentials_on = CONFIG_REGISTRY.lookup(HashMap::from([(

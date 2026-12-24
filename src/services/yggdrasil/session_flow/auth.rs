@@ -197,6 +197,10 @@ where
         TokenUse::Refresh,
     )
     .await?;
+    // The echoed client token opens before the rotation: a stored envelope that does not
+    // open refuses the refresh while the old access token is still live, instead of ending
+    // it and answering nothing the launcher can use.
+    let client_token = session.client_token(&state.config().secrets.keys())?;
     let user_id = session.user_id();
     let selected_profile_id = if let Some(selected) = body.selected_profile.as_ref() {
         if session.selected_profile_id().is_some() {
@@ -265,7 +269,7 @@ where
 
     Ok(YggdrasilRefreshResp {
         access_token,
-        client_token: session.client_token().to_owned(),
+        client_token,
         selected_profile: selected_profile.as_ref().map(profile_summary),
         user: body.request_user.then(|| user_info(session.account())),
     })
@@ -295,7 +299,8 @@ where
 }
 
 /// Yggdrasil `POST /authserver/invalidate`: revokes the access token's session if it is live;
-/// any other token is a no-op, as the protocol asks.
+/// any other token is a no-op, as the protocol asks. The audit entry carries the caller's
+/// address and user agent: a token revocation is a security event (review 2026-12-20 m6).
 ///
 /// # Errors
 ///
@@ -303,6 +308,7 @@ where
 pub async fn invalidate<S>(
     state: &S,
     body: YggdrasilTokenReq,
+    req: &HttpRequest,
 ) -> std::result::Result<(), YggdrasilError>
 where
     S: SharedRuntimeState,
@@ -316,11 +322,7 @@ where
     let profile = token::selected_profile(state, Some(&session))
         .await
         .map_err(YggdrasilError::from)?;
-    let ctx = audit::AuditContext {
-        user_id: session.user_id(),
-        ip_address: None,
-        user_agent: None,
-    };
+    let ctx = audit::AuditContext::from_request(req, session.user_id());
     audit::log_with_details(
         state,
         &ctx,
@@ -375,11 +377,7 @@ where
         revoked,
         "yggdrasil signout revoked launcher sessions"
     );
-    let ctx = audit::AuditContext {
-        user_id: account.id().get(),
-        ip_address: None,
-        user_agent: None,
-    };
+    let ctx = audit::AuditContext::from_request(req, account.id().get());
     audit::log_with_details(
         state,
         &ctx,

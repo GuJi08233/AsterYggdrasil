@@ -6,7 +6,7 @@ use crate::db::repository::{
 };
 use crate::errors::{AsterError, Result};
 use crate::runtime::{DatabaseRuntimeState, RuntimeConfigRuntimeState};
-use crate::services::texture::asset::query::{
+use crate::services::texture::asset::metadata::{
     public_texture_library_metadata_for_published, wardrobe_texture_metadata_with_tags_on,
 };
 use crate::services::texture::validation::{
@@ -19,7 +19,6 @@ use crate::services::user;
 use aster_forge_api::{CursorPage, NullablePatch, PageLimit};
 use aster_forge_db::transaction::with_read_snapshot;
 use aster_yggdrasil_model::types::permission::capability;
-use aster_yggdrasil_model::types::yggdrasil::MinecraftTextureVisibility;
 
 /// Cursor page over the published public texture library; requires the
 /// library feature.
@@ -33,8 +32,8 @@ where
     S: DatabaseRuntimeState + RuntimeConfigRuntimeState + crate::runtime::AccountRuntimeState,
 {
     ensure_texture_library_enabled(state)?;
-    // Selection and projection read one snapshot: the published round,
-    // visibility, and display name shown are those that passed the filter.
+    // Selection and projection read one snapshot: the published round and
+    // display name shown are those that passed the filter.
     with_read_snapshot(state.reader_db(), async |snapshot| -> Result<_> {
         let slice =
             minecraft_texture_repo::list_public_wardrobe_cursor(snapshot, limit, after, filter)
@@ -96,7 +95,7 @@ pub async fn copy_public_texture_to_wardrobe<S>(
     state: &S,
     user_id: i64,
     texture_id: i64,
-    display_name: Option<NullablePatch<String>>,
+    display_name: NullablePatch<String>,
 ) -> Result<MinecraftWardrobeTextureMetadata>
 where
     S: DatabaseRuntimeState + RuntimeConfigRuntimeState + crate::runtime::AccountRuntimeState,
@@ -133,14 +132,13 @@ where
         // The reuse branch may have just backfilled the wardrobe entry on
         // the writer; the response derives from the writer so it reflects
         // that.
-        return wardrobe_texture_metadata_with_tags_on(state, state.writer_db(), &existing, tags)
-            .await;
+        return wardrobe_texture_metadata_with_tags_on(state.writer_db(), &existing, tags).await;
     }
 
     let source_wardrobe = wardrobe_item_repo::find_by_texture(state.reader_db(), source.id).await?;
     let display_name = match display_name {
-        Some(value) => normalize_texture_display_name_patch(value)?,
-        None => source_wardrobe.and_then(|item| item.display_name.clone()),
+        NullablePatch::Absent => source_wardrobe.and_then(|item| item.display_name.clone()),
+        patch => normalize_texture_display_name_patch(patch)?,
     };
     if let Some(display_name) = display_name.as_deref()
         && minecraft_texture_repo::find_wardrobe_by_display_name(
@@ -179,9 +177,10 @@ where
             {
                 return Err(AsterError::auth_token_invalid("the account has no profile"));
             }
+            // The published-round check below is the publicness gate; the
+            // source must merely exist under its lock.
             let source = minecraft_texture_repo::lock_by_id(txn, source.id)
                 .await?
-                .filter(|locked| locked.visibility == MinecraftTextureVisibility::Public)
                 .ok_or_else(|| {
                     AsterError::record_not_found_code(
                         crate::api::error_code::AsterErrorCode::TextureLibraryTextureNotFound,
@@ -205,7 +204,6 @@ where
             let copied = minecraft_texture_repo::create(txn, minecraft_texture_repo::CreateMinecraftTexture {
                 user_id, blob_id: source.blob_id, texture_type: source.texture_type,
                 texture_model: source.texture_model, width: source.width, height: source.height,
-                visibility: MinecraftTextureVisibility::Private,
             }, now)
             .await?;
             wardrobe_item_repo::create(txn, &copied, display_name.as_deref(), now).await?;
@@ -227,5 +225,5 @@ where
         "copied public texture to current user wardrobe"
     );
     // Post-write response: derived rows come from the writer.
-    wardrobe_texture_metadata_with_tags_on(state, state.writer_db(), &copied, source_tags).await
+    wardrobe_texture_metadata_with_tags_on(state.writer_db(), &copied, source_tags).await
 }

@@ -197,7 +197,6 @@ export function ProfileTextureDialogs({
 						title={t("profiles.uploadDialogTitle", {
 							type: t(`wardrobe.type.${state.uploadTextureType}`),
 						})}
-						visibility={state.visibility}
 						onCancel={() =>
 							dispatch({ type: "textureDialogOpen", value: false })
 						}
@@ -214,9 +213,6 @@ export function ProfileTextureDialogs({
 							dispatch({ type: "file", value: null });
 							dispatch({ type: "dragActive", value: false });
 						}}
-						onVisibilityChange={(nextVisibility) =>
-							dispatch({ type: "visibility", value: nextVisibility })
-						}
 					/>
 				</DialogContent>
 			</Dialog>

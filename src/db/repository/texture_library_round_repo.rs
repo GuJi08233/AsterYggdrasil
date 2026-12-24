@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use crate::errors::{AsterError, MapAsterErr, Result};
 use aster_forge_db::lock::{Locked, LockedOne, LockingSelect};
 use aster_forge_db::transaction::InTransaction;
-use aster_yggdrasil_model::entities::texture_library_round;
+use aster_yggdrasil_model::entities::{minecraft_texture, texture_library_round};
 use aster_yggdrasil_model::types::yggdrasil::{
     MinecraftTextureLibraryRoundOrigin, MinecraftTextureLibraryRoundStatus,
 };
@@ -68,6 +68,35 @@ pub async fn list_published_for_texture_ids<C: ConnectionTrait>(
         .await
         .map_aster_err(AsterError::database_operation)?;
     Ok(rows.into_iter().map(|row| (row.texture_id, row)).collect())
+}
+
+/// Whether any texture backed by an active blob generation of `hash` carries
+/// a `Published` library round: the library-side grant of the Yggdrasil byte
+/// route's serving judgment (see
+/// [`crate::services::texture::serving_texture_blob_by_hash`]). One indexed
+/// statement so a per-request judgment stays cheap.
+pub async fn hash_has_published_round<C: ConnectionTrait>(db: &C, hash: &str) -> Result<bool> {
+    texture_library_round::Entity::find()
+        .filter(
+            texture_library_round::Column::Status.eq(MinecraftTextureLibraryRoundStatus::Published),
+        )
+        .filter(
+            texture_library_round::Column::TextureId.in_subquery(
+                sea_orm::sea_query::Query::select()
+                    .column(minecraft_texture::Column::Id)
+                    .from(minecraft_texture::Entity)
+                    .and_where(minecraft_texture::Column::BlobId.in_subquery(
+                        crate::db::repository::minecraft_texture_repo::active_blob_ids_for_hash(
+                            hash,
+                        ),
+                    ))
+                    .to_owned(),
+            ),
+        )
+        .one(db)
+        .await
+        .map_aster_err(AsterError::database_operation)
+        .map(|round| round.is_some())
 }
 
 /// Loads a round by id (the review decisions' handle).
@@ -247,6 +276,20 @@ pub async fn update_review<C: ConnectionTrait>(
         .await?;
     }
     Ok(updated)
+}
+
+/// Whether the texture's latest round is `Withdrawn` — the state a takedown
+/// or self-withdrawal leaves behind. New profile bindings of such a texture
+/// are refused (the content lost its public grant by a moderation verdict or
+/// an explicit departure), while existing bindings keep wearing; resubmission
+/// opens a fresh round and lifts the refusal. One indexed read.
+pub async fn latest_round_is_withdrawn<C: ConnectionTrait>(
+    db: &C,
+    texture_id: i64,
+) -> Result<bool> {
+    Ok(find_latest_by_texture(db, texture_id)
+        .await?
+        .is_some_and(|latest| latest.status == MinecraftTextureLibraryRoundStatus::Withdrawn))
 }
 
 /// Removes every round for a texture entirely: the texture returns to the

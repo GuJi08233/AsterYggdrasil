@@ -14,12 +14,10 @@ use aster_forge_db::schema::ForgeStore as _;
 use sea_orm_migration::SchemaManager;
 use sea_orm_migration::sea_orm::{ConnectionTrait as _, DatabaseConnection, Statement};
 
-use super::database::{
-    Database, has_table, migrate, migrate_without_seal, migrations_error, scalar,
-};
-use super::legacy::{self, NewProvider};
+use super::database::{Database, has_table, migrate, migrate_without_seal, scalar};
 use super::state::Before;
 use super::upgrade::legacy_database;
+use crate::adoption_fixture::{self, NewProvider};
 use crate::secrets::{PROVIDERS, STAGED, SealedSecretSubject, SecretKeys};
 use crate::test_support::secret_keys;
 
@@ -61,10 +59,10 @@ fn providers() -> [NewProvider; 3] {
 async fn external_database(prefix: &str) -> Database {
     let database = legacy_database(prefix).await;
     for provider in providers() {
-        legacy::provider(&database.db, &provider).await;
+        adoption_fixture::provider(&database.db, &provider).await;
     }
-    legacy::identity(&database.db, 7, 3, 1).await;
-    legacy::identity(&database.db, 8, 2, 2).await;
+    adoption_fixture::identity(&database.db, 7, 3, 1).await;
+    adoption_fixture::identity(&database.db, 8, 2, 2).await;
     database
 }
 
@@ -140,7 +138,7 @@ pub(super) async fn opened_secrets(
         let envelope: Option<String> = row.try_get_by_index(1).unwrap();
         let secret = envelope.map(|envelope| {
             keys.open(
-                SealedSecretSubject::ProviderClientSecret { provider_id: id },
+                &SealedSecretSubject::ProviderClientSecret { provider_id: id },
                 &envelope,
             )
             .unwrap()
@@ -276,7 +274,7 @@ async fn a_seal_stopped_halfway_continues() {
     let keys = secret_keys();
     let first = keys
         .seal(
-            SealedSecretSubject::ProviderClientSecret { provider_id: 1 },
+            &SealedSecretSubject::ProviderClientSecret { provider_id: 1 },
             "github-client-secret",
         )
         .unwrap();
@@ -354,84 +352,6 @@ async fn a_failed_seal_fails_the_run_and_keeps_the_secrets_staged() {
             .all(|(_, envelope)| envelope.is_none())
     );
     database.cleanup().await;
-}
-
-/// MANIFEST §7 on the pre-adoption database: both providers keep their kind, client id,
-/// enablement and claims, and a secret that opens to the original; Jack's link survives.
-#[tokio::test]
-#[ignore = "needs a restored pre-adoption database: scripts/check-seeded-adoption.sh"]
-async fn seeded_external_auth_survives_with_its_secrets_sealed() {
-    let db = crate::test_support::seeded_database().await;
-
-    let ready = migrate(&db)
-        .await
-        .unwrap_or_else(|error| panic!("{}", migrations_error(error).operator_detail()));
-
-    let identities = ExternalIdentityStore::connect(&ready, ()).unwrap();
-    let jack = identities
-        .find(
-            &IdentityNamespace::new("https://github.com").unwrap(),
-            &IdentitySubject::new("90000001").unwrap(),
-        )
-        .await
-        .unwrap()
-        .expect("§7: Jack's link survives");
-    assert_eq!(
-        (jack.account, jack.provider),
-        (AccountId::new(15), ProviderId::new(1))
-    );
-    assert_eq!(
-        (
-            jack.email_snapshot.as_deref(),
-            jack.display_name_snapshot.as_deref()
-        ),
-        (
-            Some("jack.linked@example.org"),
-            Some("Jack Linked (GitHub)")
-        )
-    );
-    assert!(jack.last_login_at.is_some());
-
-    let created_through_mail = "after_mail_confirmation".to_owned();
-    assert_eq!(
-        provider_rows(&db).await,
-        vec![
-            (
-                1,
-                "github".to_owned(),
-                "Iv1.seedfixture0000001".to_owned(),
-                true,
-                created_through_mail.clone(),
-                None,
-                None
-            ),
-            (
-                2,
-                "generic_oauth2".to_owned(),
-                "seed-oauth-client".to_owned(),
-                false,
-                created_through_mail,
-                Some("sub".to_owned()),
-                Some("email".to_owned())
-            ),
-        ]
-    );
-    assert!(!has_table(&db, STAGED).await, "the run sealed them");
-    assert_eq!(
-        opened_secrets(&db, &secret_keys()).await,
-        vec![
-            (
-                1,
-                Some("seed-fixture-github-client-secret-not-real".to_owned())
-            ),
-            (
-                2,
-                Some("seed-fixture-oauth-client-secret-not-real".to_owned())
-            ),
-        ]
-    );
-    // §7: the expired login flow is dropped, never completable.
-    assert!(!has_table(&db, "external_auth_login_flows").await);
 }
 
 /// The external sign-in operator scope is gone: the operator holding it keeps every other scope.

@@ -48,7 +48,6 @@ export function useMinecraftProfilesPageController() {
 		texturesLoading,
 		textureType,
 		uploadTextureType,
-		visibility,
 	} = state;
 
 	usePageTitle(t("profiles.title"));
@@ -311,7 +310,6 @@ export function useMinecraftProfilesPageController() {
 				textureType: uploadTextureType,
 				file,
 				model,
-				visibility,
 			});
 			await yggdrasilService.bindProfileTexture({
 				uuid: selectedUuid,

@@ -1234,7 +1234,6 @@ export default function SkinEditorPage() {
 				}),
 				model,
 				name: t("skinEditor.copyName", { name: texture.name }),
-				visibility: "private",
 			});
 			if (texture.tags.length > 0) {
 				try {

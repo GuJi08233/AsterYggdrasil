@@ -27,11 +27,11 @@ The Minecraft profile is the identity seen by launchers and servers. It contains
 Current-user profile APIs:
 
 ```text
-GET    /api/v1/profiles/minecraft
-POST   /api/v1/profiles/minecraft
-PUT    /api/v1/profiles/minecraft/{uuid}/name
-GET    /api/v1/profiles/minecraft/{uuid}/textures
-DELETE /api/v1/profiles/minecraft/{uuid}
+GET    /api/v1/me/minecraft-profiles
+POST   /api/v1/me/minecraft-profiles
+PUT    /api/v1/me/minecraft-profiles/{uuid}/name
+GET    /api/v1/me/minecraft-profiles/{uuid}/textures
+DELETE /api/v1/me/minecraft-profiles/{uuid}
 ```
 
 Creating a profile only requires a name. Profile names support controlled renames. A rename keeps the UUID, texture bindings, and audit trail, then temporarily invalidates bound Yggdrasil tokens. Refresh or log in again from the launcher to receive the new name.
@@ -46,11 +46,11 @@ Textures have two workflows.
 The wardrobe workflow uploads textures to the user's own texture library first, then binds one texture to a profile. This works well for web management and for reusing textures across profiles owned by the same account.
 
 ```text
-GET    /api/v1/wardrobe/textures
-POST   /api/v1/wardrobe/textures/{skin|cape}
-DELETE /api/v1/wardrobe/textures/{texture_id}
-PUT    /api/v1/profiles/minecraft/{uuid}/textures/{skin|cape}
-DELETE /api/v1/profiles/minecraft/{uuid}/textures/{skin|cape}
+GET    /api/v1/me/wardrobe/textures
+POST   /api/v1/me/wardrobe/textures/{skin|cape}
+DELETE /api/v1/me/wardrobe/textures/{texture_id}
+PUT    /api/v1/me/minecraft-profiles/{uuid}/textures/{skin|cape}
+DELETE /api/v1/me/minecraft-profiles/{uuid}/textures/{skin|cape}
 ```
 
 The direct Yggdrasil workflow writes a texture directly to a target profile. Launchers and compatible tools usually use this route.
@@ -81,13 +81,12 @@ The hash is calculated from the processed PNG bytes. Re-uploading the same proce
 If administrators enable the public texture library, users can submit public wardrobe textures to it. Basic flow:
 
 1. Upload a texture to wardrobe.
-2. Change the texture visibility to public.
-3. Submit it to the public texture library.
-4. Wait for review, or publish immediately if the site does not require review.
+2. Submit it to the public texture library — submitting is itself the intent to publish; there is no step that first changes a texture "visibility" setting.
+3. Wait for review, or publish immediately if the site does not require review.
 
-The public texture library only shows published public textures. Other users can copy a public texture into their own wardrobe. The copied texture is a private wardrobe texture by default and is not automatically republished.
+The public texture library only shows published textures. Other users can copy a public texture into their own wardrobe. The copied texture is a private wardrobe texture by default and is not automatically republished.
 
-If a texture is rejected or unpublished by administrators, wardrobe shows the public library state and review/handling note. The texture file itself remains in the owner's wardrobe unless the user deletes it.
+If a texture is rejected or unpublished by administrators, wardrobe shows the public library state and review/handling note. The texture file itself remains in the owner's wardrobe unless the user deletes it. A withdrawn texture must be resubmitted and approved before it can be bound to a profile again.
 
 Signed-in users can report published public textures. Users cannot report their own textures, and cannot report unpublished, private, pending, or already removed textures. A user can only have one pending report for the same texture.
 

@@ -6,6 +6,7 @@ import type {
 } from "axios";
 import axios, { AxiosHeaders } from "axios";
 import { config } from "@/config/app";
+import { peerRefreshFailureKind } from "@/lib/crossTabRefresh";
 import { skipTokenRefreshApiPaths } from "@/router/routePaths";
 import type { ApiResponse, AsterErrorCode } from "@/types/api";
 import { CSRF_HEADER_NAME, getCsrfToken, hasCsrfCookieName } from "./csrf";
@@ -157,7 +158,10 @@ export function isTransientApiFailure(error: unknown) {
 	);
 }
 
-function isTokenAuthError(error: unknown) {
+/** The refresh the server definitively refused (`auth.token_invalid` or
+ * `auth.token_expired`): the shared session is dead, unlike a transient
+ * failure. Also drives the cross-tab refresh failure classification. */
+export function isTokenAuthError(error: unknown) {
 	return (
 		error instanceof ApiError &&
 		(error.code === "auth.token_invalid" || error.code === "auth.token_expired")
@@ -402,6 +406,28 @@ client.interceptors.response.use(
 				await refreshPromise;
 				return client(original);
 			} catch (refreshError) {
+				// A peer tab's refresh answers for this tab too: a peer the server
+				// definitively rejected ends the session here as well, while a peer
+				// that failed transiently (offline, rate limited, wait timed out)
+				// keeps the still-valid refresh cookie.
+				const peerFailure = peerRefreshFailureKind(refreshError);
+				if (peerFailure === "auth") {
+					const { useAuthStore } = await import("@/stores/authStore");
+					useAuthStore.getState().clear();
+					return Promise.reject(apiError ?? error);
+				}
+				if (peerFailure === "transient") {
+					// The peer's answer stands in for this tab's refresh, so the
+					// caller must not see its own definitive 401: reject a retryable
+					// transport error instead, which callers that keep the session
+					// for transport failures (the boot hydration) read as "the
+					// refresh cookie is still valid, try again".
+					return Promise.reject(
+						new ApiError("network_error", "Network error", {
+							retryable: true,
+						}),
+					);
+				}
 				const apiRefreshError = extractApiError(refreshError) ?? refreshError;
 				// Only a refresh the server rejected ends the session. A transient
 				// failure (offline, timeout, rate limited, temporarily unavailable)

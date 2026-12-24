@@ -16,6 +16,8 @@ workspace = true
 [features]
 default = []
 cli = ["sea-orm-migration/cli"]
+# The synthetic legacy fixtures (`adoption_fixture`) the application's upgrade tests import.
+test-support = []
 
 [dependencies]
 async-trait = { workspace = true }
@@ -37,6 +39,8 @@ aster_forge_runtime = { workspace = true, features = ["migrations"] }
 aster_forge_tasks = { workspace = true, features = ["migrations"] }
 aster_forge_utils = { workspace = true }
 aster_forge_validation = { workspace = true, features = ["name-key"] }
+# The infrastructure fixture stamps its rows with a caller-supplied instant.
+chrono = { workspace = true, default-features = false, features = ["clock"] }
 serde_json = { workspace = true }
 # The runtime only: backends come from `aster_forge_db_migration`, TLS from `aster_forge_db`.
 sea-orm-migration = { workspace = true, features = ["runtime-tokio"] }
@@ -48,7 +52,12 @@ tracing = { workspace = true }
 [dev-dependencies]
 # The released statements of `m20261201_000001` are checked on a mock connection.
 sea-orm = { workspace = true, features = ["mock"] }
+# The upgrade test's fixture accounts are made through Forge's own test seam
+# (`accounts::test_support`); the sessions-side mint helper is AsterForge#920.
+aster_forge_auth = { workspace = true, features = ["test-support"] }
 aster_forge_db_migration = { workspace = true, features = ["test-support"] }
+# The hand-moved clock keeps the upgrade tests deterministic.
+aster_forge_utils = { workspace = true, features = ["test-support"] }
 aster_forge_test = { workspace = true, features = ["mysql", "postgres"] }
 
 [lib]

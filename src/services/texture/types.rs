@@ -8,7 +8,6 @@ use aster_yggdrasil_model::types::{
     yggdrasil::MinecraftTextureLibraryStatus, yggdrasil::MinecraftTextureModel,
     yggdrasil::MinecraftTextureReportReason, yggdrasil::MinecraftTextureReportStatus,
     yggdrasil::MinecraftTextureSource, yggdrasil::MinecraftTextureType,
-    yggdrasil::MinecraftTextureVisibility,
 };
 
 /// Cursor of texture listings and searches: the last item of the previous
@@ -115,6 +114,25 @@ pub struct StoredWardrobeTexture {
     pub texture: minecraft_texture_repo::TextureAsset,
 }
 
+/// Which texture byte and preview URLs a metadata projection carries.
+///
+/// Both audiences carry site-scoped URLs: the panel must never load the
+/// launcher protocol pair under `/api/yggdrasil`. They differ in who judges
+/// the request: the public library pair goes through the public serving
+/// judgment (active binding or published round) on the hash-keyed image
+/// route, while the admin projection must render textures in every review
+/// state, so it carries the site-scoped authenticated pair judged by the
+/// admin capability instead of the public serving judgment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureImageUrlAudience {
+    /// The public texture library: site-scoped public image/preview URLs
+    /// (`/api/v1/texture-images/{hash}`, `/api/v1/pub/texture-previews/…`).
+    PublicLibrary,
+    /// The admin texture library: site-scoped authenticated URLs
+    /// (`/api/v1/admin/textures/{id}/image|preview`).
+    Admin,
+}
+
 /// Serialized metadata for the texture currently bound to a profile slot.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(all(debug_assertions, feature = "openapi"), derive(utoipa::ToSchema))]
@@ -141,8 +159,6 @@ pub struct MinecraftTextureMetadata {
     pub texture_type: MinecraftTextureType,
     /// Skin arm model (`default`/`slim`); irrelevant for capes.
     pub texture_model: MinecraftTextureModel,
-    /// Whether the asset is private to the owner or shared in the wardrobe.
-    pub visibility: MinecraftTextureVisibility,
     /// Image width in pixels.
     pub width: i32,
     /// Image height in pixels.
@@ -151,7 +167,8 @@ pub struct MinecraftTextureMetadata {
     pub file_size: i64,
     /// MIME type; always `image/png` for accepted uploads.
     pub mime_type: String,
-    /// Public URL the texture bytes can be fetched from.
+    /// Site-scoped public image URL for the texture bytes
+    /// (`/api/v1/texture-images/{hash}`); never a launcher protocol route.
     pub url: String,
     /// Rendered preview image URL, if a preview has been generated.
     pub preview_url: Option<String>,
@@ -186,8 +203,6 @@ pub struct MinecraftWardrobeTextureMetadata {
     pub texture_type: MinecraftTextureType,
     /// Skin arm model (`default`/`slim`); irrelevant for capes.
     pub texture_model: MinecraftTextureModel,
-    /// Whether the asset is private to the owner or publicly visible.
-    pub visibility: MinecraftTextureVisibility,
     /// Origin of the texture asset (`local` or `mojang`).
     pub texture_source: MinecraftTextureSource,
     /// Lifecycle state of the asset's submission to the public texture library.
@@ -214,7 +229,8 @@ pub struct MinecraftWardrobeTextureMetadata {
     pub file_size: i64,
     /// MIME type; always `image/png` for accepted uploads.
     pub mime_type: String,
-    /// Public URL the texture bytes can be fetched from.
+    /// Site-scoped authenticated image URL for the texture bytes
+    /// (`/api/v1/me/wardrobe/textures/{id}/image`).
     pub url: String,
     /// Rendered preview image URL, if a preview has been generated.
     pub preview_url: Option<String>,
@@ -260,8 +276,6 @@ pub struct PublicTextureLibraryTextureMetadata {
     pub texture_type: MinecraftTextureType,
     /// Skin arm model (`default`/`slim`); irrelevant for capes.
     pub texture_model: MinecraftTextureModel,
-    /// Whether the asset is private to the owner or publicly visible.
-    pub visibility: MinecraftTextureVisibility,
     /// Lifecycle state of the asset's submission to the public texture library.
     pub library_status: MinecraftTextureLibraryStatus,
     /// Latest review round for this texture; review decisions address this
@@ -288,7 +302,8 @@ pub struct PublicTextureLibraryTextureMetadata {
     pub file_size: i64,
     /// MIME type; always `image/png` for accepted uploads.
     pub mime_type: String,
-    /// Public URL the texture bytes can be fetched from.
+    /// Site-scoped public image URL for the texture bytes
+    /// (`/api/v1/texture-images/{hash}`); never a launcher protocol route.
     pub url: String,
     /// Rendered preview image URL, if a preview has been generated.
     pub preview_url: Option<String>,

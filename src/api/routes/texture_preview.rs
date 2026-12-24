@@ -3,11 +3,13 @@
 use actix_web::{HttpRequest, HttpResponse, web};
 
 use crate::api::cache::{conditional_response, weak_etag_for_sha256_hash};
+use crate::api::routes::texture_images::texture_preview_accepted;
 use crate::errors::Result;
 use crate::runtime::AppState;
 use crate::services::texture;
 
-/// Registers the public `/texture-previews` scope serving rendered preview PNGs by texture hash.
+/// Registers the public `/texture-previews` scope (under `/pub`) serving rendered
+/// preview PNGs by texture hash.
 ///
 /// No per-IP tier: previews are content-addressed images the library and wardrobe grids
 /// request in bulk (one page shows more of them than the `public` burst), browsers revalidate
@@ -22,7 +24,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 #[aster_forge_api_docs_macros::path(
     get,
-    path = "/api/v1/texture-previews/{hash}/{file_name}",
+    path = "/api/v1/pub/texture-previews/{hash}/{file_name}",
     tag = "texture-preview",
     operation_id = "texture_preview_by_hash",
     params(
@@ -59,8 +61,8 @@ pub async fn texture_preview_by_hash(
         }
         // AsterDrive thumbnail parity: the render runs in the worker process's
         // background task lane, so a cache miss asks the client to come back.
-        texture::TexturePreviewLookup::Accepted => Ok(HttpResponse::Accepted()
-            .insert_header(("Retry-After", "2"))
-            .finish()),
+        // The 202 + Retry-After answer is the shared `texture_preview_accepted`
+        // constructor, the same one the wardrobe and admin library routes use.
+        texture::TexturePreviewLookup::Accepted => Ok(texture_preview_accepted()),
     }
 }

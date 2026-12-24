@@ -314,6 +314,7 @@ pub async fn validate(
 /// even when the token is already unusable.
 pub async fn invalidate(
     state: web::Data<AppState>,
+    req: HttpRequest,
     body: web::Json<YggdrasilTokenReq>,
 ) -> HttpResponse {
     let body = body.into_inner();
@@ -334,7 +335,7 @@ pub async fn invalidate(
             error.message(),
         ));
     }
-    match session_flow::invalidate(state.get_ref(), body).await {
+    match session_flow::invalidate(state.get_ref(), body, &req).await {
         Ok(()) => {
             tracing::debug!("yggdrasil invalidate request completed");
             HttpResponse::NoContent().finish()
@@ -503,7 +504,7 @@ pub async fn has_joined(
 ) -> HttpResponse {
     let query = query.into_inner();
     tracing::debug!(
-        username = %query.username,
+        username_len = query.username.len(),
         server_id_hash = %aster_forge_crypto::sha256_hex(query.server_id.as_bytes()),
         has_ip = query.ip.is_some(),
         "received yggdrasil hasJoined request"
@@ -536,7 +537,9 @@ pub async fn has_joined(
         }
         Ok(None) => {
             tracing::debug!("yggdrasil hasJoined request did not match a join record");
-            HttpResponse::NoContent().finish()
+            // The protocol kind carries 204 No Content: the error mapping layer's NO_CONTENT
+            // branch answers the bare 204 the spec asks for.
+            yggdrasil_error_response(YggdrasilError::new(YggdrasilErrorKind::ProfileNotFound))
         }
         Err(error) => yggdrasil_error_response(error),
     }
@@ -571,7 +574,7 @@ pub async fn profile_by_uuid(
         unsigned = query.unsigned,
         "received yggdrasil profile by uuid request"
     );
-    if let Err(error) = crate::api::dto::validation::validate_unsigned_uuid(&uuid) {
+    if let Err(error) = aster_yggdrasil_protocol::validation::validate_unsigned_uuid(&uuid) {
         tracing::debug!(
             profile_uuid = %uuid,
             "yggdrasil profile by uuid path validation failed"
@@ -605,7 +608,9 @@ pub async fn profile_by_uuid(
         }
         Ok(None) => {
             tracing::debug!(profile_uuid = %uuid, "yggdrasil profile by uuid request not found");
-            HttpResponse::NoContent().finish()
+            // The protocol kind carries 204 No Content: the error mapping layer's NO_CONTENT
+            // branch answers the bare 204 the spec asks for.
+            yggdrasil_error_response(YggdrasilError::new(YggdrasilErrorKind::ProfileNotFound))
         }
         Err(error) => yggdrasil_error_response(error),
     }
@@ -621,9 +626,17 @@ fn yggdrasil_error_response(error: YggdrasilError) -> HttpResponse {
         return HttpResponse::NoContent().finish();
     }
     if code.is_server_error() {
-        tracing::error!(kind = ?error.kind(), "yggdrasil request failed");
+        tracing::error!(
+            kind = ?error.kind(),
+            error_message = %error.protocol_message(),
+            "yggdrasil request failed"
+        );
     } else {
-        tracing::warn!(kind = ?error.kind(), "yggdrasil request failed");
+        tracing::warn!(
+            kind = ?error.kind(),
+            error_message = %error.protocol_message(),
+            "yggdrasil request failed"
+        );
     }
     HttpResponse::build(code).json(YggdrasilErrorBody {
         error: error.protocol_error_name(),

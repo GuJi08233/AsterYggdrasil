@@ -32,7 +32,7 @@ pub(super) const LINUXDO_USERINFO_URL: &str = "https://connect.linux.do/api/user
 ///
 /// A configuration error naming the provider when its stored secret does not open (the master
 /// key is not the one it was sealed with): restore that key, or set the secret again. The
-/// [`stored_options`] error when its stored options are unreadable.
+/// `stored_options` error when its stored options are unreadable.
 pub fn driver_config(
     config: &Config,
     provider: &external_auth_provider::Model,
@@ -126,7 +126,7 @@ pub(super) fn stored_options(
 
 fn open_client_secret(keys: &SecretKeys, provider_id: i64, envelope: &str) -> Result<String> {
     keys.open(
-        SealedSecretSubject::ProviderClientSecret { provider_id },
+        &SealedSecretSubject::ProviderClientSecret { provider_id },
         envelope,
     )
     .map_err(|error| {

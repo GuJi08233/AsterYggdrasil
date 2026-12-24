@@ -33,7 +33,7 @@ use aster_forge_utils::time::ManualClock;
 use aster_yggdrasil_model::entities::minecraft_profile;
 use aster_yggdrasil_model::types::{
     audit::AuditAction, audit::AuditEntityType, user::UserRole, yggdrasil::MinecraftTextureModel,
-    yggdrasil::MinecraftTextureType, yggdrasil::MinecraftTextureVisibility,
+    yggdrasil::MinecraftTextureType,
 };
 use aster_yggdrasil_protocol::{YggdrasilAuthenticateReq, YggdrasilTokenReq};
 
@@ -151,7 +151,6 @@ async fn insert_texture(state: &AppState, user_id: i64, hash: &str) {
                 width: 64,
                 height: 64,
                 texture_model: MinecraftTextureModel::Default,
-                visibility: MinecraftTextureVisibility::Private,
             },
             now,
         )
@@ -195,7 +194,6 @@ async fn insert_texture_at(
                 width: 64,
                 height: 64,
                 texture_model: MinecraftTextureModel::Default,
-                visibility: MinecraftTextureVisibility::Private,
             },
             now,
         )
@@ -695,7 +693,8 @@ async fn overview_counts_only_live_sessions() {
 
     sign_in_launcher(&state, &user).await;
     let invalidated = sign_in_launcher(&state, &user).await;
-    session_flow::invalidate(&state, invalidated)
+    let request = actix_web::test::TestRequest::default().to_http_request();
+    session_flow::invalidate(&state, invalidated, &request)
         .await
         .expect("the second launcher session should be invalidated");
 

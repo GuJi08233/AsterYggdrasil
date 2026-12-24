@@ -12,6 +12,9 @@ use crate::api::dto::textures::{
 use crate::api::dto::validation::validate_request;
 use crate::api::error_code::AsterErrorCode;
 use crate::api::response::ApiResponse;
+use crate::api::routes::texture_images::{
+    serve_texture_image, serve_texture_preview, texture_preview_accepted,
+};
 use crate::errors::{AsterError, Result};
 use crate::runtime::AppState;
 use crate::services::texture::{AdminTextureLibraryListFilter, AdminTextureReportListFilter};
@@ -20,7 +23,7 @@ use aster_forge_api::{LimitQuery, parse_datetime_id_cursor, parse_sort_order_nam
 use aster_yggdrasil_model::types::{
     yggdrasil::MinecraftTextureLibraryStatus, yggdrasil::MinecraftTextureReportReason,
     yggdrasil::MinecraftTextureReportStatus, yggdrasil::MinecraftTextureType,
-    yggdrasil::MinecraftTextureVisibility, yggdrasil::TextureTagSearchMethod,
+    yggdrasil::TextureTagSearchMethod,
 };
 
 #[cfg(all(debug_assertions, feature = "openapi"))]
@@ -44,8 +47,6 @@ pub struct AdminTextureLibraryTextureQuery {
     pub keyword: Option<String>,
     /// Restrict results to one texture type (e.g. skin, cape).
     pub texture_type: Option<MinecraftTextureType>,
-    /// Restrict results to one texture visibility.
-    pub visibility: Option<MinecraftTextureVisibility>,
     /// Restrict results to one library review status.
     pub library_status: Option<MinecraftTextureLibraryStatus>,
     /// Restrict results to published or unpublished textures.
@@ -288,7 +289,7 @@ pub async fn reject_texture_library_report(
     ),
     security(("bearer" = [])),
 )]
-/// Lists library textures for moderation with type/visibility/status/published
+/// Lists library textures for moderation with type/status/published
 /// tag, keyword filters and text search `q` (relevance-ranked), using keyset
 /// cursor pagination.
 pub async fn list_texture_library_textures(
@@ -318,7 +319,6 @@ pub async fn list_texture_library_textures(
         .map(str::to_owned);
     let filter = AdminTextureLibraryListFilter {
         texture_type: query.texture_type,
-        visibility: query.visibility,
         library_status: query.library_status,
         published: query.published,
         tag_ids: query.tag_ids.clone(),
@@ -466,7 +466,8 @@ pub async fn reject_texture_library_texture(
     security(("bearer" = [])),
 )]
 /// Withdraws an already published library texture from public availability
-/// with a review note, recording the action in the audit log.
+/// with a review note, releasing every profile binding of the texture and
+/// recording the action with the released count in the audit log.
 pub async fn unpublish_texture_library_texture(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -477,22 +478,15 @@ pub async fn unpublish_texture_library_texture(
     let reviewer = local::current_user(state.get_ref(), &req)
         .await?
         .into_user();
-    let texture = texture::unpublish_texture_library_texture(
+    let unpublished = texture::unpublish_texture_library_texture(
         state.get_ref(),
         reviewer.id(),
         path.into_inner(),
         body.review_note.clone(),
     )
     .await?;
-    log_texture_library_review_audit(
-        state.get_ref(),
-        &req,
-        reviewer.id(),
-        audit::AuditAction::MinecraftTextureLibraryUnpublish,
-        &texture,
-    )
-    .await;
-    Ok(HttpResponse::Ok().json(ApiResponse::ok(texture)))
+    log_texture_library_unpublish_audit(state.get_ref(), &req, reviewer.id(), &unpublished).await;
+    Ok(HttpResponse::Ok().json(ApiResponse::ok(unpublished.texture)))
 }
 
 #[aster_forge_api_docs_macros::path(
@@ -559,6 +553,40 @@ async fn log_texture_library_review_audit(
                 library_status: Some(texture.library_status),
                 review_note: texture.library_review_note.as_deref(),
             })
+        },
+    )
+    .await;
+}
+
+async fn log_texture_library_unpublish_audit(
+    state: &AppState,
+    req: &HttpRequest,
+    reviewer_user_id: i64,
+    unpublished: &texture::UnpublishedTextureLibraryTexture,
+) {
+    let texture = &unpublished.texture;
+    let ctx = audit::AuditContext::from_request(req, reviewer_user_id);
+    audit::log_with_details(
+        state,
+        &ctx,
+        audit::AuditAction::MinecraftTextureLibraryUnpublish,
+        audit::AuditEntityType::MinecraftTexture,
+        Some(texture.id),
+        Some(&texture.name),
+        || {
+            audit::details(serde_json::json!({
+                "profile_uuid": "",
+                "profile_name": "",
+                "texture_type": texture.texture_type,
+                "texture_hash": texture.hash,
+                "texture_model": texture.texture_model,
+                "width": texture.width,
+                "height": texture.height,
+                "file_size": texture.file_size,
+                "library_status": texture.library_status,
+                "review_note": texture.library_review_note,
+                "released_profile_binding_count": unpublished.released_profile_binding_count,
+            }))
         },
     )
     .await;
@@ -767,4 +795,65 @@ pub async fn delete_texture_library_tag(
 ) -> Result<HttpResponse> {
     texture::delete_texture_library_tag(state.get_ref(), path.into_inner()).await?;
     Ok(HttpResponse::NoContent().finish())
+}
+
+#[aster_forge_api_docs_macros::path(
+    get,
+    path = "/api/v1/admin/textures/{texture_id}/image",
+    tag = "admin",
+    operation_id = "admin_get_texture_image",
+    params(("texture_id" = i64, Path, description = "Texture library texture ID")),
+    responses(
+        (status = 200, description = "Texture PNG bytes", content_type = "image/png"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "Texture not found"),
+    ),
+    security(("bearer" = [])),
+)]
+/// Serves the full PNG bytes of one texture library texture for moderation,
+/// whatever its review state: reviewers must see PendingReview, Rejected, and
+/// Withdrawn content exactly as they must see Published content. The admin
+/// panel's site-scoped image endpoint; responses are private and never
+/// shared-cacheable.
+pub async fn get_admin_texture_image(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: web::Path<i64>,
+) -> Result<HttpResponse> {
+    let texture_id = path.into_inner();
+    tracing::debug!(texture_id, "admin loading texture image");
+    let image = texture::admin_texture_image(state.get_ref(), texture_id).await?;
+    serve_texture_image(&req, image)
+}
+
+#[aster_forge_api_docs_macros::path(
+    get,
+    path = "/api/v1/admin/textures/{texture_id}/preview",
+    tag = "admin",
+    operation_id = "admin_get_texture_preview",
+    params(("texture_id" = i64, Path, description = "Texture library texture ID")),
+    responses(
+        (status = 200, description = "Cached texture preview PNG bytes", content_type = "image/png"),
+        (status = 202, description = "Preview generation is queued or running; retry after the indicated delay"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "Texture not found, or the texture has no preview (capes)"),
+    ),
+    security(("bearer" = [])),
+)]
+/// Serves the rendered preview PNG of one texture library texture for
+/// moderation, whatever its review state. Answers 202 with `Retry-After`
+/// while the preview render is still queued or running.
+pub async fn get_admin_texture_preview(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: web::Path<i64>,
+) -> Result<HttpResponse> {
+    let texture_id = path.into_inner();
+    tracing::debug!(texture_id, "admin loading texture preview");
+    match texture::admin_texture_preview(state.get_ref(), texture_id).await? {
+        texture::TexturePreviewLookup::Ready(preview) => serve_texture_preview(&req, preview),
+        texture::TexturePreviewLookup::Accepted => Ok(texture_preview_accepted()),
+    }
 }

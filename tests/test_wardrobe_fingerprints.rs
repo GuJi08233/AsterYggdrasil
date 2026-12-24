@@ -7,6 +7,7 @@
 
 mod common;
 
+use aster_forge_api::NullablePatch;
 use aster_yggdrasil::api::error_code::AsterErrorCode;
 use aster_yggdrasil::db::repository::{
     account_profile_repo, minecraft_texture_repo, texture_blob_repo, wardrobe_item_repo,
@@ -15,9 +16,7 @@ use aster_yggdrasil::errors::AsterError;
 use aster_yggdrasil::runtime::AppState;
 use aster_yggdrasil::services::texture;
 use aster_yggdrasil_model::types::user::UserRole;
-use aster_yggdrasil_model::types::yggdrasil::{
-    MinecraftTextureModel, MinecraftTextureType, MinecraftTextureVisibility,
-};
+use aster_yggdrasil_model::types::yggdrasil::{MinecraftTextureModel, MinecraftTextureType};
 use common::row_locks::{DEADLINE, extra_connection, until_waiting};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
 use tokio::sync::oneshot;
@@ -90,7 +89,6 @@ async fn asset(
                 width: 64,
                 height: 64,
                 texture_model: model,
-                visibility: MinecraftTextureVisibility::Private,
             },
             now,
         )
@@ -240,9 +238,8 @@ async fn model_change_onto_an_existing_fingerprint_is_rejected() {
         &state,
         user_id,
         slim.id,
-        None,
+        NullablePatch::Absent,
         Some(MinecraftTextureModel::Default),
-        None,
     )
     .await
     .unwrap_err();
@@ -268,9 +265,8 @@ async fn model_change_onto_an_existing_fingerprint_is_rejected() {
         &state,
         user_id,
         slim.id,
-        None,
+        NullablePatch::Absent,
         Some(MinecraftTextureModel::Slim),
-        None,
     )
     .await
     .unwrap();
@@ -291,9 +287,8 @@ async fn model_change_moves_the_entry_fingerprint() {
         &state,
         user_id,
         texture.id,
-        None,
+        NullablePatch::Absent,
         Some(MinecraftTextureModel::Slim),
-        None,
     )
     .await
     .unwrap();
@@ -421,9 +416,8 @@ async fn a_model_change_waits_for_a_concurrent_collection_on_the_owner_lock() {
                 &state,
                 user_id,
                 moved_id,
-                None,
+                NullablePatch::Absent,
                 Some(MinecraftTextureModel::Slim),
-                None,
             )
             .await
         }

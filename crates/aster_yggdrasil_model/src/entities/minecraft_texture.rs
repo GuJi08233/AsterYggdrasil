@@ -3,7 +3,7 @@
 use crate::entities::texture_blob;
 use crate::types::{
     yggdrasil::MinecraftTextureModel, yggdrasil::MinecraftTextureSource,
-    yggdrasil::MinecraftTextureType, yggdrasil::MinecraftTextureVisibility,
+    yggdrasil::MinecraftTextureType,
 };
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,6 @@ pub struct Model {
     pub height: i32,
     /// Arm model this skin is drawn with (`default` wide or `slim`).
     pub texture_model: MinecraftTextureModel,
-    /// Owner-selected listing mode (`private` or `public`).
-    pub visibility: MinecraftTextureVisibility,
     /// When the texture was uploaded.
     #[cfg_attr(all(debug_assertions, feature = "openapi"), schema(value_type = String))]
     pub created_at: DateTimeUtc,

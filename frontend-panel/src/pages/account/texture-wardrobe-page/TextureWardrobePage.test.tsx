@@ -107,7 +107,6 @@ function texture(
 		texture_source: "local",
 		updated_at: "2026-01-01T00:00:00Z",
 		url: "/textures/skin.png",
-		visibility: "private",
 		width: 64,
 		...overrides,
 	};
@@ -241,7 +240,6 @@ describe("TextureWardrobePage", () => {
 				display_name: "Edited Skin",
 				id: 7,
 				name: "Edited Skin",
-				visibility: "public",
 			}),
 		);
 		yggdrasilServiceMock.replaceWardrobeTextureTags.mockResolvedValue(
@@ -250,21 +248,18 @@ describe("TextureWardrobePage", () => {
 				id: 7,
 				name: "Edited Skin",
 				tags: [textureTags()[0]],
-				visibility: "public",
 			}),
 		);
 		yggdrasilServiceMock.submitTextureLibraryReview.mockResolvedValue(
 			texture({
 				id: 7,
 				library_status: "pending_review",
-				visibility: "public",
 			}),
 		);
 		yggdrasilServiceMock.withdrawTextureLibrarySubmission.mockResolvedValue(
 			texture({
 				id: 7,
 				library_status: "private",
-				visibility: "public",
 			}),
 		);
 	});
@@ -288,11 +283,6 @@ describe("TextureWardrobePage", () => {
 		expect(screen.getByTestId("minecraft-preview")).toHaveTextContent(
 			"wardrobe.previewTitle",
 		);
-		const privateVisibilityBadges = screen.getAllByText(
-			"wardrobe.visibility.private",
-		);
-		expect(privateVisibilityBadges.length).toBeGreaterThan(0);
-		expect(privateVisibilityBadges[0]).toHaveClass("bg-muted/70");
 		const previewImage = document.querySelector(
 			'img[src="/textures/skin.png"]',
 		);
@@ -621,11 +611,6 @@ describe("TextureWardrobePage", () => {
 		expect(yggdrasilServiceMock.uploadWardrobeTexture).not.toHaveBeenCalled();
 
 		const validFile = pngFile();
-		fireEvent.click(
-			within(dialog).getByRole("radio", {
-				name: "wardrobe.visibility.public",
-			}),
-		);
 		fireEvent.change(within(dialog).getByLabelText("profiles.file"), {
 			target: { files: [validFile] },
 		});
@@ -640,7 +625,6 @@ describe("TextureWardrobePage", () => {
 				model: "default",
 				name: "",
 				textureType: "skin",
-				visibility: "public",
 			});
 		});
 	});
@@ -710,14 +694,13 @@ describe("TextureWardrobePage", () => {
 		});
 	});
 
-	it("edits wardrobe texture name, visibility, and skin model through the metadata dialog", async () => {
+	it("edits wardrobe texture name and skin model through the metadata dialog", async () => {
 		yggdrasilServiceMock.updateWardrobeTexture.mockResolvedValueOnce(
 			texture({
 				display_name: "Edited Skin",
 				id: 7,
 				name: "Edited Skin",
 				texture_model: "slim",
-				visibility: "public",
 			}),
 		);
 		await renderPage();
@@ -726,17 +709,9 @@ describe("TextureWardrobePage", () => {
 			screen.getByRole("button", { name: "wardrobe.propertiesAction" }),
 		);
 		const dialog = topDialog();
-		expect(
-			within(dialog).getByRole("radio", {
-				name: "wardrobe.visibility.private",
-			}),
-		).toBeChecked();
 		fireEvent.change(within(dialog).getByLabelText("wardrobe.textureName"), {
 			target: { value: "Edited Skin" },
 		});
-		fireEvent.click(
-			within(dialog).getByRole("radio", { name: "wardrobe.visibility.public" }),
-		);
 		fireEvent.click(
 			within(dialog).getByRole("radio", { name: "profiles.slimModel" }),
 		);
@@ -756,7 +731,6 @@ describe("TextureWardrobePage", () => {
 				{
 					display_name: "Edited Skin",
 					texture_model: "slim",
-					visibility: "public",
 				},
 			);
 		});
@@ -770,9 +744,6 @@ describe("TextureWardrobePage", () => {
 		await waitFor(() => {
 			expect(screen.getAllByText("Edited Skin").length).toBeGreaterThan(0);
 		});
-		expect(screen.getAllByText("wardrobe.visibility.public")[0]).toHaveClass(
-			"bg-emerald-500/10",
-		);
 	});
 
 	it("clears blank edited texture names so the backend fallback is used", async () => {
@@ -781,7 +752,6 @@ describe("TextureWardrobePage", () => {
 				texture({
 					display_name: "Custom Skin",
 					name: "Custom Skin",
-					visibility: "public",
 				}),
 			]),
 		);
@@ -804,7 +774,6 @@ describe("TextureWardrobePage", () => {
 				{
 					display_name: null,
 					texture_model: "default",
-					visibility: "public",
 				},
 			);
 		});
@@ -894,7 +863,6 @@ describe("TextureWardrobePage", () => {
 			wardrobePage([
 				texture({
 					library_status: "private",
-					visibility: "public",
 				}),
 			]),
 		);
@@ -926,7 +894,6 @@ describe("TextureWardrobePage", () => {
 			wardrobePage([
 				texture({
 					library_status: "pending_review",
-					visibility: "public",
 				}),
 			]),
 		);

@@ -14,6 +14,12 @@
 
 pub use sea_orm_migration::prelude::*;
 
+/// Synthetic legacy-shape rows of the pre-adoption schema, for upgrade fixtures (this
+/// crate's adoption tests under `cfg(test)`, and the application's upgrade tests behind the
+/// `test-support` feature).
+#[cfg(any(test, feature = "test-support"))]
+pub mod adoption_fixture;
+
 #[cfg(test)]
 mod account_adoption_tests;
 mod coordination;
@@ -71,6 +77,8 @@ mod m20261211_000008_drop_external_auth_operator_scope;
 mod m20261212_000001_mail_only_switches;
 mod m20261212_000002_stage_sealed_settings;
 mod m20261212_000003_player_name_keys;
+mod m20261220_000001_seal_client_tokens;
+mod m20261220_000002_remove_texture_visibility;
 mod player_names;
 pub mod secrets;
 #[cfg(test)]
@@ -141,6 +149,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261212_000001_mail_only_switches::Migration),
             Box::new(m20261212_000002_stage_sealed_settings::Migration),
             Box::new(m20261212_000003_player_name_keys::Migration),
+            Box::new(m20261220_000001_seal_client_tokens::Migration),
+            Box::new(m20261220_000002_remove_texture_visibility::Migration),
         ]
     }
 }

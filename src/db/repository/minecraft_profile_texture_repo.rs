@@ -4,7 +4,7 @@ use crate::db::repository::minecraft_texture_repo::{self, TextureAsset};
 use crate::errors::{AsterError, MapAsterErr, Result};
 use aster_yggdrasil_model::entities::{
     minecraft_profile_texture::{self, Entity as MinecraftProfileTexture},
-    minecraft_texture::Entity as MinecraftTexture,
+    minecraft_texture::{self, Entity as MinecraftTexture},
     texture_blob,
 };
 use aster_yggdrasil_model::types::yggdrasil::MinecraftTextureType;
@@ -183,6 +183,33 @@ pub async fn list_by_hash<C: ConnectionTrait>(db: &C, hash: &str) -> Result<Vec<
     .await
 }
 
+/// Whether any profile currently binds a texture backed by an active blob
+/// generation of `hash`: the protocol-consumption grant of the Yggdrasil byte
+/// route's serving judgment (see
+/// [`crate::services::texture::serving_texture_blob_by_hash`]). Bindings are
+/// judged on the binding alone (publicness is the library round), because protocol uploads
+/// default to `Private` and launchers constantly load Private-bound skins.
+/// One indexed statement so a per-request judgment stays cheap.
+pub async fn hash_has_active_binding<C: ConnectionTrait>(db: &C, hash: &str) -> Result<bool> {
+    MinecraftProfileTexture::find()
+        .filter(
+            minecraft_profile_texture::Column::TextureId.in_subquery(
+                sea_orm::sea_query::Query::select()
+                    .column(minecraft_texture::Column::Id)
+                    .from(minecraft_texture::Entity)
+                    .and_where(
+                        minecraft_texture::Column::BlobId
+                            .in_subquery(minecraft_texture_repo::active_blob_ids_for_hash(hash)),
+                    )
+                    .to_owned(),
+            ),
+        )
+        .one(db)
+        .await
+        .map_aster_err(AsterError::database_operation)
+        .map(|binding| binding.is_some())
+}
+
 /// Counts how many profiles currently bind the given texture.
 pub async fn count_by_texture_id<C: ConnectionTrait>(db: &C, texture_id: i64) -> Result<u64> {
     MinecraftProfileTexture::find()
@@ -310,7 +337,7 @@ mod tests {
     use crate::errors::AsterError;
     use aster_yggdrasil_model::types::{
         user::UserRole,
-        yggdrasil::{MinecraftTextureModel, MinecraftTextureType, MinecraftTextureVisibility},
+        yggdrasil::{MinecraftTextureModel, MinecraftTextureType},
     };
 
     struct Fixture {
@@ -383,7 +410,6 @@ mod tests {
                         width: 64,
                         height: 64,
                         texture_model: MinecraftTextureModel::Default,
-                        visibility: MinecraftTextureVisibility::Private,
                     },
                     now,
                 )

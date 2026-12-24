@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import {
+	type CrossTabSessionFacts,
+	runWithCrossTabRefreshLock,
+} from "@/lib/crossTabRefresh";
+import {
 	firstAdminPathForScopes,
 	LEGACY_OPERATOR_SCOPE_IDS,
 	OPERATOR_SCOPES,
@@ -11,13 +15,14 @@ import {
 	writeJsonStorageItem,
 	writeStorageItem,
 } from "@/lib/storage";
-import { authService } from "@/services/authService";
+import { authService, invalidateMeCache } from "@/services/authService";
 import { externalAuthService } from "@/services/externalAuthService";
 import {
 	type ApiClientErrorCode,
 	ApiError,
 	formatUnknownError,
 	isApiConnectionError,
+	isTokenAuthError,
 	isTransientApiFailure,
 } from "@/services/http";
 import type {
@@ -327,6 +332,30 @@ function persistSession(response: TokenResponse): number | null {
 	return expiresAt;
 }
 
+/**
+ * Applies a winning tab's session facts to this tab's persisted session state
+ * (the adopt path of `refresh`), with the same persistence rules as
+ * `persistSession`. Only facts the success event actually carries are
+ * written: an event from a tab predating a member must not clear this tab's
+ * own stored value. Returns the adopted expiry, or `undefined` when the event
+ * carried none (the caller keeps its own stored expiry). The expiry is the
+ * winner's absolute moment, applied as broadcast — not re-derived here, so
+ * the handover delay cannot extend it.
+ */
+function persistPeerSessionFacts(
+	facts: CrossTabSessionFacts,
+): number | undefined {
+	let expiresAt: number | undefined;
+	if (facts.expiresAt !== undefined) {
+		expiresAt = facts.expiresAt;
+		persistExpiresAt(expiresAt);
+	}
+	if (facts.accessReviewRequired !== undefined) {
+		persistAccessReview(facts.accessReviewRequired);
+	}
+	return expiresAt;
+}
+
 function clearPersistedAuth() {
 	clearLegacyTokenStorage();
 	persistUser(null);
@@ -450,6 +479,45 @@ let sessionGeneration = 0;
 
 function delay(ms: number) {
 	return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Re-reads `/auth/me` after a refresh (local or an adopted peer's) and
+ * commits the identity the rotated cookie belongs to. This is the one
+ * post-rotation identity sync; it runs OUTSIDE the cross-tab refresh lock,
+ * because a 401 token error on this read re-enters the refresh chain through
+ * the http interceptor, and reading under the origin-wide lock would let the
+ * tab deadlock itself. A transient failure re-checks in the background; a
+ * definitive one ends the session through the caller.
+ */
+async function syncIdentityAfterRefresh(
+	set: (state: Partial<AuthState>) => void,
+	get: () => AuthState,
+	expiresAt: number | null,
+): Promise<void> {
+	let user: AuthUserInfo;
+	try {
+		user = await authService.me();
+	} catch (error) {
+		// The session may be valid but its owner is unknown: drop the old
+		// identity and hold the guards in the checking state instead of
+		// showing it.
+		persistUser(null);
+		set({
+			...authStateFromUser(null),
+			checking: true,
+			error: formatUnknownError(error),
+			errorCode: apiErrorCode(error),
+			expiresAt,
+			isAuthStale: true,
+			bootOffline: false,
+		});
+		if (isTransientApiFailure(error)) {
+			void recheckIdentityAfterRefresh(set, get, expiresAt, sessionGeneration);
+		}
+		throw error;
+	}
+	setAuthenticatedState(set, user, expiresAt);
 }
 
 /**
@@ -707,42 +775,60 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 		syncAdminUser(set, get, user);
 	},
 	async refresh() {
-		sessionGeneration += 1;
-		const response = await authService.refresh();
-		const expiresAt = persistSession(response);
-		// Another tab may have re-authenticated as a different account and
-		// replaced the shared refresh cookie, so the cached profile cannot be
-		// trusted across a refresh: always re-read the identity the new cookie
-		// actually belongs to.
-		let user: AuthUserInfo;
-		try {
-			user = await authService.me();
-		} catch (error) {
-			// The session is valid but its owner is unknown: drop the old
-			// identity and hold the guards in the checking state instead of
-			// showing it. A transient failure re-checks in the background; a
-			// definitive one ends the session through the caller.
-			persistUser(null);
-			set({
-				...authStateFromUser(null),
-				checking: true,
-				error: formatUnknownError(error),
-				errorCode: apiErrorCode(error),
-				expiresAt,
-				isAuthStale: true,
-				bootOffline: false,
-			});
-			if (isTransientApiFailure(error)) {
-				void recheckIdentityAfterRefresh(
-					set,
-					get,
-					expiresAt,
-					sessionGeneration,
-				);
-			}
-			throw error;
+		// Front-end first line: at most one tab refreshes the shared cookie at a
+		// time, and a losing tab adopts the winner's result instead of issuing a
+		// second refresh. The backend same-client stale-refresh grace window
+		// (Forge REFRESH_REUSE_GRACE, 10s) stays the backstop for the races a
+		// best-effort browser lock cannot rule out (a tab suspended past its
+		// lease, a crashed waiter taking over an expired one).
+		//
+		// The lock covers only the token rotation: `/auth/refresh` never re-enters
+		// the interceptor's refresh retry (it is in the skip list), while the
+		// identity read below can, so it must run outside the lock.
+		let expiresAt: number | null = null;
+		const outcome = await runWithCrossTabRefreshLock(
+			async () => {
+				sessionGeneration += 1;
+				const response = await authService.refresh();
+				expiresAt = persistSession(response);
+				// The winner's session facts ride with its success event, so the
+				// tabs adopting its result do not keep their own pre-rotation
+				// expiry and access-review state. The expiry goes out as the
+				// absolute moment persistSession computed, so an adopting tab
+				// does not re-derive it from its own (later) now.
+				return {
+					expiresAt: expiresAt ?? undefined,
+					accessReviewRequired: response.status === "access_review_required",
+				};
+			},
+			{
+				// A refresh the server definitively rejected ends the shared session
+				// in every waiting tab; a transient failure (offline, rate limited)
+				// must not.
+				classifyError: (error) =>
+					isTokenAuthError(error) ? "auth" : "transient",
+			},
+		);
+		if (outcome.refreshedLocally) {
+			await syncIdentityAfterRefresh(set, get, expiresAt);
+			return;
 		}
-		setAuthenticatedState(set, user, expiresAt);
+		// Another tab refreshed the shared cookie: adopt its result by re-reading
+		// the identity the rotated cookie belongs to instead of refreshing again.
+		// The cached profile and its in-flight read belong to the pre-rotation
+		// cookie, so the adopt read must go to the server.
+		sessionGeneration += 1;
+		invalidateMeCache();
+		// The winner's facts carry the rotated expiry and access-review state;
+		// an older tab's event without them leaves this tab's stored values.
+		const adoptedExpiresAt = outcome.peerSession
+			? persistPeerSessionFacts(outcome.peerSession)
+			: undefined;
+		await syncIdentityAfterRefresh(
+			set,
+			get,
+			adoptedExpiresAt ?? get().expiresAt ?? readStoredExpiresAt(),
+		);
 	},
 	async logout() {
 		try {

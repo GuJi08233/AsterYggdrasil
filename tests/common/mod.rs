@@ -19,7 +19,9 @@ use aster_yggdrasil::config::Config;
 use aster_yggdrasil::config::definitions::CONFIG_REGISTRY;
 use aster_yggdrasil::runtime::AppState;
 use clock::system_clock;
-use state::{build_state, migrated_database, open_database, test_config};
+use state::{
+    build_state, build_state_without_flow_worker, migrated_database, open_database, test_config,
+};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -55,6 +57,23 @@ pub async fn setup_with_mailbox() -> (AppState, MemoryMailSender) {
         migrated_database(&database_url, system_clock()).await,
         test_config(&database_url),
         mailbox.sender(),
+        std::sync::Arc::new(aster_forge_utils::time::SystemClock),
+    )
+    .await;
+    (state, mailbox)
+}
+
+/// [`setup_with_mailbox`], with the account flows' worker ended again: a flow that queues a
+/// mail (an activation link, a reset link) has it refused, as in a process whose worker
+/// stopped. Mail never goes out of this state.
+pub async fn setup_without_flow_worker() -> (AppState, MemoryMailSender) {
+    let database_url = database::resolve_test_database_url().await;
+    let mailbox = MemoryMailSender::default();
+    let state = build_state_without_flow_worker(
+        migrated_database(&database_url, system_clock()).await,
+        test_config(&database_url),
+        mailbox.sender(),
+        std::sync::Arc::new(aster_forge_utils::time::SystemClock),
     )
     .await;
     (state, mailbox)
@@ -70,8 +89,26 @@ pub async fn setup_with_config(edit: impl FnOnce(&mut Config)) -> AppState {
         migrated_database(&database_url, system_clock()).await,
         config,
         MemoryMailSender::default().sender(),
+        std::sync::Arc::new(aster_forge_utils::time::SystemClock),
     )
     .await
+}
+
+/// [`setup`] over a [`ManualClock`](aster_forge_utils::time::ManualClock) the
+/// test moves: the state's stores, the challenge expiries and the GCRA
+/// limiter's budget refills all read the returned clock, so time-driven
+/// semantics run deterministically instead of on sleeps.
+pub async fn setup_with_manual_clock() -> (AppState, aster_forge_utils::time::ManualClock) {
+    let (clock, manual) = clock::manual_clock();
+    let database_url = database::resolve_test_database_url().await;
+    let state = build_state(
+        migrated_database(&database_url, clock).await,
+        test_config(&database_url),
+        MemoryMailSender::default().sender(),
+        std::sync::Arc::new(manual.clone()),
+    )
+    .await;
+    (state, manual)
 }
 
 /// Like [`setup`], but with storage and temp roots isolated to a fresh temp
@@ -113,6 +150,7 @@ pub async fn setup_with_database_url(database_url: &str) -> AppState {
         migrated_database(database_url, system_clock()).await,
         test_config(database_url),
         MemoryMailSender::default().sender(),
+        std::sync::Arc::new(aster_forge_utils::time::SystemClock),
     )
     .await
 }
@@ -125,6 +163,7 @@ pub async fn connect_peer_instance(database_url: &str) -> AppState {
         open_database(database_url, system_clock()).await,
         test_config(database_url),
         MemoryMailSender::default().sender(),
+        std::sync::Arc::new(aster_forge_utils::time::SystemClock),
     )
     .await
 }
@@ -158,11 +197,15 @@ pub async fn setup_with_clock(
     mail_sender: Arc<dyn aster_forge_mail::MailSender>,
 ) -> AppState {
     let database_url = database::resolve_test_database_url().await;
-    let clock = aster_forge_db::clock::Clock::new(Arc::new(clock.clone()));
+    // Startup's shape: one time source behind both the stores' clock and the
+    // GCRA limiter, so budget refills move with the clock the test sets.
+    let time_source: Arc<dyn aster_forge_utils::time::TimeSource> = Arc::new(clock.clone());
+    let clock = aster_forge_db::clock::Clock::new(Arc::clone(&time_source));
     build_state(
         migrated_database(&database_url, clock).await,
         test_config(&database_url),
         mail_sender,
+        time_source,
     )
     .await
 }
@@ -418,7 +461,6 @@ macro_rules! create_test_app {
         test::init_service(
             aster_yggdrasil::api::http::product_app(trusted_proxies)
                 .app_data(web::PayloadConfig::new(10 * 1024 * 1024))
-                .app_data(web::JsonConfig::default().limit(1024 * 1024))
                 .app_data(web::Data::new(metrics))
                 .app_data(web::Data::new(state))
                 .service(
@@ -621,14 +663,19 @@ pub async fn run_due_tasks(state: &AppState) -> usize {
         .expect("the due tasks should run")
 }
 
-/// The builtin Steve skin's hash: a preview of it renders without an upload under the default
-/// model, and fails for good under the slim model, a variant that does not exist.
+/// The builtin Steve skin's hash: a preview of it renders without an upload.
 pub const STEVE_HASH: &str = "082fdbe1403d09fcf030464bf754439ee79e9287bb15efbe2f54d02f60108133";
 
-/// Queues a preview of the builtin Steve skin under `model` for the render variant `variant`,
-/// named `display_name`, and returns the task's id.
+/// A hash that resolves to nothing: its preview fails for good (a record-not-found render never
+/// retries), which is how the task tests obtain a terminally failed task.
+pub const MISSING_TEXTURE_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Queues a preview of `texture_hash` under `model` for the render variant `variant`, named
+/// `display_name`, and returns the task's id.
 pub async fn queue_preview_task(
     state: &AppState,
+    texture_hash: &str,
     model: aster_yggdrasil::types::yggdrasil::MinecraftTextureModel,
     variant: &str,
     display_name: &str,
@@ -638,11 +685,11 @@ pub async fn queue_preview_task(
     let task = aster_forge_tasks::NewTask::<TexturePreview>::new(
         display_name,
         TexturePreviewGenerateTaskPayload {
-            texture_hash: STEVE_HASH.to_owned(),
+            texture_hash: texture_hash.to_owned(),
             texture_model: model,
         },
     )
-    .target(format!("{STEVE_HASH}/{variant}"));
+    .target(format!("{texture_hash}/{variant}"));
     state
         .task_queue()
         .ensure(task)
@@ -669,7 +716,8 @@ pub async fn set_task_column(state: &AppState, id: i64, assignment: &str) {
 pub async fn failed_retryable_task(state: &AppState, display_name: &str, attempts: u32) -> i64 {
     let id = queue_preview_task(
         state,
-        aster_yggdrasil::types::yggdrasil::MinecraftTextureModel::Slim,
+        MISSING_TEXTURE_HASH,
+        aster_yggdrasil::types::yggdrasil::MinecraftTextureModel::Default,
         display_name,
         display_name,
     )

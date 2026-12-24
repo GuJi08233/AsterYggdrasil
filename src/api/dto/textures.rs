@@ -9,7 +9,6 @@ use aster_forge_api::NullablePatch;
 
 use aster_yggdrasil_model::types::{
     yggdrasil::MinecraftTextureModel, yggdrasil::MinecraftTextureReportReason,
-    yggdrasil::MinecraftTextureVisibility,
 };
 
 /// Request body binding an existing wardrobe texture to a profile texture
@@ -28,19 +27,14 @@ pub struct BindMinecraftTextureReq {
 #[cfg_attr(all(debug_assertions, feature = "openapi"), derive(ToSchema))]
 pub struct UpdateWardrobeTextureReq {
     /// New display name, `null` to clear, or omit to keep.
-    #[serde(
-        default,
-        deserialize_with = "aster_forge_api::deserialize_nullable_patch_option"
-    )]
+    #[serde(default)]
     #[cfg_attr(
         all(debug_assertions, feature = "openapi"),
         schema(value_type = Option<String>)
     )]
-    pub display_name: Option<NullablePatch<String>>,
+    pub display_name: NullablePatch<String>,
     /// Player model the texture targets (default or slim); omit to keep.
     pub texture_model: Option<MinecraftTextureModel>,
-    /// New visibility; omit to keep.
-    pub visibility: Option<MinecraftTextureVisibility>,
 }
 
 /// Request body for copying a published texture-library texture into the
@@ -50,15 +44,12 @@ pub struct UpdateWardrobeTextureReq {
 pub struct CopyPublicTextureReq {
     /// Wardrobe display name for the copy; `null` clears it, omit to reuse
     /// the source name.
-    #[serde(
-        default,
-        deserialize_with = "aster_forge_api::deserialize_nullable_patch_option"
-    )]
+    #[serde(default)]
     #[cfg_attr(
         all(debug_assertions, feature = "openapi"),
         schema(value_type = Option<String>)
     )]
-    pub display_name: Option<NullablePatch<String>>,
+    pub display_name: NullablePatch<String>,
 }
 
 /// Request body replacing the tag set of a texture-library texture.
@@ -118,6 +109,8 @@ pub struct ReviewTextureLibraryTextureReq {
 #[derive(Debug, Clone, Deserialize, Validate)]
 #[cfg_attr(all(debug_assertions, feature = "openapi"), derive(ToSchema))]
 pub struct CreateTextureReportReq {
+    /// ID of the published library texture being reported.
+    pub texture_id: i64,
     /// Report reason category (e.g. inappropriate, broken, copyright).
     pub reason: MinecraftTextureReportReason,
     /// Optional free-text detail; up to 1000 characters.
@@ -145,17 +138,17 @@ mod tests {
     #[test]
     fn update_wardrobe_texture_display_name_preserves_nullable_patch_state() {
         let omitted: UpdateWardrobeTextureReq = serde_json::from_str("{}").unwrap();
-        assert_eq!(omitted.display_name, None);
+        assert_eq!(omitted.display_name, NullablePatch::Absent);
 
         let cleared: UpdateWardrobeTextureReq =
             serde_json::from_str(r#"{"display_name":null}"#).unwrap();
-        assert_eq!(cleared.display_name, Some(NullablePatch::Null));
+        assert_eq!(cleared.display_name, NullablePatch::Null);
 
         let updated: UpdateWardrobeTextureReq =
             serde_json::from_str(r#"{"display_name":"Forge"}"#).unwrap();
         assert_eq!(
             updated.display_name,
-            Some(NullablePatch::Value("Forge".to_string()))
+            NullablePatch::Value("Forge".to_string())
         );
     }
 }

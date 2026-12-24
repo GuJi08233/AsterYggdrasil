@@ -434,11 +434,11 @@ describe("accountService", () => {
 
 		expect(apiMock.get).toHaveBeenNthCalledWith(
 			1,
-			"/account/audit-logs?limit=10&action=user_login&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=9",
+			"/me/audit-logs?limit=10&action=user_login&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=9",
 		);
 		expect(apiMock.get).toHaveBeenNthCalledWith(
 			2,
-			"/account/bans?limit=8&scope=com.astercosm.yggdrasil.capability.texture.upload&status=active&effective_only=true&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=11",
+			"/me/bans?limit=8&scope=com.astercosm.yggdrasil.capability.texture.upload&status=active&effective_only=true&after_created_at=2026-06-18T00%3A00%3A00Z&after_id=11",
 		);
 	});
 });
@@ -972,7 +972,6 @@ describe("admin services", () => {
 				username: "steve",
 			},
 			url: "/textures/hash-review.png",
-			visibility: "public",
 			width: 64,
 		});
 		apiMock.post.mockResolvedValue({
@@ -1006,7 +1005,6 @@ describe("admin services", () => {
 				username: "steve",
 			},
 			url: "/textures/hash-review.png",
-			visibility: "public",
 			width: 64,
 		});
 		const { adminTextureLibraryService } = await import("./adminService");
@@ -1021,7 +1019,6 @@ describe("admin services", () => {
 			tag_ids: [3, 4],
 			tag_search_method: "any",
 			texture_type: "skin",
-			visibility: "public",
 		});
 		await adminTextureLibraryService.getTexture(12);
 		await adminTextureLibraryService.deleteTexture(12);
@@ -1053,7 +1050,7 @@ describe("admin services", () => {
 
 		expect(apiMock.get).toHaveBeenNthCalledWith(
 			1,
-			"/admin/texture-library/textures?limit=20&after_updated_at=2026-06-15T00%3A00%3A00Z&after_id=42&keyword=Review&texture_type=skin&visibility=public&library_status=pending_review&published=false&tag_ids=3%2C4&tag_search_method=any",
+			"/admin/texture-library/textures?limit=20&after_updated_at=2026-06-15T00%3A00%3A00Z&after_id=42&keyword=Review&texture_type=skin&library_status=pending_review&published=false&tag_ids=3%2C4&tag_search_method=any",
 		);
 		expect(apiMock.get).toHaveBeenNthCalledWith(
 			2,
@@ -1386,11 +1383,11 @@ describe("yggdrasilService", () => {
 		);
 
 		expect(apiMock.get).toHaveBeenCalledWith(
-			expect.stringContaining("/profiles/minecraft"),
+			expect.stringContaining("/me/minecraft-profiles"),
 			{ signal: controller.signal },
 		);
 		expect(apiMock.get).toHaveBeenCalledWith(
-			expect.stringContaining("/wardrobe/textures"),
+			expect.stringContaining("/me/wardrobe/textures"),
 			{ signal: controller.signal },
 		);
 	});
@@ -1452,7 +1449,7 @@ describe("yggdrasilService", () => {
 		).resolves.toEqual({ id: "profile-uuid", name: "NewName" });
 
 		expect(apiMock.put).toHaveBeenCalledWith(
-			"/profiles/minecraft/profile-uuid/name",
+			"/me/minecraft-profiles/profile-uuid/name",
 			{ name: "NewName" },
 		);
 	});
@@ -1466,7 +1463,7 @@ describe("yggdrasilService", () => {
 		).resolves.toBeUndefined();
 
 		expect(apiMock.deleteRequest).toHaveBeenCalledWith(
-			"/profiles/minecraft/profile-uuid",
+			"/me/minecraft-profiles/profile-uuid",
 		);
 	});
 
@@ -1524,17 +1521,15 @@ describe("yggdrasilService", () => {
 			model: "slim",
 			name: " Blue Jacket ",
 			textureType: "skin",
-			visibility: "public",
 		});
 
 		expect(apiMock.post).toHaveBeenCalledWith(
-			"/wardrobe/textures/skin",
+			"/me/wardrobe/textures/skin",
 			expect.any(FormData),
 		);
 		const form = apiMock.post.mock.calls[0]?.[1] as FormData;
 		expect(form.get("model")).toBe("slim");
 		expect(form.get("name")).toBe("Blue Jacket");
-		expect(form.get("visibility")).toBe("public");
 		expect(form.get("file")).toBe(file);
 	});
 
@@ -1555,7 +1550,6 @@ describe("yggdrasilService", () => {
 			texture_type: "cape",
 			updated_at: "2026-06-15T00:00:00Z",
 			url: "/textures/hash-2.png",
-			visibility: "private",
 			width: 64,
 		});
 		apiMock.patch.mockResolvedValue({
@@ -1573,7 +1567,6 @@ describe("yggdrasilService", () => {
 			texture_type: "cape",
 			updated_at: "2026-06-15T00:00:00Z",
 			url: "/textures/hash-2.png",
-			visibility: "public",
 			width: 64,
 		});
 		const { yggdrasilService } = await import("./yggdrasilService");
@@ -1585,14 +1578,12 @@ describe("yggdrasilService", () => {
 		});
 		await yggdrasilService.updateWardrobeTexture(10, {
 			display_name: null,
-			visibility: "public",
 		});
 
 		const form = apiMock.post.mock.calls[0]?.[1] as FormData;
 		expect(form.has("name")).toBe(false);
-		expect(apiMock.patch).toHaveBeenCalledWith("/wardrobe/textures/10", {
+		expect(apiMock.patch).toHaveBeenCalledWith("/me/wardrobe/textures/10", {
 			display_name: null,
-			visibility: "public",
 		});
 	});
 
@@ -1613,7 +1604,6 @@ describe("yggdrasilService", () => {
 			texture_type: "skin",
 			updated_at: "2026-06-15T00:00:00Z",
 			url: "/textures/hash-3.png",
-			visibility: "private",
 			width: 64,
 		});
 		const { yggdrasilService } = await import("./yggdrasilService");
@@ -1642,25 +1632,27 @@ describe("yggdrasilService", () => {
 		await yggdrasilService.withdrawTextureLibrarySubmission(12);
 
 		expect(apiMock.get).toHaveBeenCalledWith(
-			"/texture-library/textures?limit=12&after_updated_at=2026-06-15T00%3A00%3A00Z&after_id=31&keyword=Shared&texture_type=skin&tag_ids=3&tag_search_method=all",
+			"/pub/texture-library/textures?limit=12&after_updated_at=2026-06-15T00%3A00%3A00Z&after_id=31&keyword=Shared&texture_type=skin&tag_ids=3&tag_search_method=all",
 		);
 		expect(apiMock.get).toHaveBeenCalledWith(
-			"/texture-library/tags?limit=30&keyword=Featured",
+			"/pub/texture-library/tags?limit=30&keyword=Featured",
 		);
-		expect(apiMock.get).toHaveBeenCalledWith("/texture-library/textures/12");
-		expect(apiMock.post).toHaveBeenCalledWith(
-			"/texture-library/textures/12/copy",
-			{ display_name: "Shared Copy" },
+		expect(apiMock.get).toHaveBeenCalledWith(
+			"/pub/texture-library/textures/12",
 		);
+		expect(apiMock.post).toHaveBeenCalledWith("/me/wardrobe/textures/12/copy", {
+			display_name: "Shared Copy",
+		});
+		expect(apiMock.post).toHaveBeenCalledWith("/me/texture-reports", {
+			texture_id: 12,
+			message: "copied from another site",
+			reason: "copyright",
+		});
 		expect(apiMock.post).toHaveBeenCalledWith(
-			"/texture-library/textures/12/reports",
-			{ message: "copied from another site", reason: "copyright" },
-		);
-		expect(apiMock.post).toHaveBeenCalledWith(
-			"/wardrobe/textures/12/library-submission",
+			"/me/wardrobe/textures/12/library-submission",
 		);
 		expect(apiMock.deleteRequest).toHaveBeenCalledWith(
-			"/wardrobe/textures/12/library-submission",
+			"/me/wardrobe/textures/12/library-submission",
 		);
 	});
 
@@ -1695,7 +1687,6 @@ describe("yggdrasilService", () => {
 			texture_type: "skin",
 			updated_at: "2026-06-15T00:00:00Z",
 			url: "/textures/hash-4.png",
-			visibility: "private",
 			width: 64,
 		});
 		const { yggdrasilService } = await import("./yggdrasilService");
@@ -1704,9 +1695,79 @@ describe("yggdrasilService", () => {
 			tag_ids: [3, 4],
 		});
 
-		expect(apiMock.put).toHaveBeenCalledWith("/wardrobe/textures/12/tags", {
+		expect(apiMock.put).toHaveBeenCalledWith("/me/wardrobe/textures/12/tags", {
 			tag_ids: [3, 4],
 		});
+	});
+
+	it("routes fork official texture source and wardrobe editor helpers under /me", async () => {
+		apiMock.post.mockResolvedValue([]);
+		apiMock.get.mockResolvedValue({
+			created_at: "2026-06-15T00:00:00Z",
+			display_name: "Edited Skin",
+			file_size: 4,
+			hash: "hash-edit",
+			height: 64,
+			id: 19,
+			library_status: "private",
+			mime_type: "image/png",
+			name: "Edited Skin",
+			tags: [],
+			texture_model: "slim",
+			texture_source: "local",
+			texture_type: "skin",
+			updated_at: "2026-06-15T00:00:00Z",
+			url: "/api/v1/me/wardrobe/textures/19/image",
+			width: 64,
+		});
+		apiMock.put.mockResolvedValue({
+			created_at: "2026-06-15T00:00:00Z",
+			display_name: "Edited Skin",
+			file_size: 4,
+			hash: "hash-edit-2",
+			height: 64,
+			id: 19,
+			library_status: "private",
+			mime_type: "image/png",
+			name: "Edited Skin",
+			tags: [],
+			texture_model: "default",
+			texture_source: "local",
+			texture_type: "skin",
+			updated_at: "2026-06-15T00:00:00Z",
+			url: "/api/v1/me/wardrobe/textures/19/image",
+			width: 64,
+		});
+		const { yggdrasilService } = await import("./yggdrasilService");
+		const file = new File(["png"], "edited.png", { type: "image/png" });
+
+		await yggdrasilService.refreshOfficialProfileTextures("profile-uuid-1");
+		await yggdrasilService.applyOfficialProfileTextureSource("profile-uuid-1");
+		await yggdrasilService.applyLocalProfileTextureSource("profile-uuid-1");
+		await yggdrasilService.getWardrobeTexture(19);
+		await yggdrasilService.replaceWardrobeTextureContent({
+			file,
+			model: "slim",
+			textureId: 19,
+		});
+
+		expect(apiMock.post).toHaveBeenCalledWith(
+			"/me/minecraft-profiles/profile-uuid-1/official-textures/refresh",
+		);
+		expect(apiMock.post).toHaveBeenCalledWith(
+			"/me/minecraft-profiles/profile-uuid-1/texture-source/official",
+		);
+		expect(apiMock.post).toHaveBeenCalledWith(
+			"/me/minecraft-profiles/profile-uuid-1/texture-source/local",
+		);
+		expect(apiMock.get).toHaveBeenCalledWith("/me/wardrobe/textures/19");
+		expect(apiMock.put).toHaveBeenCalledWith(
+			"/me/wardrobe/textures/19/content",
+			expect.any(FormData),
+		);
+		const form = apiMock.put.mock.calls[0]?.[1] as FormData;
+		expect(form.get("model")).toBe("slim");
+		expect(form.get("file")).toBe(file);
 	});
 
 	it("maps generated Yggdrasil error bodies to protocol errors", async () => {
